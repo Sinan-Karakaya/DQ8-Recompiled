@@ -3,6 +3,7 @@
 #include "launcher_iso.h"
 #include "launcher_json.h"
 #include "launcher_sha256.h"
+#include "launcher_tools.h"
 
 #include <algorithm>
 #include <chrono>
@@ -137,22 +138,19 @@ std::string translationInputs(const std::filesystem::path &repo, const std::file
 std::vector<std::string> withCompilerEnvironment(const std::vector<std::string> &args,
                                                  const std::filesystem::path &workspace,
                                                  ChildEnvironment &environment) {
-    const std::string install =
-        probeOutput({"C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe", "-latest",
-                     "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                     "-property", "installationPath"},
-                    environment);
+    const std::string install = visualStudioInstallPath(environment);
     if (install.empty())
         return args;
     const std::filesystem::path script = workspace / "launcher-step.bat";
+    const std::filesystem::path vcvarsLog = workspace / "launcher-vcvars.log";
+    environment.set.emplace_back("DQ8_LAUNCHER_VCVARS", install + "\\VC\\Auxiliary\\Build\\vcvars64.bat");
+    environment.set.emplace_back("DQ8_LAUNCHER_VCVARS_LOG", pathUtf8(vcvarsLog));
     // Binary: the lines carry their own \r\n, which text mode would double.
     std::ofstream bat(script, std::ios::binary | std::ios::trunc);
-    bat << "@echo off\r\ncall \"" << install << "\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul || exit /b 1\r\n";
-    // Without a Windows SDK, CMake finds cl.exe but not rc.exe, and its first
-    // test program fails to link without saying why.
-    bat << "if not defined WindowsSdkDir (\r\n"
-           "  echo Visual Studio has no Windows SDK: add one in the Visual Studio Installer, then build again.\r\n"
-           "  exit /b 1\r\n)\r\n";
+    // Keep vcvars64.bat's banner out of healthy logs, but print it if setup fails.
+    bat << "@echo off\r\n"
+           "call \"%DQ8_LAUNCHER_VCVARS%\" >\"%DQ8_LAUNCHER_VCVARS_LOG%\" 2>&1 || goto :vcvars_failed\r\n"
+           "if not defined WindowsSdkDir goto :no_sdk\r\n";
     // cmd.exe reads a batch file in the console's code page, never UTF-8, so
     // a path under a user folder with an accented name reached CMake
     // misspelled. Variables keep it whole: cmd.exe holds them as UTF-16.
@@ -161,7 +159,17 @@ std::vector<std::string> withCompilerEnvironment(const std::vector<std::string> 
         environment.set.emplace_back(name, args[i]);
         bat << "\"%" << name << "%\" ";
     }
-    bat << "\r\nexit /b %ERRORLEVEL%\r\n";
+    bat << "\r\nexit /b %ERRORLEVEL%\r\n"
+           ":vcvars_failed\r\n"
+           "echo Visual Studio's environment script failed: \"%DQ8_LAUNCHER_VCVARS%\"\r\n"
+           "if exist \"%DQ8_LAUNCHER_VCVARS_LOG%\" type \"%DQ8_LAUNCHER_VCVARS_LOG%\"\r\n"
+           "exit /b 1\r\n"
+           ":no_sdk\r\n"
+           "echo Visual Studio did not find a Windows SDK using \"%DQ8_LAUNCHER_VCVARS%\".\r\n"
+           "if exist \"%DQ8_LAUNCHER_VCVARS_LOG%\" type \"%DQ8_LAUNCHER_VCVARS_LOG%\"\r\n"
+           "echo Visual Studio has no Windows SDK: install it on the Tools page, or add a Windows 10 or 11 SDK in "
+           "the Visual Studio Installer, then build again.\r\n"
+           "exit /b 1\r\n";
     return {"cmd.exe", "/d", "/c", pathUtf8(script)};
 }
 #endif
@@ -489,11 +497,14 @@ bool Pipeline::command(Stage stage, const std::vector<std::string> &args, Compil
     // Steps other than translated files (libraries, links) count one unit each.
     double otherDone = 0.0;
     size_t pendingAtStart = plan ? plan->pending : 0u;
-    std::string error;
+    std::string error, specificError;
     const int code = runProcess(
         run, environment,
         [&](const std::string &text) {
             line(text);
+            if (text.starts_with("Visual Studio has no Windows SDK:") ||
+                text.starts_with("Visual Studio's environment script failed:"))
+                specificError = text;
             if (watch)
                 watch(text);
             if (text == "ninja: no work to do.")
@@ -579,7 +590,9 @@ bool Pipeline::command(Stage stage, const std::vector<std::string> &args, Compil
     }
     std::lock_guard lock(m_mutex);
     if (m_error.empty())
-        m_error = !error.empty() ? error : std::string(stageTitle(stage)) + " failed; the log shows why.";
+        m_error = !error.empty()         ? error
+                  : !specificError.empty() ? specificError
+                                         : std::string(stageTitle(stage)) + " failed; the log shows why.";
     return false;
 }
 

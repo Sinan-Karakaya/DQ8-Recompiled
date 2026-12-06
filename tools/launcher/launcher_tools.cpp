@@ -115,12 +115,47 @@ std::vector<std::string> extraToolDirs() {
 }
 
 namespace {
+#if defined(_WIN32)
+std::string vswherePath() {
+    const char *programFiles = SDL_getenv("ProgramFiles(x86)");
+    return std::string(programFiles && *programFiles ? programFiles : "C:\\Program Files (x86)") +
+           "\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+}
+
+// Runs vcvars64.bat to check whether Visual Studio actually locates a Windows SDK.
+ToolCheck checkWindowsSdk(const ChildEnvironment &environment, const std::string &install) {
+    ToolCheck sdk{"Windows SDK", "Windows headers and libraries"};
+    if (install.empty())
+        return sdk;
+    std::error_code ec;
+    const std::filesystem::path script =
+        std::filesystem::temp_directory_path(ec) / ("dq8-launcher-sdk-" + std::to_string(SDL_GetTicksNS()) + ".bat");
+    if (ec)
+        return sdk;
+    {
+        std::ofstream bat(script, std::ios::binary | std::ios::trunc);
+        bat << "@echo off\r\n"
+               "call \"%DQ8_LAUNCHER_VCVARS%\" >nul 2>&1 || exit /b 1\r\n"
+               "if not defined WindowsSdkDir exit /b 2\r\n"
+               "if defined WindowsSDKVersion echo(%WindowsSDKVersion%\r\n"
+               "echo found\r\n"
+               "exit /b 0\r\n";
+    }
+    ChildEnvironment probeEnv = environment;
+    probeEnv.set.emplace_back("DQ8_LAUNCHER_VCVARS", install + "\\VC\\Auxiliary\\Build\\vcvars64.bat");
+    const std::string output = probeOutput({"cmd.exe", "/d", "/c", pathUtf8(script)}, probeEnv);
+    std::filesystem::remove(script, ec);
+    sdk.version = parseWindowsSdkVersion(output);
+    sdk.found = !sdk.version.empty();
+    return sdk;
+}
+#endif
+
 // What no release can carry: Apple's SDK, Microsoft's, a distribution's.
 ToolCheck checkCompiler(const ChildEnvironment &environment) {
 #if defined(_WIN32)
     ToolCheck compiler{"Visual Studio C++", "Compiles the game"};
-    const std::string vswhere = "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe";
-    const std::string found = probeOutput({vswhere, "-latest", "-products", "*", "-requires",
+    const std::string found = probeOutput({vswherePath(), "-latest", "-products", "*", "-requires",
                                            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property",
                                            "installationVersion"},
                                           environment);
@@ -249,10 +284,85 @@ InstallAction commandLineToolsInstall() {
                          {"xcode-select", "--install"}, true};
 }
 
+std::string parseWindowsSdkVersion(const std::string &output) {
+    const char *whitespace = " \t\r\n";
+    const size_t first = output.find_first_not_of(whitespace);
+    if (first == std::string::npos)
+        return {};
+    size_t last = output.find_last_not_of(whitespace);
+    std::string version = output.substr(first, last - first + 1u);
+    while (!version.empty() && (version.back() == '\\' || version.back() == '/'))
+        version.pop_back();
+    last = version.find_last_not_of(whitespace);
+    if (last == std::string::npos)
+        return {};
+    version.resize(last + 1u);
+    return version;
+}
+
+WindowsInstall windowsInstall(bool compilerMissing, bool sdkMissing, bool payload) {
+    WindowsInstall install;
+    if (compilerMissing) {
+        if (payload) {
+            install.command = "winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "
+                              "\"--passive --wait --add Microsoft.VisualStudio.Workload.VCTools "
+                              "--includeRecommended\"";
+            install.instructions = "The compiler and Windows SDK come with Microsoft's Visual Studio Build Tools.";
+        } else {
+            install.command = "winget install Kitware.CMake Ninja-build.Ninja Python.Python.3.12 "
+                              "Microsoft.VisualStudio.2022.BuildTools";
+            install.instructions = "Paste this into a terminal. In the Visual Studio installer that follows, pick "
+                                   "\"Desktop development with C++\" (with a Windows 10 or 11 SDK). SDL3 and FFmpeg "
+                                   "come from vcpkg; see the wiki's Building page.";
+        }
+        install.action = InstallAction{
+            "Install the Build Tools",
+            "Windows asks for permission, then downloads several gigabytes. Pressing it accepts Microsoft's "
+            "license terms for the Build Tools.",
+            {"winget", "install", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e",
+             "--accept-package-agreements", "--accept-source-agreements", "--override",
+             "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"}};
+    } else if (sdkMissing) {
+        if (payload) {
+            install.command = "winget install --id Microsoft.WindowsSDK.10.0.22621 -e";
+            install.instructions = "Visual Studio has no Windows SDK. Install it here, or add a Windows 10 or 11 SDK "
+                                   "in the Visual Studio Installer (Modify, then Individual components).";
+        } else {
+            install.command = "winget install Kitware.CMake Ninja-build.Ninja Python.Python.3.12 "
+                              "Microsoft.WindowsSDK.10.0.22621";
+            install.instructions = "Visual Studio has no Windows SDK. Install it here, or add a Windows 10 or 11 SDK "
+                                   "in the Visual Studio Installer. SDL3 and FFmpeg come from vcpkg; see the wiki's "
+                                   "Building page.";
+        }
+        install.action = InstallAction{
+            "Install the Windows SDK",
+            "Windows asks for permission, then downloads the Windows SDK. Pressing it accepts Microsoft's "
+            "license terms for the Windows SDK.",
+            {"winget", "install", "--id", "Microsoft.WindowsSDK.10.0.22621", "-e", "--accept-package-agreements",
+             "--accept-source-agreements"}};
+    } else {
+        install.command = "winget install Kitware.CMake Ninja-build.Ninja Python.Python.3.12";
+        install.instructions = "Paste this into a terminal. SDL3 and FFmpeg come from vcpkg; see the wiki's "
+                               "Building page.";
+    }
+    return install;
+}
+
+#if defined(_WIN32)
+std::string visualStudioInstallPath(const ChildEnvironment &environment) {
+    return probeOutput({vswherePath(), "-latest", "-products", "*", "-requires",
+                        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"},
+                       environment);
+}
+#endif
+
 ToolReport checkTools(const ChildEnvironment &environment, const Payload *payload) {
     ToolReport report;
     report.tools.push_back(checkCompiler(environment));
-#if defined(__linux__)
+#if defined(_WIN32)
+    report.tools.push_back(checkWindowsSdk(
+        environment, report.tools.front().usable() ? visualStudioInstallPath(environment) : std::string()));
+#elif defined(__linux__)
     report.tools.push_back(checkWindowHeaders());
 #endif
     if (payload) {
@@ -307,26 +417,11 @@ ToolReport checkTools(const ChildEnvironment &environment, const Payload *payloa
                                         "python"}};
     }
 #elif defined(_WIN32)
-    if (payload) {
-        report.installCommand = "winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "
-                                "\"--passive --wait --add Microsoft.VisualStudio.Workload.VCTools "
-                                "--includeRecommended\"";
-        report.instructions = "The compiler comes with Microsoft's Visual Studio Build Tools.";
-    } else {
-        report.installCommand = "winget install Kitware.CMake Ninja-build.Ninja Python.Python.3.12 "
-                                "Microsoft.VisualStudio.2022.BuildTools";
-        report.instructions = "Paste this into a terminal. In the Visual Studio installer that follows, pick "
-                              "\"Desktop development with C++\". SDL3 and FFmpeg come from vcpkg; see the wiki's "
-                              "Building page.";
-    }
-    if (compilerMissing)
-        report.install = InstallAction{
-            "Install the Build Tools",
-            "Windows asks for permission, then downloads several gigabytes. Pressing it accepts Microsoft's "
-            "license terms for the Build Tools.",
-            {"winget", "install", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e",
-             "--accept-package-agreements", "--accept-source-agreements", "--override",
-             "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"}};
+    const bool sdkMissing = report.tools.size() > 1u && !report.tools[1].usable();
+    const WindowsInstall install = windowsInstall(compilerMissing, sdkMissing, payload != nullptr);
+    report.installCommand = install.command;
+    report.instructions = install.instructions;
+    report.install = install.action;
 #else
     const LinuxInstall install = linuxInstall(distribution(), payload != nullptr);
     report.installCommand = install.command.empty() ? std::string() : "sudo sh -c '" + install.command + "'";
