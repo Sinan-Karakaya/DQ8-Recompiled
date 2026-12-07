@@ -51,8 +51,24 @@ ToolCheck includedTool(const std::string &name, const std::string &version);
 InstallAction commandLineToolsInstall();
 
 // Runs the version probes; takes a second or two. With a payload, only what
-// it cannot carry is looked for: the compiler, and on Linux the window headers.
+// it cannot carry is looked for: the compiler, and on Windows the Windows
+// SDK or on Linux the window headers.
 ToolReport checkTools(const ChildEnvironment &environment, const Payload *payload = nullptr);
+
+// Windows: cleans the WindowsSDKVersion line vcvars64.bat prints (which ends
+// with a backslash); empty when no SDK was found.
+std::string parseWindowsSdkVersion(const std::string &output);
+// Windows: what installs the missing compiler and/or Windows SDK.
+struct WindowsInstall {
+    std::string command;
+    std::string instructions;
+    std::optional<InstallAction> action;
+};
+WindowsInstall windowsInstall(bool compilerMissing, bool sdkMissing, bool payload);
+#if defined(_WIN32)
+// Visual Studio's installation folder for the latest C++ toolset, or empty.
+std::string visualStudioInstallPath(const ChildEnvironment &environment);
+#endif
 
 // Linux: the headers the game's window builds against that `include`,
 // /usr/include on a player's system, does not have.

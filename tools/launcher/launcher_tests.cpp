@@ -548,6 +548,58 @@ void linuxTools() {
             "a distribution it does not know gets no command, only what to do");
 }
 
+// Windows: Tools checks for a Windows SDK alongside Visual Studio, and offers
+// a separate SDK install when the compiler is present without one.
+void windowsTools() {
+    require(parseWindowsSdkVersion("10.0.26100.0\\") == "10.0.26100.0", "strips the trailing slash from WindowsSDKVersion");
+    require(parseWindowsSdkVersion("  10.0.22621.0\\ \r\n") == "10.0.22621.0", "and trims whitespace around it");
+    require(parseWindowsSdkVersion("found") == "found", "keeps the fallback marker");
+    require(parseWindowsSdkVersion("").empty() && parseWindowsSdkVersion(" \\ ").empty(),
+            "empty when vcvars64.bat left no SDK");
+
+    const auto has = [](const std::string &text, const char *part) { return text.find(part) != std::string::npos; };
+    const WindowsInstall bothMissing = windowsInstall(true, true, true);
+    require(has(bothMissing.command, "Microsoft.VisualStudio.2022.BuildTools") &&
+                has(bothMissing.command, "--includeRecommended") && bothMissing.action &&
+                bothMissing.action->label == "Install the Build Tools",
+            "missing compiler installs Visual Studio Build Tools with recommended SDK");
+
+    const WindowsInstall compilerOnlyMissing = windowsInstall(true, false, true);
+    require(compilerOnlyMissing.action && compilerOnlyMissing.action->label == "Install the Build Tools",
+            "missing compiler without SDK flag still installs Build Tools");
+
+    const WindowsInstall sdkMissingPayload = windowsInstall(false, true, true);
+    require(has(sdkMissingPayload.command, "Microsoft.WindowsSDK.10.0.22621") &&
+                has(sdkMissingPayload.instructions, "Visual Studio Installer") && sdkMissingPayload.action &&
+                sdkMissingPayload.action->label == "Install the Windows SDK",
+            "missing SDK with compiler present offers a Windows SDK install in a release");
+
+    const WindowsInstall sdkMissingCheckout = windowsInstall(false, true, false);
+    require(has(sdkMissingCheckout.command, "Microsoft.WindowsSDK.10.0.22621") &&
+                has(sdkMissingCheckout.command, "Kitware.CMake") && sdkMissingCheckout.action &&
+                sdkMissingCheckout.action->label == "Install the Windows SDK",
+            "and in a checkout alongside the other tools");
+
+    const WindowsInstall toolsMissing = windowsInstall(false, false, false);
+    require(has(toolsMissing.command, "Kitware.CMake") && !has(toolsMissing.command, "BuildTools") &&
+                !has(toolsMissing.command, "WindowsSDK") && !toolsMissing.action,
+            "missing CMake/Ninja/Python alone asks only for those");
+
+#if defined(_WIN32)
+    ChildEnvironment staleSdk;
+    staleSdk.set = {{"WindowsSdkDir", "C:\\dq8-stale-sdk\\"}, {"WindowsSDKVersion", "0.0.0.0\\"}};
+    const ToolReport report = checkTools(staleSdk, nullptr);
+    require(report.tools.size() >= 2u, "Windows reports both the compiler and the Windows SDK");
+    require(report.tools[0].name == "Visual Studio C++" && report.tools[0].usable(),
+            "Visual Studio C++ is found on the Windows runner");
+    require(report.tools[1].name == "Windows SDK" && report.tools[1].usable(),
+            "Windows SDK is found on the Windows runner");
+    require(!report.tools[1].version.empty() && report.tools[1].version != "0.0.0.0" &&
+                report.tools[1].version.back() != '\\',
+            "Windows SDK reports a clean version, ignoring stale inherited variables: " + report.tools[1].version);
+#endif
+}
+
 void childProcess() {
 #if !defined(_WIN32)
     std::vector<std::string> lines;
@@ -700,11 +752,16 @@ void compilerEnvironment() {
     std::filesystem::remove_all(folder, ec);
     std::filesystem::create_directories(folder, ec);
     ChildEnvironment environment;
+    environment.set = {{"WindowsSdkDir", "C:\\dq8-stale-sdk\\"}, {"WindowsSDKVersion", "0.0.0.0\\"}};
     const std::vector<std::string> command =
         withCompilerEnvironment({"cmake", "-E", "make_directory", pathUtf8(folder / "made")}, folder, environment);
+    std::vector<std::string> lines;
     std::string error;
     const std::atomic<bool> never{false};
-    require(runProcess(command, environment, {}, never, error) == 0, "CMake runs after vcvars64.bat: " + error);
+    require(runProcess(command, environment, [&](const std::string &line) { lines.push_back(line); }, never, error) ==
+                0,
+            "CMake runs after vcvars64.bat: " + error);
+    require(lines.empty(), "vcvars64.bat stays silent on success");
     require(std::filesystem::is_directory(folder / "made", ec), "and gets the path it was given");
     std::filesystem::remove_all(folder, ec);
 #endif
@@ -724,6 +781,7 @@ int main() try {
     builtMarker();
     configuredCompiler();
     linuxTools();
+    windowsTools();
     childProcess();
     childProcessToFile();
     childEnvironment();
