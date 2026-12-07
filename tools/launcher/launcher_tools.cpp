@@ -134,7 +134,10 @@ ToolCheck checkWindowsSdk(const ChildEnvironment &environment, const std::string
         return sdk;
     {
         std::ofstream bat(script, std::ios::binary | std::ios::trunc);
+        // An inherited developer prompt must not mask a missing Windows SDK.
         bat << "@echo off\r\n"
+               "set \"WindowsSdkDir=\"\r\n"
+               "set \"WindowsSDKVersion=\"\r\n"
                "call \"%DQ8_LAUNCHER_VCVARS%\" >nul 2>&1 || exit /b 1\r\n"
                "if not defined WindowsSdkDir exit /b 2\r\n"
                "if defined WindowsSDKVersion echo(%WindowsSDKVersion%\r\n"

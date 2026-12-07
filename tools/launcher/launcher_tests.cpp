@@ -586,14 +586,17 @@ void windowsTools() {
             "missing CMake/Ninja/Python alone asks only for those");
 
 #if defined(_WIN32)
-    const ToolReport report = checkTools(ChildEnvironment{}, nullptr);
+    ChildEnvironment staleSdk;
+    staleSdk.set = {{"WindowsSdkDir", "C:\\dq8-stale-sdk\\"}, {"WindowsSDKVersion", "0.0.0.0\\"}};
+    const ToolReport report = checkTools(staleSdk, nullptr);
     require(report.tools.size() >= 2u, "Windows reports both the compiler and the Windows SDK");
     require(report.tools[0].name == "Visual Studio C++" && report.tools[0].usable(),
             "Visual Studio C++ is found on the Windows runner");
     require(report.tools[1].name == "Windows SDK" && report.tools[1].usable(),
             "Windows SDK is found on the Windows runner");
-    require(!report.tools[1].version.empty() && report.tools[1].version.back() != '\\',
-            "Windows SDK reports a clean version: " + report.tools[1].version);
+    require(!report.tools[1].version.empty() && report.tools[1].version != "0.0.0.0" &&
+                report.tools[1].version.back() != '\\',
+            "Windows SDK reports a clean version, ignoring stale inherited variables: " + report.tools[1].version);
 #endif
 }
 
@@ -749,6 +752,7 @@ void compilerEnvironment() {
     std::filesystem::remove_all(folder, ec);
     std::filesystem::create_directories(folder, ec);
     ChildEnvironment environment;
+    environment.set = {{"WindowsSdkDir", "C:\\dq8-stale-sdk\\"}, {"WindowsSDKVersion", "0.0.0.0\\"}};
     const std::vector<std::string> command =
         withCompilerEnvironment({"cmake", "-E", "make_directory", pathUtf8(folder / "made")}, folder, environment);
     std::vector<std::string> lines;

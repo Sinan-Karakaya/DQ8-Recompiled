@@ -148,7 +148,10 @@ std::vector<std::string> withCompilerEnvironment(const std::vector<std::string> 
     // Binary: the lines carry their own \r\n, which text mode would double.
     std::ofstream bat(script, std::ios::binary | std::ios::trunc);
     // Keep vcvars64.bat's banner out of healthy logs, but print it if setup fails.
+    // Clear inherited SDK variables so a stale developer prompt cannot bypass :no_sdk.
     bat << "@echo off\r\n"
+           "set \"WindowsSdkDir=\"\r\n"
+           "set \"WindowsSDKVersion=\"\r\n"
            "call \"%DQ8_LAUNCHER_VCVARS%\" >\"%DQ8_LAUNCHER_VCVARS_LOG%\" 2>&1 || goto :vcvars_failed\r\n"
            "if not defined WindowsSdkDir goto :no_sdk\r\n";
     // cmd.exe reads a batch file in the console's code page, never UTF-8, so
