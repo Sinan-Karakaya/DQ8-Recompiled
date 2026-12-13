@@ -1,17 +1,19 @@
 #include "screen_size.h"
 
 #include "ps2_runtime.h"
+#include "game_addresses.h"
 
 #include <atomic>
 
 namespace dq8 {
 namespace {
-// The option is a byte at gp-0x7014: 0x168FF0 stores it, and 0x168F90 turns
-// it into the projection's 0.75 or 0.5625. Reading it before the original
-// runs makes the entries enough: a call resumed after a yield needs no hook.
-constexpr uint32_t kSetScreenSize = 0x00168FF0u;
-constexpr uint32_t kApplyScreenSize = 0x00168F90u;
-constexpr int32_t kScreenSizeOffset = -0x7014;
+// The option is a byte at gp+kScreenSizeOffset: kSetScreenSize stores it, and
+// kApplyScreenSize turns it into the projection's 0.75 or 0.5625 (NTSC-U:
+// 0x168FF0/0x168F90, gp-0x7014). Reading it before the original runs makes
+// the entries enough: a call resumed after a yield needs no hook.
+using addr::kSetScreenSize;
+using addr::kApplyScreenSize;
+using addr::kScreenSizeOffset;
 
 // Written by the executor, read by the presenter; never guest memory itself.
 std::atomic<int> g_screenSize{-1};

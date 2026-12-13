@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "../game_addresses.h"
+
 class PS2Runtime;
 
 namespace dq8::overlay
@@ -25,20 +27,21 @@ enum class Id : uint32_t
 // The shared arena, verified against every PT_LOAD in the main ELF and every
 // MWo3 header on the US disc. The guest heap begins at exactly kArenaEnd, so
 // nothing here may ever write past it.
-inline constexpr uint32_t kArenaStart = 0x00461C80u;
-inline constexpr uint32_t kArenaEnd = 0x00489A80u;
+// (NTSC-U 0x00461C80-0x00489A80; PAL in game_addresses.h.)
+inline constexpr uint32_t kArenaStart = addr::kOverlayArenaStart;
+inline constexpr uint32_t kArenaEnd = addr::kOverlayArenaEnd;
 inline constexpr uint32_t kHeaderSize = 0x40u;
-inline constexpr uint32_t kTextStart = kArenaStart + kHeaderSize; // 0x00461CC0
+inline constexpr uint32_t kTextStart = kArenaStart + kHeaderSize;
 
 // FUN_00100320 -- Metrowerks' post-load notification stub, `jr $ra; nop` in
 // retail. Its single call site is 0x001003D4 inside the overlay loader
 // FUN_00100330, reached only after the image has been read into RAM and before
 // .bss is cleared or the constructor range is run, with $a0 = load address.
-inline constexpr uint32_t kImageLoadedHook = 0x00100320u;
+inline constexpr uint32_t kImageLoadedHook = addr::kOverlayImageLoadedHook;
 
 // The loader itself: `int __load_overlay(const char *path, void *dest)`.
 // Not hooked -- documented here because it is the anchor for everything above.
-inline constexpr uint32_t kOverlayLoader = 0x00100330u;
+inline constexpr uint32_t kOverlayLoader = addr::kOverlayLoader;
 
 // Installs the arena dispatch resolver and the post-load hook. Call once,
 // after PS2Runtime::loadELF() (which is what populates the main function

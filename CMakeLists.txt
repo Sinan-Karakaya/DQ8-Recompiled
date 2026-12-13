@@ -99,9 +99,19 @@ option(DQ8_LINK_GENERATED
     "Link the locally generated game corpus; enables DQ8_BUILD_PS2RECOMP."
     OFF)
 
-set(DQ8_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/generated/SLUS_212.07"
+set(DQ8_GAME_VERSION "SLUS_212.07" CACHE STRING
+    "Disc version to build: SLUS_212.07 (NTSC-U) or SLES_539.74 (PAL)")
+set_property(CACHE DQ8_GAME_VERSION PROPERTY STRINGS SLUS_212.07 SLES_539.74)
+if(NOT DQ8_GAME_VERSION MATCHES "^(SLUS_212\\.07|SLES_539\\.74)$")
+    message(FATAL_ERROR "DQ8_GAME_VERSION must be SLUS_212.07 or SLES_539.74")
+endif()
+if(DQ8_GAME_VERSION STREQUAL "SLES_539.74")
+    # Selects the PAL address table in src/runtime/game_addresses.h.
+    add_compile_definitions(DQ8_GAME_PAL=1)
+endif()
+set(DQ8_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/generated/${DQ8_GAME_VERSION}"
     CACHE PATH "Directory of recompiled .cpp files produced by ps2_recomp.")
-set(DQ8_VU_PROGRAMS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/generated/SLUS_212.07-vu1"
+set(DQ8_VU_PROGRAMS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/generated/${DQ8_GAME_VERSION}-vu1"
     CACHE PATH "VU1 programs setup.py rebuilt from the game's ELF, compiled into the runtime.")
 
 set(DQ8_GENERATED_SIMD_FLAGS "")

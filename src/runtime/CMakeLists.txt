@@ -35,7 +35,7 @@ if(DQ8_LINK_GENERATED)
             "DQ8_LINK_GENERATED=ON but no .cpp files were found under "
             "${DQ8_GENERATED_DIR}. Regenerate with: "
             "./build/ps2recomp-standalone/ps2xRecomp/ps2_recomp "
-            "config/SLUS_212.07/dq8.toml")
+            "config/${DQ8_GAME_VERSION}/dq8.toml")
     endif()
     message(STATUS
         "dq8: linking ${DQ8_GENERATED_SOURCE_COUNT} generated translation "

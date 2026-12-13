@@ -15,6 +15,7 @@
 #include <string>
 
 #include "ps2_runtime.h"
+#include "game_addresses.h"
 #include "ps2_recompiled_functions.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_native_iop.h"
@@ -105,12 +106,12 @@ namespace
 {
     // Redirect the retail no-op wrappers to the surviving guest printf.
     // This matches the PCSX2 trace patch and preserves guest formatting.
-    constexpr uint32_t kDebugPrintfWrapper = 0x00146E20u;
-    constexpr uint32_t kBattleLogWrapper = 0x00321620u;
+    using dq8::addr::kDebugPrintfWrapper;
+    using dq8::addr::kBattleLogWrapper;
 
     // The ELF header points at a scratchpad-address table at 0x00100008.
     // Start at the first executable instruction, crt0_start, instead.
-    constexpr uint32_t kDefaultEntryPoint = 0x0010008Cu;
+    using dq8::addr::kDefaultEntryPoint;
 }
 
 int main(int argc, char **argv)
@@ -157,7 +158,8 @@ int main(int argc, char **argv)
         }
         else if (arg == "-h" || arg == "--help")
         {
-            std::printf("usage: dq8 <path-to-SLUS_212.07> [options]\n"
+            std::printf("usage: dq8 <path-to-%s> [options]\n", dq8::addr::kGameVersion);
+            std::printf(""
                         "  --entry=0xADDR   override the start PC (default 0x%08X = crt0_start)\n"
                         "  --iso=PATH       disc image for sector reads, including HD6 archives\n"
                         "  --cd-root=DIR    cdrom0: directory (default: the ELF's directory)\n"
@@ -180,8 +182,8 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr,
                      "DQ8Recomp %s\n"
-                     "usage: dq8 <path-to-SLUS_212.07> [--entry=0xADDR]\n",
-                     DQ8_VERSION);
+                     "usage: dq8 <path-to-%s> [--entry=0xADDR]\n",
+                     DQ8_VERSION, dq8::addr::kGameVersion);
         return 1;
     }
 
@@ -362,7 +364,8 @@ int main(int argc, char **argv)
         // Must come after loadELF(): it is what populates the function table
         // these addresses are replaced in.
         const bool redirected =
-            runtime.replaceFunction(kDebugPrintfWrapper, &FUN_00119508_0x119508) &&
+            (kDebugPrintfWrapper == 0u ||
+             runtime.replaceFunction(kDebugPrintfWrapper, &FUN_00119508_0x119508)) &&
             runtime.replaceFunction(kBattleLogWrapper, &FUN_00119508_0x119508);
         if (redirected)
         {

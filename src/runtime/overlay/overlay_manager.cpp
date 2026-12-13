@@ -11,7 +11,9 @@
 // include guard, so they cannot be included together.
 namespace ovl_title { PS2Runtime::FunctionRegion &functionRegion(); }
 namespace ovl_casino { PS2Runtime::FunctionRegion &functionRegion(); }
+#if !defined(DQ8_GAME_PAL)
 namespace ovl_viewer { PS2Runtime::FunctionRegion &functionRegion(); }
+#endif
 namespace ovl_shop { PS2Runtime::FunctionRegion &functionRegion(); }
 namespace ovl_menu { PS2Runtime::FunctionRegion &functionRegion(); }
 namespace ovl_battle { PS2Runtime::FunctionRegion &functionRegion(); }
@@ -35,7 +37,9 @@ struct Descriptor
 constexpr Descriptor kOverlays[] = {
     {Id::Title,  "title",  0, &ovl_title::functionRegion},
     {Id::Casino, "casino", 1, &ovl_casino::functionRegion},
+#if !defined(DQ8_GAME_PAL) // the PAL disc ships no VIEWER.BIN (slot 2 stays in its path table)
     {Id::Viewer, "viewer", 2, &ovl_viewer::functionRegion},
+#endif
     {Id::Battle, "battle", 3, &ovl_battle::functionRegion},
     {Id::Menu,   "menu",   4, &ovl_menu::functionRegion},
     {Id::Shop,   "shop",   5, &ovl_shop::functionRegion},

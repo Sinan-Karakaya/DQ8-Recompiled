@@ -1,4 +1,5 @@
 #include "vu_bounds.h"
+#include "game_addresses.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
@@ -88,7 +89,7 @@ void repairVuBoundsFlags(R5900Context &ctx, unsigned comparison) {
 }
 
 bool installVuBoundsComparisons(PS2Runtime &runtime) {
-    constexpr uint32_t addresses[] = {0x0013f660u, 0x0013f6b0u, 0x0013f700u};
+    const auto &addresses = addr::kVuBoundsComparisons;
     constexpr Function wrappers[] = {compare<0>, compare<1>, compare<2>};
     for (unsigned i = 0; i < 3; ++i) {
         originals[i] = runtime.lookupFunction(addresses[i]);

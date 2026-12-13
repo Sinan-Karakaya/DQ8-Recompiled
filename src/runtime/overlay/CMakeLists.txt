@@ -3,12 +3,17 @@
 # Keep overlay tables outside the main corpus glob: their generated
 # register_functions.cpp files define the same global symbols as the main ELF.
 set(DQ8_OVERLAY_GENERATED_DIR
-    "${CMAKE_SOURCE_DIR}/build/generated/SLUS_212.07-overlays"
+    "${CMAKE_SOURCE_DIR}/build/generated/${DQ8_GAME_VERSION}-overlays"
     CACHE PATH
     "Parent directory of per-overlay ps2_recomp outputs, separate from DQ8_GENERATED_DIR")
 
 # Loader-table order (see kOverlays in overlay_manager.cpp), not MWo3 id order.
-set(DQ8_OVERLAY_NAMES title casino viewer battle menu shop)
+if(DQ8_GAME_VERSION STREQUAL "SLES_539.74")
+    # The PAL disc ships no VIEWER.BIN.
+    set(DQ8_OVERLAY_NAMES title casino battle menu shop)
+else()
+    set(DQ8_OVERLAY_NAMES title casino viewer battle menu shop)
+endif()
 
 separate_arguments(DQ8_OVERLAY_OPTFLAGS_LIST UNIX_COMMAND "${DQ8_GENERATED_OPTFLAGS}")
 
@@ -26,7 +31,7 @@ foreach(overlay IN LISTS DQ8_OVERLAY_NAMES)
     if(overlay_source_count EQUAL 0)
         message(FATAL_ERROR
             "DQ8_LINK_OVERLAYS=ON but no translated sources under ${overlay_dir}. "
-            "Run ps2_recomp over config/SLUS_212.07/overlays/${overlay}.toml, then "
+            "Run ps2_recomp over config/${DQ8_GAME_VERSION}/overlays/${overlay}.toml, then "
             "tools/mwo3/gen_overlay_table.py.")
     endif()
     if(NOT EXISTS "${overlay_dir}/overlay_table_${overlay}.cpp")
@@ -66,7 +71,7 @@ target_include_directories(dq8_overlay PRIVATE
     "${CMAKE_SOURCE_DIR}/thirdparty/PS2Recomp/ps2xIOP/include"
     "${CMAKE_SOURCE_DIR}/thirdparty/PS2Recomp/ps2xRuntime/src/lib/Kernel")
 
-# The manager names ovl_<name>::functionRegion() for all six, so every overlay
+# The manager names ovl_<name>::functionRegion() for every overlay, so every overlay
 # archive is pulled in by that reference alone.
 target_link_libraries(dq8_overlay PUBLIC ${DQ8_OVERLAY_LIBS})
 # dq8 links them in its group with the runtime, which they call into.
