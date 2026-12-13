@@ -4,12 +4,12 @@
 # Ghidra pipeline (tools/ghidra) and reproduce the checked-in maps exactly; SDK
 # names come from ps2_analyzer (tools/oracle/apply_analyzer_names.py).
 #
-# Known gaps against NTSC-U:
-# - PAL links libpad2 (scePad2*, pad2/ds1o_d.irx) instead of libpad, so the 28
-#   scePad* stubs have no PAL counterpart and the runtime does not implement
-#   scePad2* yet. Controller input will not work until it does.
-# - sceSifLoadModule and sceCdSearchFile public wrappers (hand-added on
-#   NTSC-U) are not located yet.
+# Differences from NTSC-U:
+# - PAL links libpad2 (scePad2*, over libdbc and dbcman.irx) instead of libpad,
+#   so the 28 scePad* stubs are replaced by the six scePad2* entry points the
+#   game calls plus sceDbcInit, all answered by the runtime.
+# - sceSifLoadModule and sceCdSearchFile sit at the same addresses as on
+#   NTSC-U; see names.manual.csv.
 
 [general]
 # Boot executable from the user's extracted disc (never committed).
@@ -31,8 +31,9 @@ patch_syscalls = false
 patch_cop0 = true
 patch_cache = true
 
-# SDK calls implemented by the runtime: the NTSC-U list, rebound to PAL
-# addresses by SDK name (199 of 229; see the gaps above).
+# SDK calls implemented by the runtime: the NTSC-U list rebound to PAL
+# addresses by SDK name (199 of 229; the other 30 are the libpad and
+# hand-added wrappers covered above), then the PAL-only entries at the end.
 stubs = [
     "sceGsResetGraph@0x00108398",
     "sceGsResetPath@0x00108538",
@@ -233,6 +234,17 @@ stubs = [
     "sceVu0InnerProduct@0x0013B6F0",
     "sceVu0Normalize@0x0013B720",
     "sceVu0ApplyMatrix@0x0013C680",
+    # Wrappers ps2_analyzer misses (names.manual.csv).
+    "sceSifLoadModule@0x0011FA20",
+    "sceCdSearchFile@0x0012A970",
+    # libpad2 / libdbc (PAL controller input).
+    "sceDbcInit@0x0038C180",
+    "scePad2Init@0x0038D158",
+    "scePad2CreateSocket@0x0038D200",
+    "scePad2Read@0x0038D360",
+    "scePad2GetButtonProfile@0x0038D438",
+    "scePad2GetState@0x0038D508",
+    "scePad2GetButtonInfo@0x0038D648",
 ]
 
 skip = [

@@ -1,0 +1,7 @@
+# Hand-identified functions, applied by tools/oracle/apply_analyzer_names.py
+# --names after the ps2_analyzer pass. Same rule as SLUS_212.07/names.manual.csv:
+# the identification must be checkable from the disassembly alone.
+Name,Start,Why
+sceSifLoadModule,0x0011FA20,"Same wrapper as NTSC-U at the same address: sets $t0=0 (dontwait) and $a3=$sp, then jal _sceSifLoadModule (0x0011F7F8)."
+sceCdSearchFile,0x0012A970,"Same wrapper as NTSC-U at the same address: jal sceCdLayerSearchFile (0x0012A670) with $a2=0 (layer) in the delay slot. The PAL disc is 3.79 GiB, single layer."
+memalign,0x001301D0,"Public wrapper over _memalign_r (0x00130238) bracketed by __malloc_lock (0x00131248), as NTSC-U 0x00131890."
