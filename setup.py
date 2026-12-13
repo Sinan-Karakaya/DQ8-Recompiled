@@ -32,6 +32,11 @@ DEFAULT_ASSETS_DIR = REPO_ROOT.parent / "Assets"
 
 DEFAULT_VERSION = "SLUS_212.07"
 EXTRACTED_DIRS = {"SLUS_212.07": "Extracted_Usa", "SLES_539.74": "Extracted_Eur"}
+# MWo3 overlays per version; PAL ships no VIEWER.BIN.
+OVERLAYS = {
+    "SLUS_212.07": ("title", "casino", "viewer", "battle", "menu", "shop"),
+    "SLES_539.74": ("title", "casino", "battle", "menu", "shop"),
+}
 
 CHUNK_SIZE = 4 * 1024 * 1024
 
@@ -213,12 +218,13 @@ def cmd_extract(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_recompile(args: argparse.Namespace) -> None:
-    if args.version != "SLUS_212.07":
-        sys.exit("recompile: the complete runtime function maps currently target SLUS_212.07")
+    if args.version not in OVERLAYS:
+        sys.exit(f"recompile: unsupported version '{args.version}' "
+                 f"(supported: {', '.join(OVERLAYS)})")
     extracted = Path(args.extracted).resolve()
     recompiler = Path(args.recompiler).resolve()
     config_dir = CONFIG_DIR / args.version
-    overlays = ("title", "casino", "viewer", "battle", "menu", "shop")
+    overlays = OVERLAYS[args.version]
     required = [recompiler, extracted / args.version,
                 *(extracted / "BIN" / f"{name.upper()}.BIN" for name in overlays)]
     for path in required:
@@ -308,7 +314,7 @@ def main() -> None:
     p_recompile = sub.add_parser("recompile",
                                  help="recompile the ELF + overlays to C++ and rebuild the VU1 programs")
     p_recompile.add_argument("--version", default="SLUS_212.07")
-    p_recompile.add_argument("--extracted", required=True, help="extracted NTSC-U disc tree")
+    p_recompile.add_argument("--extracted", required=True, help="extracted disc tree for --version")
     p_recompile.add_argument("--recompiler", default=str(
         REPO_ROOT / "build/ps2recomp-standalone/ps2xRecomp/ps2_recomp"))
     p_recompile.set_defaults(func=cmd_recompile)
