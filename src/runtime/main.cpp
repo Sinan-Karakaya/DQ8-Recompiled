@@ -24,6 +24,7 @@
 #include "runtime/ps2_native_iop.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_threaded_backend.h"
+#include "runtime/gs/gs_cpu_backend.h"
 #include "screen_size.h"
 #include "vu_bounds.h"
 #include "../../tools/runtime/render_cadence.h"
@@ -398,6 +399,17 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr, "[dq8] --gs=%s: expected sw or sdlgpu\n", rasterBackend.c_str());
         return 1;
+    }
+    else if (const char *worker = std::getenv("DQ8_GS_WORKER"); worker && std::string(worker) == "1")
+    {
+        // Software rasterising on its own thread, overlapping the EE. Opt-in:
+        // reads of GS memory then wait for the queue to drain.
+        runtime.gs().setRasterBackend(std::make_unique<GSThreadedBackend>(std::make_unique<GSCpuBackend>(), [] {
+            const char *mib = std::getenv("DQ8_GS_QUEUE_MB");
+            const long value = mib ? std::atol(mib) : 0;
+            return static_cast<size_t>(value > 0 ? value : 4) * 1024u * 1024u;
+        }()));
+        std::printf("[dq8] software GS on its own thread\n");
     }
 
     if (!runtime.loadELF(elfPath))

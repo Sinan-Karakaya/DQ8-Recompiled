@@ -1,13 +1,18 @@
 #!/bin/bash
-# Dragon Quest VIII speed test. Boots the game with no input, lets the
-# title-screen fly-over (real-time 3D field) play, measures it and quits on its
-# own after a few minutes. Results go to ports/dq8/bench/<date-time>/:
+# Dragon Quest VIII speed test. Plays a fixed stretch of the game by itself,
+# measures it and quits on its own after a few minutes:
+#   - with an adventure log on the memory card: loads it and measures the
+#     prologue in Trodain castle, the real-time 3D engine (scene "prologue")
+#   - without one: measures the opening movie on the title screen ("movie")
+# Results go to ports/dq8/bench/<date-time>/:
 #   perf.log     speed every 10 s; the RESULT line is the score
 #   profile.txt  where the CPU time went (read it with
 #                tools/perf/symbolize_profile.py and the unstripped binary)
 #   device.txt   CPU, clocks, memory and graphics drivers of this device
 #   shots/       a screenshot every 300 guest frames, to check what ran
-# Your saves are not touched: it runs on a copy of your memory card.
+# Your saves are not touched: it runs on a copy of a memory card, the one in
+# ports/dq8/bench/mc0-prologue if present (so every device loads the same log),
+# else yours.
 
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
 
@@ -72,16 +77,33 @@ fi
   echo "== busiest processes"; top -b -n 1 2>/dev/null | head -n 20
 } > "$OUT/device.txt" 2>&1
 
-# A fresh copy of your memory card every run: its system settings skip the
-# first-boot questions. With no card yet, answer them (screen size, then sound)
-# with scripted presses, timed in guest frames like everything else here.
+# A fresh copy of the memory card every run. Scripted presses are timed in
+# guest frames, so they land at the same point of the game on any device.
 rm -rf "$GAMEDIR/bench/mc0"
 mkdir -p "$GAMEDIR/bench/mc0"
-if [ -n "$(ls -A "$GAMEDIR/disc/mc0" 2>/dev/null)" ]; then
-  cp -r "$GAMEDIR/disc/mc0/." "$GAMEDIR/bench/mc0/"
-else
-  export DQ8_PAD_SCRIPT="400 CROSS 6; 460 CROSS 6; 520 CROSS 6"
+CARD=""
+if [ -n "$(ls -A "$GAMEDIR/bench/mc0-prologue" 2>/dev/null)" ]; then
+  CARD="$GAMEDIR/bench/mc0-prologue"
+elif [ -n "$(ls -A "$GAMEDIR/disc/mc0" 2>/dev/null)" ]; then
+  CARD="$GAMEDIR/disc/mc0"
 fi
+if [ -n "$CARD" ] && ls "$CARD"/*dq8* >/dev/null 2>&1; then
+  cp -r "$CARD/." "$GAMEDIR/bench/mc0/"
+  SCENE=prologue
+  # Skip the logos and the movie, Start at the title, Continue, card slot 1,
+  # first adventure log. Nothing is drawn until just before the measured
+  # stretch, so the menus go by at the speed of the game logic alone.
+  export DQ8_PAD_SCRIPT="320 CROSS 6; 400 CROSS 6; 480 CROSS 6; 560 CROSS 6; 640 CROSS 6; 720 CROSS 6; 800 CROSS 6; 1000 START 6; 1100 CROSS 6; 1200 CROSS 6; 1300 CROSS 6; 1400 CROSS 6; 1500 CROSS 6; 1580 CROSS 6"
+  export DQ8_GS_DRAW_FROM_VSYNC=2150 DQ8_MEASURE_FROM_VSYNC=2200 DQ8_EXIT_AT_VSYNC=3400
+else
+  SCENE=movie
+  # No card yet: answer the first-boot questions (screen size, then sound).
+  [ -z "$CARD" ] && export DQ8_PAD_SCRIPT="400 CROSS 6; 460 CROSS 6; 520 CROSS 6"
+  [ -n "$CARD" ] && cp -r "$CARD/." "$GAMEDIR/bench/mc0/"
+  # The middle of the opening movie, whichever way the boot went.
+  export DQ8_MEASURE_FROM_VSYNC=1400 DQ8_EXIT_AT_VSYNC=2300
+fi
+echo "scene=$SCENE" >> "$OUT/device.txt"
 
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
@@ -89,17 +111,15 @@ export PS2X_FULLSCREEN=1
 export DQ8_SKIP_MOVIES=1
 export DQ8_PERF_LOG="$OUT/perf.log" DQ8_PERF_INTERVAL=10
 export DQ8_PROFILE="$OUT/profile.txt"
-# Measure guest vsyncs 1400-2300: the middle of the fly-over, whichever way the
-# boot went. The wall-clock cap only matters on a device too slow to get there
-# in 15 minutes.
-export DQ8_MEASURE_FROM_VSYNC=1400 DQ8_EXIT_AT_VSYNC=2300 DQ8_EXIT_AFTER=900
+# The wall-clock cap only matters on a device too slow to finish in 15 minutes.
+export DQ8_EXIT_AFTER=900
 export DQ8_GFX_SCREENSHOT_DIR="$OUT/shots" DQ8_GFX_SCREENSHOT_EVERY=300
 
-echo "Benchmark running; it quits by itself. Results: $OUT"
+echo "Benchmark ($SCENE) running; it quits by itself. Results: $OUT"
 $GPTOKEYB "dq8" &
 pm_platform_helper "$GAMEDIR/dq8"
 ./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en
 echo "dq8 exit code $?"
-grep "RESULT" "$OUT/perf.log"
+echo "scene $SCENE: $(grep RESULT "$OUT/perf.log")"
 sync
 pm_finish
