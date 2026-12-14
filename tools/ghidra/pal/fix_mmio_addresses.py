@@ -5,9 +5,11 @@ as lui+ori / lui+addiu, and ps2_recomp then emits a load/store of that base:
 `lui v0,0x1000; ori v0,0x1010; lw v0,0(v0)` reads T0_COUNT instead of T2_MODE.
 This walks back from each site to the instruction that set the base register,
 replays lui/ori/addiu/daddiu on it, and adds the access offset.
-Usage: fix_mmio_addresses.py <elf> <dq8.toml> [--apply]"""
+Usage: fix_mmio_addresses.py <elf> <dq8.toml> [--only-timers] [--apply]"""
 import re,struct,sys
 elf,toml=sys.argv[1],sys.argv[2]; apply='--apply' in sys.argv
+# --only-timers: rewrite only EE timer registers (0x10000000-0x10001FFF)
+only_timers='--only-timers' in sys.argv
 f=open(elf,'rb').read()
 ph,=struct.unpack_from('<I',f,0x1C); n,=struct.unpack_from('<H',f,0x2C)
 segs=[struct.unpack_from('<IIIII',f,ph+i*32) for i in range(n)]
@@ -42,10 +44,11 @@ def sub(m):
     r=resolve(site)
     if r is None: unresolved+=1; return m.group(0)
     phys=r&0x1fffffff if r>=0xa0000000 else r
+    if only_timers and not (0x10000000<=phys<0x10002000): return m.group(0)
     if phys!=old:
         changed+=1
         if '-v' in sys.argv: print(f'{site:#x}: {old:#x} -> {phys:#x}')
-        return f'"{m.group(1)}" = "0x{phys:08x}"'
+        return f'"0x{m.group(1)}" = "0x{phys:08x}"'
     return m.group(0)
 body=re.sub(r'"(0x[0-9A-Fa-f]+)"\s*=\s*"0x([0-9A-Fa-f]+)"',lambda m: sub(type('M',(),{'group':lambda s,k: m.group(0) if k==0 else (m.group(1)[2:] if k==1 else m.group(2))})()),body)
 print('changed',changed,'unresolved',unresolved,file=sys.stderr)

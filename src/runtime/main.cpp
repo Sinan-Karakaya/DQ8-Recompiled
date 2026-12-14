@@ -213,6 +213,11 @@ int main(int argc, char **argv)
         {
             isoPath = arg.substr(6);
         }
+        else if (arg.rfind("--language=", 0) == 0)
+        {
+            // Console language read by the PAL disc (en, fr, es, de, it).
+            setenv("PS2X_LANGUAGE", arg.c_str() + 11, 1);
+        }
         else if (arg.rfind("--cd-root=", 0) == 0)
         {
             cdRoot = arg.substr(10);
@@ -228,6 +233,7 @@ int main(int argc, char **argv)
                         "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run\n"
                         "                   (default: the in-game menu's setting)\n"
                         "  --mute           run the sound driver without playing anything\n"
+                        "  --language=xx    console language: en, fr, es, de, it (PAL disc)\n"
                         "  --trace-printf   restore retail debug logging through the guest formatter\n"
                         "                   Set PS2X_DECI2_LOG_LIMIT=0 to remove the log limit.\n",
                         kDefaultEntryPoint);
