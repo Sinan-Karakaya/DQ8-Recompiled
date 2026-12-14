@@ -70,6 +70,15 @@ target_include_directories(dq8-gs-trace-replay PRIVATE
     "${PS2X_RUNTIME}/include"
     "${PS2X_RUNTIME}/include/runtime")
 target_link_libraries(dq8-gs-trace-replay PRIVATE dq8_gfx_gs)
+# processGIFPacketSegments against processGIFPacket on gathered bytes.
+add_executable(dq8-gif-segment-tests gif_segment_tests.cpp
+    guest_stubs.cpp
+    "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+    "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp")
+target_include_directories(dq8-gif-segment-tests PRIVATE "${PS2X_RUNTIME}/include")
+target_link_libraries(dq8-gif-segment-tests PRIVATE Threads::Threads dq8_gfx_gs)
+add_test(NAME gif-segments COMMAND dq8-gif-segment-tests)
+
 if(TARGET dq8_gfx_sdlgpu)
     target_link_libraries(dq8-gs-trace-replay PRIVATE dq8_gfx_sdlgpu)
     target_compile_definitions(dq8-gs-trace-replay PRIVATE DQ8_TRACE_REPLAY_HAS_SDLGPU=1)
