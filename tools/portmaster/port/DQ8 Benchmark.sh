@@ -69,6 +69,8 @@ fi
   ls -la /usr/lib/libvulkan* /usr/lib64/libvulkan* /usr/lib/aarch64-linux-gnu/libvulkan* 2>&1
   ls -la /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/lib/vulkan 2>&1
   cat /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2>/dev/null
+  echo "-- GPU driver libraries"
+  ls /usr/lib /usr/lib64 2>/dev/null | grep -iE "vk|vulkan|pvr|img|usc|mali|gles|egl" | sort -u
   echo "== gl and sdl"
   ls -la /usr/lib/libGLES* /usr/lib/libEGL* /usr/lib/libSDL2* /usr/lib/libSDL3* /usr/lib/libgbm* \
          /usr/lib/libpvr* /usr/lib/libsrv* /usr/lib/libmali* 2>&1
