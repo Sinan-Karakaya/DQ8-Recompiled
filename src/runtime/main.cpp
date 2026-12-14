@@ -16,6 +16,7 @@
 #include <string>
 
 #include "ps2_runtime.h"
+#include "disc_extract.h"
 #include "game_addresses.h"
 #include "ps2_recompiled_functions.h"
 #include "runtime/ee_scheduler.h"
@@ -222,6 +223,11 @@ int main(int argc, char **argv)
         {
             cdRoot = arg.substr(10);
         }
+        else if (arg.rfind("--extract-boot-files=", 0) == 0)
+        {
+            // Prepares a cdrom0: directory for running from the disc image.
+            return dq8::extractBootFiles(isoPath, arg.substr(21));
+        }
         else if (arg == "-h" || arg == "--help")
         {
             std::printf("usage: dq8 <path-to-%s> [options]\n", dq8::addr::kGameVersion);
@@ -229,6 +235,9 @@ int main(int argc, char **argv)
                         "  --entry=0xADDR   override the start PC (default 0x%08X = crt0_start)\n"
                         "  --iso=PATH       disc image for sector reads, including HD6 archives\n"
                         "  --cd-root=DIR    cdrom0: directory (default: the ELF's directory)\n"
+                        "  --extract-boot-files=DIR\n"
+                        "                   with --iso before it: copy the files opened by name\n"
+                        "                   (ELF, modules, overlays) out of the image into DIR, then exit\n"
                         "  --gs=BACKEND     raster backend: sw (default) or sdlgpu\n"
                         "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run\n"
                         "                   (default: the in-game menu's setting)\n"

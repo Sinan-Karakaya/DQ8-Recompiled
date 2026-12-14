@@ -55,6 +55,20 @@
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
     },
     {
+      "name": "linux-arm64-portmaster",
+      "displayName": "Linux ARM64 handhelds (PortMaster)",
+      "description": "aarch64 handhelds: SDL2 window, OpenGL ES 2 presentation, static libstdc++. Needs DQ8_SYSROOT (tools/portmaster/mksysroot.sh).",
+      "inherits": "base",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-aarch64-clang.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld -Wl,--as-needed -static-libstdc++ -static-libgcc",
+        "PLATFORM": "SDL",
+        "OPENGL_VERSION": "ES 2.0"
+      },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
       "name": "macos-arm64",
       "hidden": true,
       "inherits": "base",
@@ -79,6 +93,7 @@
     { "name": "linux-x86_64-release", "configurePreset": "linux-x86_64-release" },
     { "name": "linux-arm64-debug", "configurePreset": "linux-arm64-debug" },
     { "name": "linux-arm64-release", "configurePreset": "linux-arm64-release" },
+    { "name": "linux-arm64-portmaster", "configurePreset": "linux-arm64-portmaster" },
     { "name": "macos-arm64-debug", "configurePreset": "macos-arm64-debug" },
     { "name": "macos-arm64-release", "configurePreset": "macos-arm64-release" }
   ]

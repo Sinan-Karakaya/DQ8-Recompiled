@@ -2,6 +2,7 @@
 
 add_executable(dq8
     main.cpp
+    disc_extract.cpp
 )
 
 # The ELF, the disc image, saves and settings are opened by narrow paths.
@@ -94,6 +95,9 @@ if(DQ8_LINK_GENERATED)
     # Linked last, after everything that calls into the runtime.
     set(DQ8_GAME_ARCHIVES ${DQ8_GENERATED_TARGETS} ps2_runtime)
     target_compile_definitions(dq8 PRIVATE DQ8_LINK_GENERATED=1)
+    # main.cpp includes ps2_runtime.h, whose SIMD helpers need sse2neon on
+    # ARM64. The SDL GPU backend brought this in; builds without SDL3 have none.
+    target_link_libraries(dq8 PRIVATE dq8_host_simd)
     # On Windows the runtime's FFmpeg is DLLs; the launcher starts dq8.exe from
     # this build folder, so they go beside it. Elsewhere this does nothing.
     ps2x_stage_ffmpeg_runtime_dlls(dq8)

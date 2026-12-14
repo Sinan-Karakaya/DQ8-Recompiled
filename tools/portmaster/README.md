@@ -1,0 +1,34 @@
+# Dragon Quest VIII on aarch64 handhelds (PortMaster)
+
+The game draws on the CPU (software GS); the GPU only shows the finished
+frame, through SDL2 and OpenGL ES 2. That runs on handhelds such as the TrimUI
+Smart Pro with Knulli.
+
+The binary is a translation of the game's own code, so it cannot be shipped:
+everyone builds it from their own disc.
+
+## Build (Linux or WSL2, x86-64)
+
+1. Tools: `clang`, `lld`, `llvm`, `cmake`, `ninja-build`, `mmdebstrap`, `git`.
+2. Sysroot (Ubuntu 22.04 arm64, glibc 2.35) with a static FFmpeg for movies:
+
+       git clone --depth 1 --branch n7.1 https://github.com/FFmpeg/FFmpeg ~/ffmpeg-src
+       tools/portmaster/mksysroot.sh ~/dq8-sysroot ~/ffmpeg-src
+
+3. Recompile the game from your disc as for the PC build (`setup.py`), then:
+
+       export DQ8_SYSROOT=~/dq8-sysroot
+       cmake --preset linux-arm64-portmaster -DDQ8_GAME_VERSION=SLES_539.74 \
+             -DDQ8_LINK_GENERATED=ON -DDQ8_LINK_OVERLAYS=ON
+       cmake --build build/linux-arm64-portmaster
+
+4. Package:
+
+       tools/portmaster/package.sh build/linux-arm64-portmaster out es
+
+## Install
+
+Copy `out/ports/*` into the handheld's `ports` folder and your PAL disc image
+into `ports/dq8/game/`. The first launch copies about 4 MB of small files out of
+the image into `ports/dq8/disc/`; everything else is read from the image.
+Saves go to `ports/dq8/disc/mc0/`. The language is set in `ports/dq8/dq8.conf`.

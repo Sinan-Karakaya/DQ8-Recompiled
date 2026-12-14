@@ -1,0 +1,1 @@
+Put your Dragon Quest VIII PAL disc image (SLES-53974, .iso) in this folder.
