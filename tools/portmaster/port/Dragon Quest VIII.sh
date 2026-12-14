@@ -28,11 +28,14 @@ LANGUAGE=en
 [ -f "$GAMEDIR/dq8.conf" ] && LANGUAGE=$(sed -n 's/^language=//p' "$GAMEDIR/dq8.conf" | head -n 1)
 
 ISO=$(ls "$GAMEDIR"/game/*.iso "$GAMEDIR"/game/*.ISO 2>/dev/null | head -n 1)
-if [ -z "$ISO" ] || [ ! -x "$GAMEDIR/dq8" ]; then
+if [ -z "$ISO" ] || [ ! -f "$GAMEDIR/dq8" ]; then
   echo "Missing ports/dq8/dq8 or a disc image in ports/dq8/game/ (see README.md)."
   sleep 5
   exit 1
 fi
+
+# Copies over the network or from Windows can drop the executable bit.
+chmod +x "$GAMEDIR/dq8"
 
 # The runtime reads the disc image directly; only the few files the game
 # opens by name are copied out, once.
