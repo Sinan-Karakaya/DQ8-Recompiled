@@ -126,7 +126,21 @@ env | grep -E "^DQ8_GS|^PS2X" | sort >> "$OUT/device.txt"
 echo "Benchmark ($SCENE) running; it quits by itself. Results: $OUT"
 $GPTOKEYB "dq8" &
 pm_platform_helper "$GAMEDIR/dq8"
-./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en
+./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en &
+DQ8_PID=$!
+# Every 30 s, per thread: CPU time, time spent waiting for a CPU, and how
+# often it slept by itself or was pushed off (sched.txt).
+(
+  while kill -0 "$DQ8_PID" 2>/dev/null; do
+    sleep 30
+    echo "== $(date +%T)"
+    for t in /proc/"$DQ8_PID"/task/*; do
+      echo "$(cat "$t/comm" 2>/dev/null) schedstat=$(cat "$t/schedstat" 2>/dev/null)" \
+           "$(grep -E '^(voluntary|nonvoluntary)_ctxt_switches' "$t/status" 2>/dev/null | tr -s '\t\n' '  ')"
+    done
+  done
+) > "$OUT/sched.txt" 2>&1 &
+wait "$DQ8_PID"
 echo "dq8 exit code $?"
 echo "scene $SCENE: $(grep RESULT "$OUT/perf.log")"
 sync
