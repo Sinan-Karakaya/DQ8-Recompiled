@@ -19,7 +19,7 @@ option(DQ8_LINK_OVERLAYS
     OFF)
 
 if(DQ8_LINK_GENERATED)
-    target_sources(dq8 PRIVATE screen_size.cpp vu_bounds.cpp)
+    target_sources(dq8 PRIVATE screen_size.cpp vu_bounds.cpp perf_monitor.cpp)
     if(NOT TARGET ps2_runtime)
         message(FATAL_ERROR
             "DQ8_LINK_GENERATED=ON but the ps2_runtime target does not exist. "

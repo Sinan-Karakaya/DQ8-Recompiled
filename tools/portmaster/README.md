@@ -32,3 +32,20 @@ Copy `out/ports/*` into the handheld's `ports` folder and your PAL disc image
 into `ports/dq8/game/`. The first launch copies about 4 MB of small files out of
 the image into `ports/dq8/disc/`; everything else is read from the image.
 Saves go to `ports/dq8/disc/mc0/`. The language is set in `ports/dq8/dq8.conf`.
+
+## Measuring speed
+
+`DQ8 Benchmark` (in the same Ports list) boots without input, measures the
+title-screen fly-over (guest vsyncs 1400 to 2300) and quits by itself. Results
+land in `ports/dq8/bench/<date-time>/`: the `RESULT` line of `perf.log` is the
+score (percent of full speed and frames per second), `device.txt` describes
+the device, `shots/` shows what ran. To see where the time went, symbolize the
+profile against the unstripped binary of the same build, or a symbol file
+exported from it:
+
+    python3 tools/perf/symbolize_profile.py --export-symbols \
+        build/linux-arm64-portmaster/src/runtime/dq8 dq8.syms.gz
+    python3 tools/perf/symbolize_profile.py profile.txt --symbols dq8.syms.gz
+
+The same instrumentation works on any Linux build through environment
+variables (`src/runtime/perf_monitor.h`).

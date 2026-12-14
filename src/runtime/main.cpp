@@ -17,6 +17,7 @@
 
 #include "ps2_runtime.h"
 #include "disc_extract.h"
+#include "perf_monitor.h"
 #include "game_addresses.h"
 #include "ps2_recompiled_functions.h"
 #include "runtime/ee_scheduler.h"
@@ -181,6 +182,7 @@ int main(int argc, char **argv)
     std::string elfPath;
     std::string isoPath;
     std::string cdRoot;
+    std::string mcRoot;
     uint32_t entryPoint = kDefaultEntryPoint;
     bool tracePrintf = false;
     bool sound = true;
@@ -223,6 +225,10 @@ int main(int argc, char **argv)
         {
             cdRoot = arg.substr(10);
         }
+        else if (arg.rfind("--mc-root=", 0) == 0)
+        {
+            mcRoot = arg.substr(10);
+        }
         else if (arg.rfind("--extract-boot-files=", 0) == 0)
         {
             // Prepares a cdrom0: directory for running from the disc image.
@@ -235,6 +241,7 @@ int main(int argc, char **argv)
                         "  --entry=0xADDR   override the start PC (default 0x%08X = crt0_start)\n"
                         "  --iso=PATH       disc image for sector reads, including HD6 archives\n"
                         "  --cd-root=DIR    cdrom0: directory (default: the ELF's directory)\n"
+                        "  --mc-root=DIR    memory card directory (default: mc0 next to the ELF)\n"
                         "  --extract-boot-files=DIR\n"
                         "                   with --iso before it: copy the files opened by name\n"
                         "                   (ELF, modules, overlays) out of the image into DIR, then exit\n"
@@ -403,7 +410,7 @@ int main(int argc, char **argv)
     // configureIoPathsFromElf(), which overwrites cdRoot with the ELF's own
     // directory. That default is already correct when the ELF is read straight
     // out of an extracted disc tree, so --cd-root only matters when it is not.
-    if (!isoPath.empty() || !cdRoot.empty())
+    if (!isoPath.empty() || !cdRoot.empty() || !mcRoot.empty())
     {
         PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();
         if (!isoPath.empty())
@@ -414,11 +421,19 @@ int main(int argc, char **argv)
         {
             paths.cdRoot = cdRoot;
         }
+        if (!mcRoot.empty())
+        {
+            paths.mcRoot = mcRoot;
+        }
         PS2Runtime::setIoPaths(paths);
         std::printf("[dq8] cd root = %s\n", paths.cdRoot.string().c_str());
         if (!paths.cdImage.empty())
         {
             std::printf("[dq8] cd image = %s\n", paths.cdImage.string().c_str());
+        }
+        if (!mcRoot.empty())
+        {
+            std::printf("[dq8] memory card = %s\n", paths.mcRoot.string().c_str());
         }
     }
 
@@ -498,7 +513,10 @@ int main(int argc, char **argv)
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         });
 #endif
+    // DQ8_PERF_LOG / DQ8_PROFILE / DQ8_EXIT_AFTER (benchmark runs).
+    dq8::perf::start(runtime);
     runtime.run();
+    dq8::perf::finish();
 
 #if defined(DQ8_HAS_SDLGPU)
     if (sdlWindowBackend)
