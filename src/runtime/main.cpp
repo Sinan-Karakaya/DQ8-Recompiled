@@ -553,6 +553,10 @@ int main(int argc, char **argv)
 #endif
     // DQ8_PERF_LOG / DQ8_PROFILE / DQ8_EXIT_AFTER (benchmark runs).
     dq8::perf::start(runtime);
+    // DQ8_HOST_SPEED=0 runs the guest unpaced (as fast as the host can):
+    // throughput measurements. Other values scale real time.
+    if (const char *speed = std::getenv("DQ8_HOST_SPEED"))
+        runtime.eeScheduler().setHostSpeed(std::atof(speed));
     runtime.run();
     dq8::perf::finish();
 
