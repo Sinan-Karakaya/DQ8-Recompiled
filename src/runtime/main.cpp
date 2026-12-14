@@ -22,6 +22,7 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "screen_size.h"
 #include "vu_bounds.h"
+#include "fast_softfloat.h"
 #include "../../tools/runtime/render_cadence.h"
 
 #if defined(DQ8_HAS_SDLGPU)
@@ -113,8 +114,28 @@ namespace
     constexpr uint32_t kDefaultEntryPoint = 0x0010008Cu;
 }
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    struct ScopedTimerPeriod {
+        bool active = (timeBeginPeriod(1u) == TIMERR_NOERROR);
+        ~ScopedTimerPeriod() {
+            if (active)
+                timeEndPeriod(1u);
+        }
+    } timerPeriod;
+#endif
     std::string elfPath;
     std::string isoPath;
     std::string cdRoot;
@@ -281,7 +302,7 @@ int main(int argc, char **argv)
                 backend = std::make_unique<GSThreadedBackend>(std::move(backend), [] {
                     const char *mib = std::getenv("DQ8_GS_QUEUE_MB");
                     const long value = mib ? std::atol(mib) : 0;
-                    return static_cast<size_t>(value > 0 ? value : 4) * 1024u * 1024u;
+                    return static_cast<size_t>(value > 0 ? value : 16) * 1024u * 1024u;
                 }());
                 std::printf("[dq8] ordered GS worker enabled\n");
             }
@@ -356,6 +377,9 @@ int main(int argc, char **argv)
 
     if (!std::getenv("DQ8_DISABLE_VU_BOUNDS_FIX") && !dq8::installVuBoundsComparisons(runtime))
         std::fprintf(stderr, "[dq8] VU bounds comparison repair could not be installed\n");
+
+    if (!std::getenv("DQ8_DISABLE_FAST_SOFTFLOAT") && !dq8::installFastSoftFloat(runtime))
+        std::fprintf(stderr, "[dq8] fast soft-float acceleration could not be installed\n");
 
     if (tracePrintf)
     {

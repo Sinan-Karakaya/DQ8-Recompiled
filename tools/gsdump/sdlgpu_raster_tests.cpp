@@ -1398,7 +1398,7 @@ bool feedbackTailRowCase(Harness &harness) {
             harness.submit(copy);
             harness.gpu->Flush();
             if (harness.gpu->stats().feedbackCopies != 1 ||
-                harness.gpu->stats().colorResolves != (gpuTail ? 1u : 0u)) {
+                harness.gpu->stats().colorResolves != ((gpuTail && psm != GS_PSM_CT32) ? 1u : 0u)) {
                 std::fprintf(stderr, "FAIL: feedback tail should upload padding without reading back the source\n");
                 return false;
             }
@@ -1476,7 +1476,7 @@ bool feedbackRightColumnCase(Harness &harness) {
             harness.gpu->Flush();
             const auto stats = harness.gpu->stats();
             if (stats.feedbackCopies != (extraColumn ? 0u : 1u) ||
-                stats.colorResolves != uint32_t(gpuTail) + uint32_t(extraColumn)) {
+                stats.colorResolves != (extraColumn ? (uint32_t(gpuTail) + 1u) : 0u)) {
                 std::fprintf(stderr, "FAIL: one-column feedback must copy GPU rows and settle only its tail "
                                      "(gpuTail=%u extra=%u copies=%llu resolves=%llu)\n",
                              gpuTail, extraColumn, static_cast<unsigned long long>(stats.feedbackCopies),
@@ -1854,7 +1854,7 @@ bool paddedLiveTargetCase(Harness &harness) {
         auto stats = harness.gpu->stats();
         if (reportBackendError(harness, "padded live target") || stats.feedbackCopies != 3u ||
             stats.texturesFromLiveTargets != 3u || stats.textureFeedbackHazards != 0u ||
-            stats.colorResolves != uint32_t(gpuTail)) {
+            stats.colorResolves != 0u) {
             std::fprintf(stderr, "FAIL: padded live targets must snapshot without resolving the source\n");
             return false;
         }

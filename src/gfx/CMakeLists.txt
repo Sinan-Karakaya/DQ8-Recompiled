@@ -104,6 +104,9 @@ if(DQ8_GFX_SDL_TARGET)
     dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_local_copy.frag"
         STAGE frag SYMBOL kGsLocalCopyFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_feedback_blur.frag"
+        STAGE frag SYMBOL kGsFeedbackBlurFragSpirv)
     if(APPLE)
         dq8_add_shader(dq8_gfx_sdlgpu FRAMEBUFFER_FETCH
             SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_draw.frag"

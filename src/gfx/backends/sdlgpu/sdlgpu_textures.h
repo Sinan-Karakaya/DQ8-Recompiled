@@ -9,6 +9,7 @@
 // local-memory page, so transfers refresh only affected texels on next use.
 #pragma once
 
+#include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
 #include "gfx/gs/gs_vram.h"
 
@@ -16,7 +17,9 @@
 
 #include <SDL3/SDL_gpu.h>
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -78,6 +81,16 @@ struct GsTextureCacheStats {
     uint64_t renderTargetSources = 0u;
     // Of those, 8-bit indexed ones built on the GPU from the target itself.
     uint64_t expandedFromTargets = 0u;
+    uint64_t hashCacheHits = 0u;
+    uint64_t expandNanos = 0u;
+    uint64_t resolveNanos = 0u;
+    uint64_t updatePsmCt32 = 0u;
+    uint64_t updatePsmT8 = 0u;
+    uint64_t updatePsmT8h = 0u;
+    uint64_t updatePsmT4 = 0u;
+    uint64_t updatePsmOther = 0u;
+    uint64_t standaloneUploadFlushes = 0u;
+    uint64_t stagedUploadFlushes = 0u;
 
     double hitRate() const {
         return lookups == 0u ? 0.0
@@ -97,7 +110,9 @@ public:
 
     // Returns the GPU texture for this draw state's TEX0/TEXA/TEXCLUT, building
     // it from local memory on a miss. Null on failure, with `error` filled.
-    SDL_GPUTexture *acquire(const GSDrawState &state, std::string &error);
+    SDL_GPUTexture *acquire(const GSDrawState &state, std::string &error,
+                            const GsRegion *sampledRegion = nullptr,
+                            GsRegion *outDeferredDirty = nullptr);
 
     // Why a range of local memory stopped being trustworthy. Kept apart
     // because the two have very different fixes: a host write really did
@@ -108,8 +123,25 @@ public:
     // Marks entries stale; repeated tile writes coalesce until the next acquire.
     void invalidate(const GsPageSet &pages, InvalidationSource source);
 
+    void setDeferredUploads(bool enabled) { m_deferredUploads = enabled; }
+    void setTimingEnabled(bool enabled) { m_timingEnabled = enabled; }
+    bool hasPendingUploads() const { return !m_pendingUploads.empty() || !m_pendingIndex8.empty(); }
+    bool hasPendingIndex8() const { return !m_pendingIndex8.empty(); }
+    bool pendingIndex8Touches(const GsPageSet &pages) const {
+        return (m_pendingIndex8SourcePages & pages).any();
+    }
+    bool recordUploads(SDL_GPUCommandBuffer *commands, std::string &error);
+    bool flushUploads(std::string &error, bool forceStandalone = false);
+    void resetUploadCursor() { m_batchUploadCursor = 0u; }
+
     const GsTextureCacheStats &stats() const { return m_stats; }
     void resetStats() { m_stats = {}; }
+    void setBeforeStandaloneSubmit(std::function<bool(std::string &)> hook) {
+        m_beforeStandaloneSubmit = std::move(hook);
+    }
+    void setActiveCommandProvider(std::function<SDL_GPUCommandBuffer *(std::string &)> provider) {
+        m_activeCommandProvider = std::move(provider);
+    }
     size_t size() const { return m_entries.size(); }
 
     // True when the next miss would clear the cache. Callers holding texture
@@ -134,6 +166,7 @@ private:
         GsPageSet texelPages;
         GsPageSet clutPages;
         GsTextureIdentity identity;
+        uint64_t uploadedClut = 0u;
         // Texels a host write has invalidated but which have not been
         // re-expanded yet. Empty means the texture is current.
         GsRegion dirty;
@@ -151,8 +184,12 @@ private:
         bool renderable = false;
     };
 
-    bool build(const GsTextureKey &key, Entry &entry, std::string &error);
+    bool build(const GsTextureKey &key, Entry &entry, std::string &error,
+               const GsRegion *sampledRegion = nullptr);
     bool resolveSource(const GsTextureKey &key, const GsRegion &region, std::string &error);
+    bool splitCpuReadyPrefix(const GsTextureKey &key, const GsRegion &region,
+                             const GsRegion *sampledRegion, GsRegion &outPrefix,
+                             GsRegion &outDeferred) const;
     // Pages a palette read needs current in local memory.
     void markClutReads(const GsTextureKey &key, GsPageSet &pages) const;
     // An 8-bit indexed texture whose texels a native CT32 target holds is
@@ -164,7 +201,8 @@ private:
     void buildPalette(const GsTextureKey &key);
     void checkAgainstCpu(const GsTextureKey &key, Entry &entry, const GsRegion &region);
     // Re-expands and re-uploads only `entry.dirty`.
-    bool update(const GsTextureKey &key, Entry &entry, std::string &error);
+    bool update(const GsTextureKey &key, Entry &entry, std::string &error,
+                const GsRegion *sampledRegion = nullptr);
     // Re-hashes the palette window after a write to a palette page, and
     // schedules a whole-texture re-expand when it really changed.
     void refreshClut(const GsTextureKey &key, Entry &entry);
@@ -173,8 +211,21 @@ private:
     // Fills m_staging with RGBA8 for one texel rectangle. Returns the hash of
     // the raw texels it read, which is the whole texture's identity only when
     // the region is the whole texture.
-    uint64_t expand(const GsTextureKey &key, const GsRegion &region);
+    uint64_t expand(const GsTextureKey &key, const GsRegion &region, bool computeHash = true);
+    uint64_t expandInto(const GsTextureKey &key, const GsRegion &region, uint8_t *dstPixels,
+                        bool computeHash = true);
+    uint64_t readAndHashRawWhole(const GsTextureKey &key);
+    void expandFromRawWhole(const GsTextureKey &key, uint8_t *dstPixels);
+    void storeInHashCache(const GsTextureKey &key, uint64_t texels, uint64_t clut,
+                          SDL_GPUTexture *texture);
+    SDL_GPUTexture *takeFromHashCache(const GsTextureKey &key, uint64_t texels, uint64_t clut);
+    bool noteSeenHash(uint64_t signature);
+    void reservePendingUpload(size_t needed);
     bool uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
+    bool queueOrUploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
+    bool hasPendingIndex8For(SDL_GPUTexture *texture) const;
+    bool hasPendingCpuFor(SDL_GPUTexture *texture) const;
+    bool ensureBatchUploadBuffer(size_t bytes, std::string &error);
     // Transfer buffers come from a fence-guarded pool: the movie path uploads
     // dozens of regions a frame, and creating a fresh buffer per region spent
     // a quarter of the EE thread inside the driver's allocator.
@@ -198,6 +249,7 @@ private:
     mutable GsPageSet m_lastSourcePages{};
     mutable bool m_lastSourceValid = false;
     std::vector<uint8_t> m_staging;
+    std::vector<uint8_t> m_rawTexBuf;
     // Expand scratch: raw texels for one row (indices for indexed PSMs, whole
     // words when the indices ride inside a 32-bit layout), and the palette
     // resolved to final RGBA so the texel loop is one lookup per pixel.
@@ -212,6 +264,56 @@ private:
         size_t bytes = 0u;
     };
     std::vector<UploadBuffer> m_uploadPool;
+    struct PendingUpload {
+        SDL_GPUTexture *texture = nullptr;
+        GsRegion region{};
+        uint32_t offset = 0u;
+    };
+    struct PendingIndex8 {
+        GsSurface *target = nullptr;
+        SdlGpuDevice::Index8Expand expand{};
+    };
+    std::vector<PendingUpload> m_pendingUploads;
+    std::vector<uint8_t> m_pendingUploadBytes;
+    size_t m_pendingUploadSize = 0u;
+    std::vector<PendingIndex8> m_pendingIndex8;
+    std::vector<SdlGpuDevice::Index8Expand> m_index8Batch;
+    GsPageSet m_pendingIndex8SourcePages{};
+    SDL_GPUTransferBuffer *m_batchUpload = nullptr;
+    uint32_t m_batchUploadCapacity = 0u;
+    uint32_t m_batchUploadCursor = 0u;
+    bool m_deferredUploads = false;
+    bool m_timingEnabled = false;
+
+    std::array<std::vector<Entry *>, kGsPageCount> m_texelPageEntries;
+    std::array<std::vector<Entry *>, kGsPageCount> m_clutPageEntries;
+    GsPageSet m_activeTexelPages{};
+    GsPageSet m_activeClutPages{};
+
+    struct HashCacheKey {
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t psm = 0u;
+        uint32_t texa = 0u;
+        uint64_t texels = 0u;
+        uint64_t clut = 0u;
+        bool operator==(const HashCacheKey &) const = default;
+    };
+    struct HashCacheKeyHash {
+        size_t operator()(const HashCacheKey &k) const;
+    };
+    struct HashCacheEntry {
+        SDL_GPUTexture *texture = nullptr;
+        size_t bytes = 0u;
+        uint64_t lastUsed = 0u;
+    };
+    std::unordered_map<HashCacheKey, HashCacheEntry, HashCacheKeyHash> m_hashCache;
+    size_t m_hashCacheBytes = 0u;
+    uint64_t m_hashCacheClock = 0u;
+    std::array<uint64_t, 2048> m_seenTexHashes{};
+    uint32_t m_seenClock = 0u;
+    std::function<bool(std::string &)> m_beforeStandaloneSubmit;
+    std::function<SDL_GPUCommandBuffer *(std::string &)> m_activeCommandProvider;
     GsTextureCacheStats m_stats{};
 };
 

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -96,6 +97,7 @@ struct GsSurface {
     GsPageSet pages;
     // Allocated pages can overlap; only this subset may write back to VRAM.
     GsPageSet ownedPages;
+    uint32_t readbacksSinceDraw = 0u;
 
     bool ownsAnything() const { return !gpuDirty.empty(); }
     GsRegion wholeRegion() const { return {0u, 0u, width, height}; }
@@ -108,6 +110,23 @@ struct GsTargetCacheStats {
     uint64_t depthDiscards = 0u;
     uint64_t resolvedPixels = 0u;
     uint64_t refreshedPixels = 0u;
+    uint64_t resolveFenceWaits = 0u;
+    uint64_t refreshSubmits = 0u;
+    uint64_t resolveNanos = 0u;
+    uint64_t refreshNanos = 0u;
+    uint64_t resolveCallsTexture = 0u;
+    uint64_t resolveCallsHostWrite = 0u;
+    uint64_t resolveCallsColorView = 0u;
+    uint64_t resolveCallsFeedbackTail = 0u;
+    uint64_t resolveCallsOther = 0u;
+};
+
+enum class ResolveCaller : uint8_t {
+    Other = 0u,
+    Texture = 1u,
+    HostWrite = 2u,
+    ColorView = 3u,
+    FeedbackTail = 4u,
 };
 
 class GsTargetCache {
@@ -120,6 +139,11 @@ public:
 
     void setScale(uint32_t scale);
     uint32_t scale() const { return m_scale; }
+    void setTimingEnabled(bool enabled) { m_timingEnabled = enabled; }
+    void setDisplayBases(uint32_t base1, uint32_t base2) {
+        m_displayBase1 = base1;
+        m_displayBase2 = base2;
+    }
 
     void reset();
 
@@ -134,7 +158,8 @@ public:
                        std::string &error);
 
     // Makes local memory current for every surface overlapping `pages`.
-    bool resolve(const GsPageSet &pages, std::string &error);
+    bool resolve(const GsPageSet &pages, std::string &error,
+                 ResolveCaller caller = ResolveCaller::Other);
     // Before a host write to `pages`: brings back what the GPU owns there
     // and the write will not replace. `covered` are pages it writes whole.
     bool resolveForHostWrite(const GsPageSet &pages, std::string &error,
@@ -152,26 +177,57 @@ public:
     // `allowScaled`: also an upscaled owner, for readers that sample it at
     // each GS pixel's sample point.
     GsSurface *nativeOwner(const GsPageSet &pages, bool allowScaled = false);
+    GsSurface *consolidateNativeOwner(const GsPageSet &pages, bool allowScaled,
+                                      std::string &error,
+                                      SDL_GPUCommandBuffer *commands = nullptr);
     void patchHostWrite(const GsPageSet &pages, uint32_t base, uint32_t bw,
                         uint32_t x, uint32_t y, uint32_t width,
                         uint32_t firstPixel, uint32_t endPixel);
+    void patchHostWriteIndexed(const GsPageSet &pages, uint32_t base, uint32_t bw,
+                               uint32_t psm, uint32_t x, uint32_t y,
+                               uint32_t width, uint32_t height);
     // Add only pages whose requested CT32 words are not already CPU-current.
     void markReadPagesCt32(GsPageSet &pages, uint32_t base, uint32_t bw,
                            const GsRegion &region) const;
+    // Add only pages whose requested T8/T4 blocks are not already CPU-current.
+    void markReadPagesIndexed(GsPageSet &pages, uint32_t base, uint32_t bw,
+                              uint32_t psm, const GsRegion &region) const;
+    bool allBlocksCpuCurrent(uint32_t base, uint32_t bw, uint32_t psm,
+                             const GsRegion &region) const;
 
     // True when a colour surface holds pixels for `pages` that local memory
     // does not, i.e. reading those pages would need a resolve first.
     bool ownsAny(const GsPageSet &pages) const;
+    bool ownsPage(uint32_t page) const;
+    // If a native whole-page CT32 surface with matching `requiredScale` owns `page`,
+    // returns it and writes the page's GS-space top-left pixel coordinates in that surface.
+    GsSurface *findOwnedCt32Page(uint32_t page, uint32_t requiredScale,
+                                 uint32_t &outPageX, uint32_t &outPageY) const;
+    GsSurface *findOwnedFeedbackTailPage(uint32_t page, uint32_t lx, uint32_t ly,
+                                         uint32_t sw, uint32_t sh, bool allowCt24,
+                                         uint32_t &outX, uint32_t &outY,
+                                         uint32_t &outScale) const;
+    void resetUploadCursor() { m_uploadCursor = 0u; }
 
     // Brings a surface's texture up to date with local memory if needed.
     bool refresh(GsSurface &surface, std::string &error);
+    // Records refreshes and pending CPU patches for all `surfaces` into a
+    // caller-owned command buffer before its render passes begin.
+    bool recordRefreshes(const std::vector<GsSurface *> &surfaces,
+                         SDL_GPUCommandBuffer *commands,
+                         std::string &error);
 
     // Copy native CT32 pages across pitches, reinterpret matching CT32/CT16
     // views, or resolve unsupported aliases before this view uses them.
-    bool prepareColorView(GsSurface &surface, std::string &error);
+    bool needsPrepareColorView(const GsSurface &surface) const {
+        return m_lastCleanColorView != &surface;
+    }
+    bool prepareColorView(GsSurface &surface, std::string &error,
+                          SDL_GPUCommandBuffer *commands = nullptr);
 
     // Records that a draw wrote this region of a surface.
     void markDrawn(GsSurface &surface, const GsRegion &region);
+    void markDrawn(GsSurface &surface, const GsRegion &region, const GsPageSet &writtenPages);
 
     // The region of a surface the given pages cover, clipped to it.
     GsRegion regionForPages(const GsSurface &surface, const GsPageSet &pages) const;
@@ -202,12 +258,35 @@ public:
 
     const GsTargetCacheStats &stats() const { return m_stats; }
     void resetStats() { m_stats = {}; }
+    void setBeforeStandaloneSubmit(std::function<bool(std::string &)> hook) {
+        m_beforeStandaloneSubmit = std::move(hook);
+    }
 
 private:
+    struct ResolveItem {
+        GsSurface *surface = nullptr;
+        GsRegion region{};
+        GsPageSet clearPages{};
+        bool partial = false;
+        bool markNeedsUpload = false;
+    };
+
+    bool resolveItems(const std::vector<ResolveItem> &items,
+                      ResolveCaller caller,
+                      std::string &error);
+    bool recordUploadPlan(const std::vector<GsSurface *> &surfaces,
+                          SDL_GPUCommandBuffer *commands,
+                          bool includeNeedsUpload,
+                          std::string &error);
     bool resolveSurfaces(const std::vector<GsSurface *> &surfaces, std::string &error);
+    bool ensureDownloadBuffer(size_t bytes, std::string &error);
+    bool ensureUploadBuffer(size_t bytes, std::string &error);
+    bool ensureStagingTexture(SDL_GPUTexture *&texture, uint32_t &capWidth, uint32_t &capHeight,
+                              uint32_t width, uint32_t height, const char *label, std::string &error);
     bool applyCpuPatches(GsSurface &surface, std::string &error);
     bool importColorPages(GsSurface &surface, const std::vector<GsSurface *> &sources,
-                           std::string &error);
+                          std::string &error,
+                          SDL_GPUCommandBuffer *commands = nullptr);
     bool resolveSurface(GsSurface &surface, std::string &error);
     // By value, not by reference: callers pass surface.gpuDirty, which this
     // clears partway through.
@@ -218,15 +297,18 @@ private:
     void recomputePages(GsSurface &surface);
 
     // Point-samples the scaled texture down to one host RGBA8 image at GS
-    // resolution, or the reverse. `staging` is reused across calls.
+    // resolution.
     bool downloadScaled(GsSurface &surface, const GsRegion &region,
                         std::vector<uint8_t> &out, std::string &error);
-    bool uploadNative(GsSurface &surface, const GsRegion &region,
-                      const std::vector<uint8_t> &pixels, std::string &error);
+    bool flushBeforeStandalone(std::string &error) const {
+        return !m_beforeStandaloneSubmit || m_beforeStandaloneSubmit(error);
+    }
 
     SdlGpuDevice &m_device;
     GsVram &m_vram;
     uint32_t m_scale = 1u;
+    bool m_timingEnabled = false;
+    std::function<bool(std::string &)> m_beforeStandaloneSubmit;
     std::vector<std::unique_ptr<GsSurface>> m_surfaces;
     std::vector<uint8_t> m_staging;
     struct CpuWords { uint64_t generation = 0u; uint64_t mask = 0u; };
@@ -234,6 +316,20 @@ private:
     std::array<CpuWords, kGsVramBytes / 256u> m_cpuWords{};
     SDL_GPUTransferBuffer *m_upload = nullptr;
     uint32_t m_uploadCapacity = 0u;
+    uint32_t m_uploadCursor = 0u;
+    SDL_GPUTransferBuffer *m_download = nullptr;
+    uint32_t m_downloadCapacity = 0u;
+    SDL_GPUTexture *m_resolveStaging = nullptr;
+    uint32_t m_resolveStagingWidth = 0u;
+    uint32_t m_resolveStagingHeight = 0u;
+    SDL_GPUTexture *m_refreshStaging = nullptr;
+    uint32_t m_refreshStagingWidth = 0u;
+    uint32_t m_refreshStagingHeight = 0u;
+    std::vector<uint32_t> m_patchRow;
+    std::vector<uint32_t> m_patchWide;
+    const GsSurface *m_lastCleanColorView = nullptr;
+    uint32_t m_displayBase1 = 0xFFFFFFFFu;
+    uint32_t m_displayBase2 = 0xFFFFFFFFu;
     GsTargetCacheStats m_stats{};
 };
 

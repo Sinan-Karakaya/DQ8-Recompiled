@@ -37,6 +37,7 @@ extern std::atomic<uint64_t> g_gsFrontendPacketNanos;
 extern std::atomic<uint64_t> g_gsFrontendPacketCount;
 extern std::atomic<uint64_t> g_gsUploadNativeNanos;
 extern std::atomic<uint64_t> g_gsUploadNativeCount;
+extern std::atomic<uint64_t> g_gsFrontendCulledZero;
 }
 
 // The movie and EE counters live in ps2xRuntime's MPEG stub and EE scheduler.
@@ -61,6 +62,33 @@ extern std::atomic<uint64_t> g_eeProcessPendingEventsCount;
 extern std::atomic<uint64_t> g_eeEnterGuestCount;
 extern std::atomic<uint32_t> g_mpegDemuxThreadId;
 extern std::atomic<uint32_t> g_mpegGetPictureThreadId;
+extern std::atomic<uint64_t> g_eeVu0Calls;
+extern std::atomic<uint64_t> g_eeVu0Nanos;
+extern std::atomic<uint64_t> g_eeVifFlushCalls;
+extern std::atomic<uint64_t> g_eeVifFlushNanos;
+extern std::atomic<uint64_t> g_eeDispatchBranchCalls;
+extern std::atomic<uint64_t> g_eeCheckpointCalls;
+extern std::atomic<uint64_t> g_eeDmaChainCalls;
+extern std::atomic<uint64_t> g_eeDmaChainNanos;
+extern std::atomic<uint64_t> g_dq8VuBoundsCalls;
+extern std::atomic<uint64_t> g_dq8VuBoundsNanos;
+extern std::atomic<uint64_t> g_vu1StageBusyNanos;
+extern std::atomic<uint64_t> g_vu1StageWaitNanos;
+extern std::atomic<uint64_t> g_eeWaitEventNanos;
+extern std::atomic<uint64_t> g_vif1UnpackNanos;
+extern std::atomic<uint64_t> g_vif1UnpackFastCalls;
+extern std::atomic<uint64_t> g_vif1UnpackSlowCalls;
+extern std::atomic<uint64_t> g_vif1MpgCalls;
+extern std::atomic<uint64_t> g_vif1MpgSameCalls;
+extern std::atomic<uint64_t> g_vu1CompNanos;
+extern std::atomic<uint64_t> g_vu1CompCalls;
+extern std::atomic<uint64_t> g_vu1CompPairs;
+extern std::atomic<uint64_t> g_vu1InterpNanos;
+extern std::atomic<uint64_t> g_vu1InterpCalls;
+extern std::atomic<uint64_t> g_vu1InterpPairs;
+extern std::atomic<uint64_t> g_vu1ExactUpperCalls;
+extern std::atomic<uint64_t> g_gifSubmitDirectCalls;
+extern std::atomic<uint64_t> g_gifSubmitQueuedCalls;
 }
 
 namespace dq8::gfx {
@@ -133,6 +161,22 @@ uint8_t colorWriteMaskFromFbmsk(uint32_t fbmsk, bool &partial) {
     return mask;
 }
 
+struct FeedbackPadding {
+    // The column tail and bottom row are separate: their bounding rectangle
+    // would include source pixels still owned by the GPU.
+    GsRegion uploads[2];
+    bool rightColumn = false;
+
+    bool operator==(const FeedbackPadding &other) const {
+        auto sameRegion = [](const GsRegion &a, const GsRegion &b) {
+            return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
+        };
+        return rightColumn == other.rightColumn &&
+               sameRegion(uploads[0], other.uploads[0]) &&
+               sameRegion(uploads[1], other.uploads[1]);
+    }
+};
+
 struct DrawBatch {
     GsSurface *color = nullptr;
     GsSurface *depth = nullptr;
@@ -156,6 +200,12 @@ struct DrawBatch {
     // batch before it.
     bool feedback = false;
     bool snapshot = false;
+    GsRegion snapshotRegion{};
+    uint32_t snapshotWidth = 0u;
+    uint32_t snapshotHeight = 0u;
+    FeedbackPadding snapshotPadding{};
+    uint32_t snapshotTailOffset = 0u;
+    uint32_t snapshotTailBytes = 0u;
 
     // Everything except the vertex range; two consecutive primitives with the
     // same answer here can share one draw call. One that needs a snapshot of
@@ -344,12 +394,12 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
     return fitsU && fitsV;
 }
 
-// The pixels a draw can write: exact for a sprite at scale 1, where the vertex
-// shader's half-pixel shift covers [ceil(x0), ceil(x1)) as samplesFitSurface
-// assumes, and padded like primitiveBounds otherwise.
+// The pixels a draw can write: exact for a sprite, where the vertex
+// shader's half-pixel shift covers [ceil(x0 * scale), ceil(x1 * scale)) as
+// samplesFitSurface assumes, and padded like primitiveBounds otherwise.
 GsRegion drawnPixels(const GSPrimitiveBatch &batch, const GsSurface &surface) {
     const GSContext &context = batch.state.context;
-    if (surface.scale != 1u || batch.state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u)
+    if (batch.state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u)
         return primitiveBounds(batch);
     const double offsetX = context.xyoffset.ofx / 16.0, offsetY = context.xyoffset.ofy / 16.0;
     const double x0 = batch.vertices[0].x - offsetX, x1 = batch.vertices[1].x - offsetX;
@@ -357,9 +407,17 @@ GsRegion drawnPixels(const GSPrimitiveBatch &batch, const GsSurface &surface) {
     for (double value : {x0, x1, y0, y1})
         if (!std::isfinite(value))
             return primitiveBounds(batch);
-    auto span = [](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
-        first = static_cast<uint32_t>(std::clamp(std::ceil(std::min(a, b)), double(low), double(high)));
-        end = static_cast<uint32_t>(std::clamp(std::ceil(std::max(a, b)), double(low), double(high)));
+    const double scale = std::max(surface.scale, 1u);
+    auto span = [scale](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
+        const double hostFirst = std::max(std::ceil(std::min(a, b) * scale), double(low) * scale);
+        const double hostLast = std::min(std::ceil(std::max(a, b) * scale) - 1.0,
+                                         double(high) * scale - 1.0);
+        if (hostFirst > hostLast) {
+            first = end = 0u;
+            return;
+        }
+        first = static_cast<uint32_t>(std::floor(hostFirst / scale));
+        end = static_cast<uint32_t>(std::floor(hostLast / scale)) + 1u;
     };
     GsRegion region;
     span(x0, x1, context.scissor.x0, context.scissor.x1 + 1u, region.x0, region.x1);
@@ -368,20 +426,20 @@ GsRegion drawnPixels(const GSPrimitiveBatch &batch, const GsSurface &surface) {
 }
 
 // The texels a draw can sample from a surface, or all of them when its
-// coordinates cannot be bounded.
+// coordinates cannot be bounded. Padded reads clamp inside the surface so
+// non-overlapping padded strips can still share one snapshot.
 GsRegion sampledTexels(const GSPrimitiveBatch &batch, const GsSurface &surface) {
     GsRegion taps;
-    if (samplesFitSurface(batch, surface, &taps) && !taps.empty())
+    samplesFitSurface(batch, surface, &taps);
+    if (!taps.empty()) {
+        taps.x0 = std::min(taps.x0, surface.width);
+        taps.y0 = std::min(taps.y0, surface.height);
+        taps.x1 = std::min(taps.x1, surface.width);
+        taps.y1 = std::min(taps.y1, surface.height);
         return taps;
+    }
     return surface.wholeRegion();
 }
-
-struct FeedbackPadding {
-    // The column tail and bottom row are separate: their bounding rectangle
-    // would include source pixels still owned by the GPU.
-    GsRegion uploads[2];
-    bool rightColumn = false;
-};
 
 bool canSnapshotFeedback(const GSPrimitiveBatch &batch, const GsSurface &surface,
                           FeedbackPadding &padding) {
@@ -430,6 +488,141 @@ bool batchTraceEnabled() {
     return enabled;
 }
 
+bool fastFeedbackEnabled() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("DQ8_GFX_FAST_FEEDBACK");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+bool fusedBlurDisabled() {
+    static const bool disabled = [] {
+        const char *value = std::getenv("DQ8_GFX_DISABLE_FUSED_BLUR");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return disabled;
+}
+
+inline bool sameDrawState(const GSDrawState &a, const GSDrawState &b) noexcept {
+    const GSContext &ca = a.context;
+    const GSContext &cb = b.context;
+    return ca.frame.fbp == cb.frame.fbp &&
+           ca.frame.fbw == cb.frame.fbw &&
+           ca.frame.psm == cb.frame.psm &&
+           ca.frame.fbmsk == cb.frame.fbmsk &&
+           ca.scissor.x0 == cb.scissor.x0 &&
+           ca.scissor.x1 == cb.scissor.x1 &&
+           ca.scissor.y0 == cb.scissor.y0 &&
+           ca.scissor.y1 == cb.scissor.y1 &&
+           ca.tex0.tbp0 == cb.tex0.tbp0 &&
+           ca.tex0.tbw == cb.tex0.tbw &&
+           ca.tex0.psm == cb.tex0.psm &&
+           ca.tex0.tw == cb.tex0.tw &&
+           ca.tex0.th == cb.tex0.th &&
+           ca.tex0.tcc == cb.tex0.tcc &&
+           ca.tex0.tfx == cb.tex0.tfx &&
+           ca.tex0.cbp == cb.tex0.cbp &&
+           ca.tex0.cpsm == cb.tex0.cpsm &&
+           ca.tex0.csm == cb.tex0.csm &&
+           ca.tex0.csa == cb.tex0.csa &&
+           ca.tex0.cld == cb.tex0.cld &&
+           ca.xyoffset.ofx == cb.xyoffset.ofx &&
+           ca.xyoffset.ofy == cb.xyoffset.ofy &&
+           ca.zbuf.zbp == cb.zbuf.zbp &&
+           ca.zbuf.psm == cb.zbuf.psm &&
+           ca.zbuf.zmask == cb.zbuf.zmask &&
+           ca.tex1 == cb.tex1 &&
+           ca.miptbp1 == cb.miptbp1 &&
+           ca.miptbp2 == cb.miptbp2 &&
+           ca.clamp == cb.clamp &&
+           ca.alpha == cb.alpha &&
+           ca.test == cb.test &&
+           ca.fba == cb.fba &&
+           a.prim.type == b.prim.type &&
+           a.prim.iip == b.prim.iip &&
+           a.prim.tme == b.prim.tme &&
+           a.prim.fge == b.prim.fge &&
+           a.prim.abe == b.prim.abe &&
+           a.prim.aa1 == b.prim.aa1 &&
+           a.prim.fst == b.prim.fst &&
+           a.prim.ctxt == b.prim.ctxt &&
+           a.prim.fix == b.prim.fix &&
+           a.texa.ta0 == b.texa.ta0 &&
+           a.texa.aem == b.texa.aem &&
+           a.texa.ta1 == b.texa.ta1 &&
+           a.texclut.cbw == b.texclut.cbw &&
+           a.texclut.cou == b.texclut.cou &&
+           a.texclut.cov == b.texclut.cov &&
+           a.pabe == b.pabe &&
+           a.scanmsk == b.scanmsk &&
+           a.dimx == b.dimx &&
+           a.dthe == b.dthe &&
+           a.colclamp == b.colclamp &&
+           a.fogR == b.fogR &&
+           a.fogG == b.fogG &&
+           a.fogB == b.fogB &&
+           a.textureWidth == b.textureWidth &&
+           a.textureHeight == b.textureHeight &&
+           a.linearFilter == b.linearFilter;
+}
+
+bool isBlockAlignedIndexedTransfer(const GSTransferCommand &command) {
+    if (command.direction != 0u || command.trxreg.rrw == 0u || command.trxreg.rrh == 0u)
+        return false;
+    const uint32_t psm = command.bitbltbuf.dpsm & 0x3fu;
+    if (psm == GS_PSM_T4)
+        return (command.trxpos.dsax & 31u) == 0u && (command.trxreg.rrw & 31u) == 0u &&
+               (command.trxpos.dsay & 15u) == 0u && (command.trxreg.rrh & 15u) == 0u;
+    if (psm == GS_PSM_T8)
+        return (command.trxpos.dsax & 15u) == 0u && (command.trxreg.rrw & 15u) == 0u &&
+               (command.trxpos.dsay & 15u) == 0u && (command.trxreg.rrh & 15u) == 0u;
+    return false;
+}
+
+bool sampledTextureBounds(const GSPrimitiveBatch &batch, GsRegion &outRegion) {
+    outRegion.clear();
+    if (batch.vertexCount == 0u || !batch.state.prim.tme)
+        return false;
+    const auto clamp = gsDecodeClamp(batch.state.context.clamp);
+    if (clamp.wrapU != kWrapClamp || clamp.wrapV != kWrapClamp)
+        return false;
+
+    const uint32_t texW = std::max<uint16_t>(batch.state.textureWidth, 1u);
+    const uint32_t texH = std::max<uint16_t>(batch.state.textureHeight, 1u);
+    double minU = 0.0, maxU = 0.0, minV = 0.0, maxV = 0.0;
+    for (uint8_t i = 0u; i < batch.vertexCount; ++i) {
+        const auto &v = batch.vertices[i];
+        double u = 0.0;
+        double tv = 0.0;
+        if (batch.state.prim.fst) {
+            u = static_cast<double>(v.u) / 16.0;
+            tv = static_cast<double>(v.v) / 16.0;
+        } else {
+            if (!std::isfinite(v.q) || v.q <= 1e-6f || !std::isfinite(v.s) || !std::isfinite(v.t))
+                return false;
+            u = (static_cast<double>(v.s) / static_cast<double>(v.q)) * texW;
+            tv = (static_cast<double>(v.t) / static_cast<double>(v.q)) * texH;
+        }
+        if (i == 0u) {
+            minU = maxU = u;
+            minV = maxV = tv;
+        } else {
+            minU = std::min(minU, u);
+            maxU = std::max(maxU, u);
+            minV = std::min(minV, tv);
+            maxV = std::max(maxV, tv);
+        }
+    }
+    const double loU = std::clamp(std::floor(minU - 1.0), 0.0, static_cast<double>(texW - 1u));
+    const double hiU = std::clamp(std::ceil(maxU + 1.0), 0.0, static_cast<double>(texW - 1u));
+    const double loV = std::clamp(std::floor(minV - 1.0), 0.0, static_cast<double>(texH - 1u));
+    const double hiV = std::clamp(std::ceil(maxV + 1.0), 0.0, static_cast<double>(texH - 1u));
+    outRegion = {static_cast<uint32_t>(loU), static_cast<uint32_t>(loV),
+                 static_cast<uint32_t>(hiU) + 1u, static_cast<uint32_t>(hiV) + 1u};
+    return !outRegion.empty();
+}
+
 } // namespace
 
 struct SdlGpuBackend::Impl {
@@ -444,13 +637,41 @@ struct SdlGpuBackend::Impl {
     GsVram vram;
     std::unique_ptr<GsTransferEngine> transfer;
     GSTransferCommand transferCommand{};
+    GsPageSet transferPages{};
+    GsPageSet transferCoveredPages{};
+    bool transferPagesValid = false;
+    bool transferCoveredValid = false;
     bool patchingHostWrite = false;
     // A host write that skipped resolving the pages it covers is still arriving.
     bool coveredTransferOpen = false;
+    bool indexedPatchTransferOpen = false;
+    uint32_t indexedPatchCompletedBands = 0u;
 
     // Counts the open covered host write if something meets it before its last
     // pixel, once; called before a draw or another transfer.
     void noteTransferInterrupted() {
+        if (indexedPatchTransferOpen) {
+            indexedPatchTransferOpen = false;
+            const GSTransferSnapshot state = transfer ? transfer->snapshot() : GSTransferSnapshot{};
+            if (state.direction == 0u && state.copiedPixels < state.totalPixels) {
+                ++stats.interruptedCoveredTransfers;
+                const uint32_t rrw = transferCommand.trxreg.rrw;
+                if (rrw != 0u && targets) {
+                    const uint32_t completedY = indexedPatchCompletedBands * 16u;
+                    const uint32_t writtenRows = std::min<uint32_t>(
+                        transferCommand.trxreg.rrh, (state.copiedPixels + rrw - 1u) / rrw);
+                    if (writtenRows > completedY) {
+                        GsPageSet partialPages;
+                        gsMarkPages(partialPages, transferCommand.bitbltbuf.dbp,
+                                    std::max<uint32_t>(transferCommand.bitbltbuf.dbw, 1u),
+                                    transferCommand.bitbltbuf.dpsm, rrw, writtenRows - completedY,
+                                    transferCommand.trxpos.dsax,
+                                    transferCommand.trxpos.dsay + completedY);
+                        targets->invalidate(partialPages, false);
+                    }
+                }
+            }
+        }
         if (!coveredTransferOpen)
             return;
         coveredTransferOpen = false;
@@ -471,7 +692,10 @@ struct SdlGpuBackend::Impl {
         GsPageSet pages;
     };
     GsPageSet pendingPages{};
+    GsPageSet pendingSurfacePages{};
+    GsPageSet pendingReadPages{};
     std::vector<PendingTarget> pendingTargets;
+    std::vector<GsSurface *> pendingRefreshSurfaces;
     void notePending(const GsSurface *color, const GsPageSet &pages) {
         pendingPages |= pages;
         for (auto &target : pendingTargets) {
@@ -485,13 +709,98 @@ struct SdlGpuBackend::Impl {
     void clearBatches() {
         batches.clear();
         pendingPages.reset();
+        pendingSurfacePages.reset();
+        pendingReadPages.reset();
         pendingTargets.clear();
+        pendingFeedbackTailSize = 0u;
+        feedbackSnapshotBatch = SIZE_MAX;
+        lastSubmitValid = false;
+        lastSubmitDeferredDirty.clear();
+    }
+
+    bool lastSubmitValid = false;
+    GSDrawState lastSubmitState{};
+    GsSurface *lastSubmitColor = nullptr;
+    GsSurface *lastSubmitSource = nullptr;
+    GsRegion lastSubmitDeferredDirty{};
+    bool lastSubmitAlphaPass = false;
+    bool lastSubmitScaleAlpha = false;
+    bool lastSubmitCheckConstAlpha = false;
+    bool lastSubmitUsesConstAlpha = false;
+    uint8_t lastSubmitConstAlpha = 0u;
+    float lastSubmitOffsetX = 0.0f;
+    float lastSubmitOffsetY = 0.0f;
+    float lastSubmitDepthScale = 0.0f;
+
+    CommandBuffer stagedCommands;
+    bool stagedHasTargetUpload = false;
+    bool stagedHasLocalCopy = false;
+    uint32_t stagedSubFlushes = 0u;
+    uint32_t stagedRenderPasses = 0u;
+    uint32_t stagedUploadCycles = 0u;
+    uint32_t vertexCursor = 0u;
+    uint32_t feedbackUploadCursor = 0u;
+
+    void resetStagedState() {
+        stagedCommands.reset();
+        stagedHasTargetUpload = false;
+        stagedHasLocalCopy = false;
+        stagedSubFlushes = 0u;
+        stagedRenderPasses = 0u;
+        stagedUploadCycles = 0u;
+        vertexCursor = 0u;
+        feedbackUploadCursor = 0u;
+        device.resetStagedUploadCursors();
+        if (targets)
+            targets->resetUploadCursor();
+        if (textures)
+            textures->resetUploadCursor();
+    }
+
+    SDL_GPUCommandBuffer *ensureStagedCommands(std::string &error) {
+        if (!stagedCommands) {
+            stagedCommands.reset(SDL_AcquireGPUCommandBuffer(device.handle()));
+            if (!stagedCommands) {
+                error = std::string("SDL_AcquireGPUCommandBuffer(staged): ") + SDL_GetError();
+                return nullptr;
+            }
+        }
+        return stagedCommands.get();
+    }
+
+    bool submitStagedCommands() {
+        if (!stagedCommands) {
+            resetStagedState();
+            return true;
+        }
+        SDL_GPUCommandBuffer *commands = stagedCommands.release();
+        stagedHasTargetUpload = false;
+        stagedHasLocalCopy = false;
+        stagedSubFlushes = 0u;
+        stagedRenderPasses = 0u;
+        stagedUploadCycles = 0u;
+        vertexCursor = 0u;
+        feedbackUploadCursor = 0u;
+        device.resetStagedUploadCursors();
+        if (targets)
+            targets->resetUploadCursor();
+        if (textures)
+            textures->resetUploadCursor();
+        if (!SDL_SubmitGPUCommandBuffer(commands))
+            return setError(std::string("SDL_SubmitGPUCommandBuffer(staged): ") + SDL_GetError());
+        ++gpuSubmits;
+        return true;
     }
 
     SDL_GPUBuffer *vertexBuffer = nullptr;
     uint32_t vertexBufferCapacity = 0u;
     SDL_GPUTransferBuffer *vertexUpload = nullptr;
     uint32_t vertexUploadCapacity = 0u;
+    SDL_GPUTransferBuffer *feedbackUpload = nullptr;
+    uint32_t feedbackUploadCapacity = 0u;
+    std::vector<uint8_t> pendingFeedbackTailBytes;
+    size_t pendingFeedbackTailSize = 0u;
+    std::vector<uint32_t> feedbackTailScratch;
     SDL_GPUTexture *dummyTexture = nullptr;
     // Snapshot textures, one per size. Copies into them cycle, so each draw
     // keeps the snapshot it sampled while later ones are taken.
@@ -503,6 +812,7 @@ struct SdlGpuBackend::Impl {
     // What the feedback batches at the end of the queue have drawn since their
     // snapshot. A draw that reads none of it can share that snapshot.
     GsRegion feedbackWritten;
+    size_t feedbackSnapshotBatch = SIZE_MAX;
 
     // Set when this backend owns the window. Present() then composes into the
     // swapchain instead of handing pixels back through host memory.
@@ -564,6 +874,10 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
     };
     ScratchTexture sharpTexture, compositeTexture, captureTexture;
+    SDL_GPUTexture *ct16TailCt32 = nullptr;
+    uint32_t ct16TailCt32W = 0u, ct16TailCt32H = 0u;
+    SDL_GPUTexture *ct16TailCt16 = nullptr;
+    uint32_t ct16TailCt16W = 0u, ct16TailCt16H = 0u;
     struct CaptureRequest {
         bool withOverlay = false;
         SdlGpuCaptureCallback done;
@@ -594,6 +908,24 @@ struct SdlGpuBackend::Impl {
     // frontend, the movie decoder -- without a profiler.
     uint64_t backendNanos = 0u;
     std::atomic<uint64_t> displayNanos{0u};
+    uint64_t flushNanos = 0u;
+    uint64_t flushCalls = 0u;
+    uint64_t gpuSubmits = 0u;
+    uint64_t recordSnapshotCalls = 0u;
+    uint64_t snapshotFeedbackCalls = 0u;
+    uint64_t presentRetireNanos = 0u;
+    uint64_t presentComposeNanos = 0u;
+    uint64_t snapFbNanos = 0u;
+    uint64_t prepViewNanos = 0u;
+    uint64_t texAcquireNanos = 0u;
+    uint64_t transferNanos = 0u;
+    uint64_t gpuLocalNanos = 0u;
+    uint64_t gpuLocalCalls = 0u;
+    uint64_t fbSnapSelfCalls = 0u;
+    uint64_t fbSnapOtherCalls = 0u;
+    uint64_t fbSnapRightColCalls = 0u;
+    uint64_t fbSnapUploadCalls = 0u;
+    uint64_t culledZeroPrimitives = 0u;
 
     // Only the stats report reads the total, and two clock reads per command
     // cost the worker a couple of percent.
@@ -635,8 +967,16 @@ struct SdlGpuBackend::Impl {
     // them first: otherwise a transfer would overwrite a region whose pending
     // draws had not happened yet, and the draws would then be applied on top.
     bool settleFor(const GsPageSet &pages, bool hostWrite = false, const GsPageSet &covered = {}) {
-        if (!flushDraws())
-            return false;
+        const bool touchesDraws =
+            !batches.empty() && ((pendingSurfacePages | pendingReadPages) & pages).any();
+        const bool touchesIdx8 =
+            textures && textures->hasPendingIndex8() && textures->pendingIndex8Touches(pages);
+        if (touchesDraws || touchesIdx8) {
+            if (!flushDraws(false))
+                return false;
+        }
+        if (!hostWrite && !targets->ownsAny(pages))
+            return true;
         std::string error;
         if (!(hostWrite ? targets->resolveForHostWrite(pages, error, covered) : targets->resolve(pages, error)))
             return setError(std::move(error));
@@ -644,7 +984,7 @@ struct SdlGpuBackend::Impl {
     }
 
     bool settleAll() {
-        if (!flushDraws())
+        if (!flushDraws(true))
             return false;
         std::string error;
         if (!targets->resolveAll(error))
@@ -665,6 +1005,19 @@ struct SdlGpuBackend::Impl {
         }
         return false;
     }
+
+    struct LocalCopyKey {
+        uint32_t psm, sbp, sbw, ssax, ssay, dbp, dbw, dsax, dsay, width, height;
+        uint32_t fromBase, fromBw, fromW, fromH, toBase, toBw, toW, toH;
+        bool operator==(const LocalCopyKey &) const = default;
+    };
+    struct LocalCopyCacheEntry {
+        LocalCopyKey key{};
+        bool valid = false;
+        GsRegion box{};
+        std::vector<uint32_t> mapping;
+    };
+    std::vector<LocalCopyCacheEntry> localCopyCache;
 
     // A local-to-local transfer between CT32 render targets, done on the GPU.
     // The CPU path reads both targets back -- a stall each, and at a scale
@@ -699,77 +1052,131 @@ struct SdlGpuBackend::Impl {
         if (!from || !to || from->scale != to->scale || !from->texture || !to->texture)
             return false;
 
-        constexpr uint32_t kGsVramBytes = 4u * 1024u * 1024u;
-        auto address = [psm](uint32_t base, uint32_t bw, uint32_t x, uint32_t y) {
-            switch (psm) {
-            case GS_PSM_T8: return GSPSMT8::addrPSMT8(base, bw, x, y);
-            case GS_PSM_CT16: return GSPSMCT16::addrPSMCT16(base, bw, x, y);
-            case GS_PSM_CT16S: return GSPSMCT16::addrPSMCT16S(base, bw, x, y);
-            default: return GSPSMCT32::addrPSMCT32(base, bw, x, y);
-            }
+        const LocalCopyKey key{
+            psm, blt.sbp, sbw, command.trxpos.ssax, command.trxpos.ssay,
+            blt.dbp, dbw, command.trxpos.dsax, command.trxpos.dsay, width, height,
+            from->base, from->bufferWidth, from->width, from->height,
+            to->base, to->bufferWidth, to->width, to->height,
         };
-        // Where each word of a page sits in a CT32 page: the inverse swizzle.
-        static const std::array<uint16_t, 2048> wordPixel = [] {
-            std::array<uint16_t, 2048> table{};
-            for (uint32_t y = 0u; y < 32u; ++y)
-                for (uint32_t x = 0u; x < 64u; ++x)
-                    table[GSPSMCT32::addrPSMCT32(0u, 1u, x, y) >> 2u] = static_cast<uint16_t>(x | (y << 8u));
-            return table;
-        }();
-        // A byte address as (pixel, byte) of a CT32 surface covering whole pages.
-        auto place = [](const GsSurface &surface, uint32_t byteAddress, uint32_t &x, uint32_t &y) {
-            const uint32_t page = (byteAddress >> 13u) % kGsPageCount;
-            const uint32_t relative = (page + kGsPageCount - (surface.base >> 5u)) % kGsPageCount;
-            const uint16_t pixel = wordPixel[(byteAddress & 8191u) >> 2u];
-            x = (relative % surface.bufferWidth) * 64u + (pixel & 0xffu);
-            y = (relative / surface.bufferWidth) * 32u + (pixel >> 8u);
-            return x < surface.width && y < surface.height;
-        };
-
-        struct Byte {
-            uint32_t x, y, byte, code;
-        };
-        std::vector<Byte> bytes;
-        std::vector<uint32_t> sourceAddresses, destinationAddresses;
-        bytes.reserve(size_t(width) * height * bytesPerPixel);
-        GsRegion box{~0u, ~0u, 0u, 0u};
-        for (uint32_t row = 0u; row < height; ++row) {
-            for (uint32_t column = 0u; column < width; ++column) {
-                const uint32_t source = address(blt.sbp, sbw, command.trxpos.ssax + column, command.trxpos.ssay + row);
-                const uint32_t destination = address(blt.dbp, dbw, command.trxpos.dsax + column, command.trxpos.dsay + row);
-                for (uint32_t i = 0u; i < bytesPerPixel; ++i) {
-                    const uint32_t sourceByte = (source + i) & (kGsVramBytes - 1u);
-                    const uint32_t destinationByte = (destination + i) & (kGsVramBytes - 1u);
-                    uint32_t sx, sy, dx, dy;
-                    if (!place(*from, sourceByte, sx, sy) || !place(*to, destinationByte, dx, dy))
-                        return false;
-                    bytes.push_back({dx, dy, destinationByte & 3u,
-                                     0x80000000u | ((sourceByte & 3u) << 24u) | (sy << 12u) | sx});
-                    sourceAddresses.push_back(sourceByte);
-                    destinationAddresses.push_back(destinationByte);
-                    box.x0 = std::min(box.x0, dx);
-                    box.y0 = std::min(box.y0, dy);
-                    box.x1 = std::max(box.x1, dx + 1u);
-                    box.y1 = std::max(box.y1, dy + 1u);
-                }
+        size_t cacheIdx = SIZE_MAX;
+        for (size_t i = 0u; i < localCopyCache.size(); ++i) {
+            if (localCopyCache[i].key == key) {
+                cacheIdx = i;
+                break;
             }
         }
-        // Overlapping ranges depend on the GS's scan order; the CPU follows it.
-        std::sort(sourceAddresses.begin(), sourceAddresses.end());
-        for (uint32_t destination : destinationAddresses)
-            if (std::binary_search(sourceAddresses.begin(), sourceAddresses.end(), destination))
-                return false;
+        if (cacheIdx == SIZE_MAX) {
+            constexpr uint32_t kGsVramBytes = 4u * 1024u * 1024u;
+            auto address = [psm](uint32_t base, uint32_t bw, uint32_t x, uint32_t y) {
+                switch (psm) {
+                case GS_PSM_T8: return GSPSMT8::addrPSMT8(base, bw, x, y);
+                case GS_PSM_CT16: return GSPSMCT16::addrPSMCT16(base, bw, x, y);
+                case GS_PSM_CT16S: return GSPSMCT16::addrPSMCT16S(base, bw, x, y);
+                default: return GSPSMCT32::addrPSMCT32(base, bw, x, y);
+                }
+            };
+            // Where each word of a page sits in a CT32 page: the inverse swizzle.
+            static const std::array<uint16_t, 2048> wordPixel = [] {
+                std::array<uint16_t, 2048> table{};
+                for (uint32_t y = 0u; y < 32u; ++y)
+                    for (uint32_t x = 0u; x < 64u; ++x)
+                        table[GSPSMCT32::addrPSMCT32(0u, 1u, x, y) >> 2u] = static_cast<uint16_t>(x | (y << 8u));
+                return table;
+            }();
+            // A byte address as (pixel, byte) of a CT32 surface covering whole pages.
+            auto place = [](const GsSurface &surface, uint32_t byteAddress, uint32_t &x, uint32_t &y) {
+                const uint32_t page = (byteAddress >> 13u) % kGsPageCount;
+                const uint32_t relative = (page + kGsPageCount - (surface.base >> 5u)) % kGsPageCount;
+                const uint16_t pixel = wordPixel[(byteAddress & 8191u) >> 2u];
+                x = (relative % surface.bufferWidth) * 64u + (pixel & 0xffu);
+                y = (relative / surface.bufferWidth) * 32u + (pixel >> 8u);
+                return x < surface.width && y < surface.height;
+            };
+
+            struct Byte {
+                uint32_t x, y, byte, code;
+            };
+            std::vector<Byte> bytes;
+            std::vector<uint32_t> sourceAddresses, destinationAddresses;
+            bytes.reserve(size_t(width) * height * bytesPerPixel);
+            GsRegion box{~0u, ~0u, 0u, 0u};
+            bool ok = true;
+            for (uint32_t row = 0u; row < height && ok; ++row) {
+                for (uint32_t column = 0u; column < width; ++column) {
+                    const uint32_t source = address(blt.sbp, sbw, command.trxpos.ssax + column, command.trxpos.ssay + row);
+                    const uint32_t destination = address(blt.dbp, dbw, command.trxpos.dsax + column, command.trxpos.dsay + row);
+                    for (uint32_t i = 0u; i < bytesPerPixel; ++i) {
+                        const uint32_t sourceByte = (source + i) & (kGsVramBytes - 1u);
+                        const uint32_t destinationByte = (destination + i) & (kGsVramBytes - 1u);
+                        uint32_t sx, sy, dx, dy;
+                        if (!place(*from, sourceByte, sx, sy) || !place(*to, destinationByte, dx, dy)) {
+                            ok = false;
+                            break;
+                        }
+                        bytes.push_back({dx, dy, destinationByte & 3u,
+                                         0x80000000u | ((sourceByte & 3u) << 24u) | (sy << 12u) | sx});
+                        sourceAddresses.push_back(sourceByte);
+                        destinationAddresses.push_back(destinationByte);
+                        box.x0 = std::min(box.x0, dx);
+                        box.y0 = std::min(box.y0, dy);
+                        box.x1 = std::max(box.x1, dx + 1u);
+                        box.y1 = std::max(box.y1, dy + 1u);
+                    }
+                    if (!ok)
+                        break;
+                }
+            }
+            if (ok) {
+                // Overlapping ranges depend on the GS's scan order; the CPU follows it.
+                std::sort(sourceAddresses.begin(), sourceAddresses.end());
+                for (uint32_t destination : destinationAddresses) {
+                    if (std::binary_search(sourceAddresses.begin(), sourceAddresses.end(), destination)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            LocalCopyCacheEntry entry{};
+            entry.key = key;
+            entry.valid = ok;
+            if (ok) {
+                entry.box = box;
+                entry.mapping.assign(size_t(box.width()) * box.height() * 4u, 0u);
+                for (const Byte &byte : bytes)
+                    entry.mapping[(size_t(byte.y - box.y0) * box.width() + (byte.x - box.x0)) * 4u + byte.byte] = byte.code;
+            }
+            if (localCopyCache.size() >= 64u)
+                localCopyCache.erase(localCopyCache.begin());
+            localCopyCache.push_back(std::move(entry));
+            cacheIdx = localCopyCache.size() - 1u;
+        }
+        const LocalCopyCacheEntry &cached = localCopyCache[cacheIdx];
+        if (!cached.valid)
+            return false;
 
         std::string error;
-        if (!targets->refresh(*from, error) || (to != from && !targets->refresh(*to, error)))
+        const bool needRefreshFrom = !from->cpuPatches.empty() || !from->needsUpload.empty();
+        const bool needRefreshTo = to != from && (!to->cpuPatches.empty() || !to->needsUpload.empty());
+        if (stagedUploadCycles >= 128u && !submitStagedCommands())
+            return false;
+        SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+        if (!commands)
             return setError(std::move(error));
-        std::vector<uint32_t> mapping(size_t(box.width()) * box.height() * 4u, 0u);
-        for (const Byte &byte : bytes)
-            mapping[(size_t(byte.y - box.y0) * box.width() + (byte.x - box.x0)) * 4u + byte.byte] = byte.code;
-        const SDL_Rect rect{int(box.x0), int(box.y0), int(box.width()), int(box.height())};
-        if (!device.localCopy(from->texture, to->texture, to->width, to->height, to->scale, rect, mapping, error))
+        if (needRefreshFrom || needRefreshTo) {
+            std::vector<GsSurface *> refreshList;
+            if (needRefreshFrom) refreshList.push_back(from);
+            if (needRefreshTo) refreshList.push_back(to);
+            if (!targets->recordRefreshes(refreshList, commands, error))
+                return setError(std::move(error));
+            ++stagedUploadCycles;
+        }
+        const SDL_Rect rect{int(cached.box.x0), int(cached.box.y0), int(cached.box.width()), int(cached.box.height())};
+        if (!device.localCopy(from->texture, to->texture, to->width, to->height, to->scale, rect, cached.mapping, error, commands))
             return setError(std::move(error));
-        targets->markDrawn(*to, box);
+        stagedHasLocalCopy = true;
+        ++stagedUploadCycles;
+        ++stagedRenderPasses;
+        targets->markDrawn(*to, cached.box);
         // Other views of those pages are stale now; the destination keeps them.
         targets->invalidate(destinationPages, true);
         if (textures)
@@ -781,6 +1188,7 @@ struct SdlGpuBackend::Impl {
     // A write to local memory invalidates both caches: a render target holding
     // that region is now stale, and so is any texture built from it.
     void invalidatePages(const GsPageSet &pages) {
+        lastSubmitValid = false;
         if (!patchingHostWrite)
             targets->invalidate(pages);
         if (textures)
@@ -934,7 +1342,7 @@ struct SdlGpuBackend::Impl {
         info.layer_count_or_depth = 1u;
         info.num_levels = 1u;
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
         SDL_GPUTexture *texture = SDL_CreateGPUTexture(device.handle(), &info);
         if (!texture) {
             error = std::string("SDL_CreateGPUTexture(feedback): ") + SDL_GetError();
@@ -944,141 +1352,548 @@ struct SdlGpuBackend::Impl {
         return texture;
     }
 
+    bool ensureFeedbackUpload(uint32_t uploadBytes, std::string &error) {
+        if (feedbackUpload && feedbackUploadCapacity >= uploadBytes)
+            return true;
+        if (feedbackUpload && stagedCommands && feedbackUploadCursor != 0u) {
+            if (!submitStagedCommands()) {
+                error = lastError;
+                return false;
+            }
+        }
+        if (feedbackUpload)
+            SDL_ReleaseGPUTransferBuffer(device.handle(), feedbackUpload);
+        feedbackUpload = nullptr;
+        feedbackUploadCapacity = 0u;
+        feedbackUploadCursor = 0u;
+        uint32_t capacity = std::max<uint32_t>(uploadBytes, 512u * 1024u);
+        capacity = (capacity + 0xffffu) & ~0xffffu;
+        SDL_GPUTransferBufferCreateInfo info{};
+        info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        info.size = capacity;
+        feedbackUpload = SDL_CreateGPUTransferBuffer(device.handle(), &info);
+        if (!feedbackUpload) {
+            error = std::string("SDL_CreateGPUTransferBuffer(feedback tail): ") + SDL_GetError();
+            return false;
+        }
+        feedbackUploadCapacity = capacity;
+        return true;
+    }
+
+    bool mapFeedbackUploadSlice(uint32_t totalBytes, std::string &error,
+                                uint32_t &outBaseOffset, uint8_t *&outMapped) {
+        if (!ensureFeedbackUpload(totalBytes, error))
+            return false;
+        const uint32_t aligned = (totalBytes + 255u) & ~255u;
+        if (feedbackUploadCursor + aligned > feedbackUploadCapacity) {
+            if (stagedCommands && feedbackUploadCursor != 0u && !submitStagedCommands()) {
+                error = lastError;
+                return false;
+            }
+            feedbackUploadCursor = 0u;
+        }
+        outBaseOffset = feedbackUploadCursor;
+        const bool cycle = (outBaseOffset == 0u);
+        auto *mapped = static_cast<uint8_t *>(
+            SDL_MapGPUTransferBuffer(device.handle(), feedbackUpload, cycle));
+        if (!mapped) {
+            error = std::string("SDL_MapGPUTransferBuffer(feedback tail): ") + SDL_GetError();
+            return false;
+        }
+        outMapped = mapped + outBaseOffset;
+        feedbackUploadCursor = outBaseOffset + aligned;
+        return true;
+    }
+
+    void fillFeedbackTailPixels(const GsSurface &surface, const FeedbackPadding &padding,
+                                uint8_t *dstBase) {
+        const uint32_t scale = std::max(surface.scale, 1u);
+        uint32_t offset = 0u;
+        for (const auto &region : padding.uploads) {
+            if (region.empty())
+                continue;
+            auto *pixels = reinterpret_cast<uint32_t *>(dstBase + offset);
+            const uint32_t rowPixels = region.width() * scale;
+            feedbackTailScratch.resize(rowPixels);
+            for (uint32_t y = region.y0; y < region.y1; ++y) {
+                uint32_t *row = pixels + static_cast<size_t>(y - region.y0) * scale * rowPixels;
+                for (uint32_t x = region.x0; x < region.x1; ++x) {
+                    uint32_t color = vram.read(surface.psm, surface.base, surface.bufferWidth, x, y);
+                    if (surface.psm != GS_PSM_CT32) {
+                        const uint32_t r = color & 31u, g = (color >> 5u) & 31u, b = (color >> 10u) & 31u;
+                        color = ((r << 3u) | (r >> 2u)) | (((g << 3u) | (g >> 2u)) << 8u) |
+                                (((b << 3u) | (b >> 2u)) << 16u) | ((color & 0x8000u) << 16u);
+                    }
+                    for (uint32_t sx = 0u; sx < scale; ++sx)
+                        feedbackTailScratch[(x - region.x0) * scale + sx] = color;
+                }
+                // Built aside and only written out: the upload buffer is
+                // write-combined, and reading a row back out of it is slow.
+                for (uint32_t sy = 0u; sy < scale; ++sy)
+                    std::memcpy(row + static_cast<size_t>(sy) * rowPixels,
+                                feedbackTailScratch.data(), rowPixels * 4u);
+            }
+            offset += (region.width() * region.height() * scale * scale * 4u + 255u) & ~255u;
+        }
+    }
+
+    struct FeedbackGpuCopy {
+        SDL_GPUTexture *texture = nullptr;
+        uint32_t srcX = 0u;
+        uint32_t srcY = 0u;
+        uint32_t dstX = 0u;
+        uint32_t dstY = 0u;
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        uint32_t srcScale = 1u;
+    };
+
+    void recordFeedbackCopyOps(SDL_GPUCopyPass *copy, const GsSurface &surface,
+                               SDL_GPUTexture *snapshot, uint32_t snapW, uint32_t snapH,
+                               const GsRegion &copyRegion, const FeedbackPadding &padding,
+                               uint32_t tailOffset, uint32_t tailBytes,
+                               const std::vector<FeedbackGpuCopy> *gpuTailCopies = nullptr,
+                               const std::vector<GsRegion> *cpuTailSlices = nullptr) {
+        (void)snapW;
+        (void)snapH;
+        const uint32_t scale = std::max(surface.scale, 1u);
+        const uint32_t sourceWidth = surface.width * scale;
+        const uint32_t sourceHeight = surface.height * scale;
+        const uint32_t sx = copyRegion.x0 * scale;
+        const uint32_t sy = copyRegion.y0 * scale;
+        const uint32_t sw = copyRegion.width() * scale;
+        const uint32_t sh = copyRegion.height() * scale;
+
+        SDL_GPUTextureLocation source{}, destination{};
+        source.texture = surface.texture;
+        source.x = sx;
+        source.y = sy;
+        destination.texture = snapshot;
+        destination.x = sx;
+        destination.y = sy;
+        SDL_CopyGPUTextureToTexture(copy, &source, &destination, sw, sh, 1u, false);
+        if (padding.rightColumn && sourceHeight > 32u * scale) {
+            source.x = 0u;
+            source.y = 32u * scale;
+            destination.x = sourceWidth;
+            destination.y = 0u;
+            SDL_CopyGPUTextureToTexture(copy, &source, &destination, scale, sourceHeight - 32u * scale, 1u, false);
+            ++fbSnapRightColCalls;
+        }
+        if (gpuTailCopies) {
+            for (const FeedbackGpuCopy &item : *gpuTailCopies) {
+                if (!item.texture || item.w == 0u || item.h == 0u || item.srcScale != scale)
+                    continue;
+                source.texture = item.texture;
+                source.x = item.srcX * scale;
+                source.y = item.srcY * scale;
+                destination.texture = snapshot;
+                destination.x = item.dstX * scale;
+                destination.y = item.dstY * scale;
+                SDL_CopyGPUTextureToTexture(copy, &source, &destination,
+                                            item.w * scale, item.h * scale, 1u, false);
+            }
+        }
+        if (tailBytes != 0u && feedbackUpload) {
+            uint32_t offset = tailOffset;
+            if (cpuTailSlices) {
+                for (const auto &region : *cpuTailSlices) {
+                    if (region.empty()) continue;
+                    SDL_GPUTextureTransferInfo from{};
+                    from.transfer_buffer = feedbackUpload;
+                    from.offset = offset;
+                    from.pixels_per_row = region.width() * scale;
+                    from.rows_per_layer = region.height() * scale;
+                    SDL_GPUTextureRegion to{};
+                    to.texture = snapshot;
+                    to.x = region.x0 * scale;
+                    to.y = region.y0 * scale;
+                    to.w = region.width() * scale;
+                    to.h = region.height() * scale;
+                    to.d = 1u;
+                    SDL_UploadToGPUTexture(copy, &from, &to, false);
+                    offset += (region.width() * region.height() * scale * scale * 4u + 255u) & ~255u;
+                }
+                ++fbSnapUploadCalls;
+            } else {
+                for (const auto &region : padding.uploads) {
+                    if (region.empty()) continue;
+                    SDL_GPUTextureTransferInfo from{};
+                    from.transfer_buffer = feedbackUpload;
+                    from.offset = offset;
+                    from.pixels_per_row = region.width() * scale;
+                    from.rows_per_layer = region.height() * scale;
+                    SDL_GPUTextureRegion to{};
+                    to.texture = snapshot;
+                    to.x = region.x0 * scale;
+                    to.y = region.y0 * scale;
+                    to.w = region.width() * scale;
+                    to.h = region.height() * scale;
+                    to.d = 1u;
+                    SDL_UploadToGPUTexture(copy, &from, &to, false);
+                    offset += (region.width() * region.height() * scale * scale * 4u + 255u) & ~255u;
+                }
+                ++fbSnapUploadCalls;
+            }
+        }
+    }
+
     // Copies a surface into its snapshot texture as part of a flush, after
     // the batches recorded before it.
-    SDL_GPUTexture *recordSnapshot(SDL_GPUCommandBuffer *commands, const GsSurface &surface) {
-        const uint32_t width = surface.width * surface.scale, height = surface.height * surface.scale;
+    SDL_GPUTexture *recordSnapshot(SDL_GPUCommandBuffer *commands, const DrawBatch &batch,
+                                   uint32_t feedbackTailBase = 0u) {
+        const GsSurface &surface = *batch.color;
+        const uint32_t scale = std::max(surface.scale, 1u);
+        const uint32_t snapW = batch.snapshotWidth != 0u ? batch.snapshotWidth : surface.width * scale;
+        const uint32_t snapH = batch.snapshotHeight != 0u ? batch.snapshotHeight : surface.height * scale;
         std::string error;
-        SDL_GPUTexture *snapshot = feedbackTextureFor(width, height, error);
+        SDL_GPUTexture *snapshot = feedbackTextureFor(snapW, snapH, error);
         if (!snapshot) {
             setError(std::move(error));
             return nullptr;
         }
+        GsRegion copyRegion = batch.snapshotRegion;
+        copyRegion.x0 = std::min(copyRegion.x0, surface.width);
+        copyRegion.y0 = std::min(copyRegion.y0, surface.height);
+        copyRegion.x1 = std::min(copyRegion.x1, surface.width);
+        copyRegion.y1 = std::min(copyRegion.y1, surface.height);
+        if (copyRegion.empty())
+            copyRegion = surface.wholeRegion();
+
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
         if (!copy) {
             setError(std::string("SDL_BeginGPUCopyPass(snapshot): ") + SDL_GetError());
             return nullptr;
         }
-        SDL_GPUTextureLocation source{}, destination{};
-        source.texture = surface.texture;
-        destination.texture = snapshot;
-        SDL_CopyGPUTextureToTexture(copy, &source, &destination, width, height, 1u, true);
+        recordFeedbackCopyOps(copy, surface, snapshot, snapW, snapH, copyRegion,
+                              batch.snapshotPadding, feedbackTailBase + batch.snapshotTailOffset,
+                              batch.snapshotTailBytes);
         SDL_EndGPUCopyPass(copy);
         ++stats.feedbackCopies;
+        ++recordSnapshotCalls;
         return snapshot;
     }
 
+    void writeFeedbackTailRegions(const GsSurface &surface,
+                                  const GsRegion *regions, size_t regionCount,
+                                  uint8_t *dstBase) {
+        const uint32_t scale = std::max(surface.scale, 1u);
+        uint32_t offset = 0u;
+        for (size_t i = 0u; i < regionCount; ++i) {
+            const GsRegion &region = regions[i];
+            if (region.empty())
+                continue;
+            auto *pixels = reinterpret_cast<uint32_t *>(dstBase + offset);
+            const uint32_t rowPixels = region.width() * scale;
+            feedbackTailScratch.resize(rowPixels);
+            for (uint32_t y = region.y0; y < region.y1; ++y) {
+                uint32_t *row = pixels + static_cast<size_t>(y - region.y0) * scale * rowPixels;
+                for (uint32_t x = region.x0; x < region.x1; ++x) {
+                    uint32_t color = vram.read(surface.psm, surface.base, surface.bufferWidth, x, y);
+                    if (surface.psm != GS_PSM_CT32) {
+                        const uint32_t r = color & 31u, g = (color >> 5u) & 31u, b = (color >> 10u) & 31u;
+                        color = ((r << 3u) | (r >> 2u)) | (((g << 3u) | (g >> 2u)) << 8u) |
+                                (((b << 3u) | (b >> 2u)) << 16u) | ((color & 0x8000u) << 16u);
+                    }
+                    for (uint32_t sx = 0u; sx < scale; ++sx)
+                        feedbackTailScratch[(x - region.x0) * scale + sx] = color;
+                }
+                for (uint32_t sy = 0u; sy < scale; ++sy)
+                    std::memcpy(row + static_cast<size_t>(sy) * rowPixels,
+                                feedbackTailScratch.data(), rowPixels * 4u);
+            }
+            offset += (region.width() * region.height() * scale * scale * 4u + 255u) & ~255u;
+        }
+    }
+
+    bool ensureCt16TailScratch(uint32_t pagesW, uint32_t scale, std::string &error) {
+        const uint32_t needW = pagesW * 64u * scale;
+        const uint32_t need32H = 32u * scale;
+        const uint32_t need16H = 64u * scale;
+        const auto ensureTex = [&](SDL_GPUTexture *&tex, uint32_t &curW, uint32_t &curH,
+                                   uint32_t w, uint32_t h, const char *label) -> bool {
+            if (tex && curW >= w && curH >= h)
+                return true;
+            if (tex) {
+                if (stagedCommands) {
+                    if (!submitStagedCommands()) {
+                        error = lastError;
+                        return false;
+                    }
+                }
+                SDL_ReleaseGPUTexture(device.handle(), tex);
+                tex = nullptr;
+                curW = curH = 0u;
+            }
+            SDL_GPUTextureCreateInfo info{};
+            info.type = SDL_GPU_TEXTURETYPE_2D;
+            info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+            info.width = w;
+            info.height = h;
+            info.layer_count_or_depth = 1u;
+            info.num_levels = 1u;
+            info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+            info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+            tex = SDL_CreateGPUTexture(device.handle(), &info);
+            if (!tex) {
+                error = std::string("SDL_CreateGPUTexture(") + label + "): " + SDL_GetError();
+                return false;
+            }
+            curW = w;
+            curH = h;
+            return true;
+        };
+        return ensureTex(ct16TailCt32, ct16TailCt32W, ct16TailCt32H, needW, need32H, "ct16 tail ct32") &&
+               ensureTex(ct16TailCt16, ct16TailCt16W, ct16TailCt16H, needW, need16H, "ct16 tail ct16");
+    }
+
     SDL_GPUTexture *snapshotFeedback(GsSurface &surface, std::string &error,
-                                     const FeedbackPadding &padding, CommandBuffer &ownedCommands) {
-        if (!flushDraws() || !targets->refresh(surface, error))
+                                     const FeedbackPadding &padding, bool allowCt24Tail = false) {
+        if (!flushDraws(false))
             return nullptr;
+        if (stagedUploadCycles >= 128u && !submitStagedCommands())
+            return nullptr;
+        ScopedTimer snapTimer(snapFbNanos);
         // Padding regions are in GS pixels; an upscaled snapshot holds each
         // of them as a scale x scale block, like the target's own pixels.
         const uint32_t scale = std::max(surface.scale, 1u);
         const uint32_t sourceWidth = surface.width * scale;
         const uint32_t sourceHeight = surface.height * scale;
         uint32_t width = sourceWidth, height = sourceHeight, uploadBytes = 0u;
-        GsPageSet tailPages;
         for (const auto &region : padding.uploads) {
+            if (region.empty())
+                continue;
             width = std::max(width, region.x1 * scale);
             height = std::max(height, region.y1 * scale);
-            uploadBytes += (region.width() * region.height() * scale * scale * 4u + 255u) & ~255u;
-            gsMarkPages(tailPages, surface.base, surface.bufferWidth, surface.psm,
-                        region.width(), region.height(), region.x0, region.y0);
         }
-        const auto releaseUpload = [&](SDL_GPUTransferBuffer *buffer) {
-            SDL_ReleaseGPUTransferBuffer(device.handle(), buffer);
+
+        std::vector<GsSurface *> refreshSurfaces;
+        if (!surface.cpuPatches.empty() || !surface.needsUpload.empty())
+            refreshSurfaces.push_back(&surface);
+
+        std::vector<FeedbackGpuCopy> gpuTailCopies;
+        std::vector<GsRegion> cpuTailSlices;
+        struct Ct16ReinterpretCol {
+            GsSurface *owner;
+            uint32_t srcX;
+            uint32_t srcY;
+            uint32_t col;
         };
-        std::unique_ptr<SDL_GPUTransferBuffer, decltype(releaseUpload)> upload(nullptr, releaseUpload);
-        if (uploadBytes != 0u) {
-            if (!targets->resolve(tailPages, error)) return nullptr;
-            SDL_GPUTransferBufferCreateInfo info{};
-            info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-            info.size = uploadBytes;
-            upload.reset(SDL_CreateGPUTransferBuffer(device.handle(), &info));
-            if (!upload) {
-                error = std::string("SDL_CreateGPUTransferBuffer(feedback tail): ") + SDL_GetError();
-                return nullptr;
-            }
-            auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(device.handle(), upload.get(), false));
-            if (!mapped) {
-                error = std::string("SDL_MapGPUTransferBuffer(feedback tail): ") + SDL_GetError();
-                return nullptr;
-            }
-            uint32_t offset = 0u;
-            std::vector<uint32_t> wide;
-            for (const auto &region : padding.uploads) {
-                auto *pixels = reinterpret_cast<uint32_t *>(mapped + offset);
-                const uint32_t rowPixels = region.width() * scale;
-                wide.resize(rowPixels);
-                for (uint32_t y = region.y0; y < region.y1; ++y) {
-                    uint32_t *row = pixels + static_cast<size_t>(y - region.y0) * scale * rowPixels;
-                    for (uint32_t x = region.x0; x < region.x1; ++x) {
-                        uint32_t color = vram.read(surface.psm, surface.base, surface.bufferWidth, x, y);
-                        if (surface.psm != GS_PSM_CT32) {
-                            const uint32_t r = color & 31u, g = (color >> 5u) & 31u, b = (color >> 10u) & 31u;
-                            color = ((r << 3u) | (r >> 2u)) | (((g << 3u) | (g >> 2u)) << 8u) |
-                                    (((b << 3u) | (b >> 2u)) << 16u) | ((color & 0x8000u) << 16u);
-                        }
-                        for (uint32_t sx = 0u; sx < scale; ++sx)
-                            wide[(x - region.x0) * scale + sx] = color;
+        std::vector<Ct16ReinterpretCol> ct16ReinterpretCols;
+        uint32_t ct16ReinterpretColsCount = 0u;
+        uint32_t tailBase = 0u;
+        const bool ct32WholePage =
+            surface.psm == GS_PSM_CT32 && (surface.base & 31u) == 0u &&
+            surface.width == surface.bufferWidth * 64u &&
+            surface.height >= 32u && (surface.height % 32u) == 0u;
+        const bool ct16BottomTail =
+            surface.psm == GS_PSM_CT16 && (surface.base & 31u) == 0u &&
+            surface.width == surface.bufferWidth * 64u &&
+            surface.height >= 64u && (surface.height % 64u) == 0u &&
+            padding.uploads[0].empty() && !padding.uploads[1].empty() &&
+            padding.uploads[1].x0 == 0u && padding.uploads[1].x1 <= surface.width &&
+            padding.uploads[1].y0 == surface.height && padding.uploads[1].y1 == surface.height + 1u;
+
+        bool usedCt16GpuTail = false;
+        if (ct16BottomTail) {
+            const uint32_t basePage = surface.base >> 5u;
+            const uint32_t pageRows = surface.height / 64u;
+            const uint32_t cols = (padding.uploads[1].width() + 63u) / 64u;
+            std::vector<Ct16ReinterpretCol> matchedCols;
+            std::vector<GsRegion> cpuCols;
+            uint32_t cpuColsBytes = 0u;
+            bool allOwnedMatched = true;
+            for (uint32_t col = 0u; col < cols; ++col) {
+                const uint32_t rowPage = (basePage + pageRows * surface.bufferWidth + col) % kGsPageCount;
+                if (targets->ownsPage(rowPage)) {
+                    uint32_t srcX = 0u, srcY = 0u, srcScale = 1u;
+                    GsSurface *owner = targets->findOwnedFeedbackTailPage(
+                        rowPage, 0u, 0u, 64u, 32u, false, srcX, srcY, srcScale);
+                    if (!owner || srcScale != scale) {
+                        allOwnedMatched = false;
+                        break;
                     }
-                    // Built aside and only written out: the upload buffer is
-                    // write-combined, and reading a row back out of it is slow.
-                    for (uint32_t sy = 0u; sy < scale; ++sy)
-                        std::memcpy(row + static_cast<size_t>(sy) * rowPixels, wide.data(), rowPixels * 4u);
+                    matchedCols.push_back({owner, srcX, srcY, col});
+                } else {
+                    const GsRegion slice{col * 64u, surface.height,
+                                         std::min((col + 1u) * 64u, padding.uploads[1].x1),
+                                         surface.height + 1u};
+                    cpuCols.push_back(slice);
+                    cpuColsBytes += (slice.width() * slice.height() * scale * scale * 4u + 255u) & ~255u;
                 }
-                offset += (region.width() * region.height() * scale * scale * 4u + 255u) & ~255u;
             }
-            SDL_UnmapGPUTransferBuffer(device.handle(), upload.get());
+            if (allOwnedMatched && !matchedCols.empty()) {
+                usedCt16GpuTail = true;
+                ct16ReinterpretCols = std::move(matchedCols);
+                ct16ReinterpretColsCount = cols;
+                for (const auto &item : ct16ReinterpretCols) {
+                    if ((!item.owner->cpuPatches.empty() || !item.owner->needsUpload.empty()) &&
+                        std::find(refreshSurfaces.begin(), refreshSurfaces.end(), item.owner) == refreshSurfaces.end())
+                        refreshSurfaces.push_back(item.owner);
+                }
+                cpuTailSlices = std::move(cpuCols);
+                uploadBytes = cpuColsBytes;
+                if (!ensureCt16TailScratch(cols, scale, error))
+                    return nullptr;
+                if (uploadBytes != 0u) {
+                    uint8_t *mapped = nullptr;
+                    if (!mapFeedbackUploadSlice(uploadBytes, error, tailBase, mapped))
+                        return nullptr;
+                    writeFeedbackTailRegions(surface, cpuTailSlices.data(), cpuTailSlices.size(), mapped);
+                    SDL_UnmapGPUTransferBuffer(device.handle(), feedbackUpload);
+                }
+            }
         }
+
+        if (usedCt16GpuTail) {
+            // Handled via GPU reinterpret below without resolving owned tail pages.
+        } else if (ct32WholePage && (!padding.uploads[0].empty() || !padding.uploads[1].empty())) {
+            const uint32_t basePage = surface.base >> 5u;
+            const uint32_t pageRows = surface.height / 32u;
+            GsPageSet fallbackResolvePages;
+            auto addTailSlice = [&](uint32_t page, uint32_t lx, uint32_t ly,
+                                    uint32_t dstX, uint32_t dstY, uint32_t sw, uint32_t sh) {
+                uint32_t srcX = 0u, srcY = 0u, srcScale = 1u;
+                if (GsSurface *owner = targets->findOwnedFeedbackTailPage(
+                        page, lx, ly, sw, sh, allowCt24Tail, srcX, srcY, srcScale)) {
+                    gpuTailCopies.push_back({owner->texture, srcX, srcY, dstX, dstY, sw, sh, srcScale});
+                    if (!owner->cpuPatches.empty() || !owner->needsUpload.empty())
+                        refreshSurfaces.push_back(owner);
+                } else {
+                    if (targets->ownsPage(page))
+                        fallbackResolvePages.set(page);
+                    cpuTailSlices.push_back({dstX, dstY, dstX + sw, dstY + sh});
+                    uploadBytes += (sw * sh * scale * scale * 4u + 255u) & ~255u;
+                }
+            };
+            if (!padding.uploads[0].empty()) {
+                const GsRegion &r = padding.uploads[0];
+                const uint32_t colPage = (basePage + pageRows * surface.bufferWidth) % kGsPageCount;
+                addTailSlice(colPage, 0u, 0u, r.x0, r.y0, r.width(), r.height());
+            }
+            if (!padding.uploads[1].empty()) {
+                const GsRegion &r = padding.uploads[1];
+                const uint32_t mainW = std::min(r.width(), surface.width - r.x0);
+                for (uint32_t col = 0u; col * 64u < mainW; ++col) {
+                    const uint32_t segW = std::min(64u, mainW - col * 64u);
+                    const uint32_t rowPage = (basePage + pageRows * surface.bufferWidth + col) % kGsPageCount;
+                    addTailSlice(rowPage, 0u, 0u, r.x0 + col * 64u, r.y0, segW, r.height());
+                }
+                if (r.x1 > surface.width) {
+                    const uint32_t cornerPage =
+                        (basePage + (pageRows + 1u) * surface.bufferWidth) % kGsPageCount;
+                    addTailSlice(cornerPage, 0u, 0u, surface.width, r.y0,
+                                 r.x1 - surface.width, r.height());
+                }
+            }
+            if (fallbackResolvePages.any()) {
+                if (!targets->resolve(fallbackResolvePages, error, ResolveCaller::FeedbackTail))
+                    return nullptr;
+            }
+            if (uploadBytes != 0u) {
+                uint8_t *mapped = nullptr;
+                if (!mapFeedbackUploadSlice(uploadBytes, error, tailBase, mapped))
+                    return nullptr;
+                writeFeedbackTailRegions(surface, cpuTailSlices.data(), cpuTailSlices.size(), mapped);
+                SDL_UnmapGPUTransferBuffer(device.handle(), feedbackUpload);
+            }
+        } else {
+            GsPageSet tailPages;
+            for (const auto &region : padding.uploads) {
+                if (region.empty()) continue;
+                uploadBytes += (region.width() * region.height() * scale * scale * 4u + 255u) & ~255u;
+                gsMarkPages(tailPages, surface.base, surface.bufferWidth, surface.psm,
+                            region.width(), region.height(), region.x0, region.y0);
+            }
+            if (uploadBytes != 0u) {
+                if (!targets->resolve(tailPages, error, ResolveCaller::FeedbackTail))
+                    return nullptr;
+                uint8_t *mapped = nullptr;
+                if (!mapFeedbackUploadSlice(uploadBytes, error, tailBase, mapped))
+                    return nullptr;
+                writeFeedbackTailRegions(surface, padding.uploads, 2u, mapped);
+                SDL_UnmapGPUTransferBuffer(device.handle(), feedbackUpload);
+            }
+        }
+
         SDL_GPUTexture *feedbackTexture = feedbackTextureFor(width, height, error);
         if (!feedbackTexture)
             return nullptr;
-        ownedCommands.reset(SDL_AcquireGPUCommandBuffer(device.handle()));
-        SDL_GPUCommandBuffer *commands = ownedCommands.get();
-        if (!commands) {
-            error = std::string("SDL_AcquireGPUCommandBuffer(feedback): ") + SDL_GetError();
+        SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+        if (!commands)
             return nullptr;
+        if (!refreshSurfaces.empty()) {
+            if (!targets->recordRefreshes(refreshSurfaces, commands, error))
+                return nullptr;
         }
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
         if (!copy) {
             error = std::string("SDL_BeginGPUCopyPass(feedback): ") + SDL_GetError();
             return nullptr;
         }
-        SDL_GPUTextureLocation source{}, destination{};
-        source.texture = surface.texture;
-        destination.texture = feedbackTexture;
-        // Cycle the complete snapshot so submitted draws retain their version.
-        SDL_CopyGPUTextureToTexture(copy, &source, &destination, sourceWidth, sourceHeight, 1u, true);
-        if (padding.rightColumn && sourceHeight > 32u * scale) {
-            source.y = 32u * scale;
-            destination.x = sourceWidth;
-            SDL_CopyGPUTextureToTexture(copy, &source, &destination, scale, sourceHeight - 32u * scale, 1u, false);
-        }
-        if (upload) {
-            uint32_t offset = 0u;
-            for (const auto &region : padding.uploads) {
-                if (region.empty()) continue;
-                SDL_GPUTextureTransferInfo from{};
-                from.transfer_buffer = upload.get();
-                from.offset = offset;
-                from.pixels_per_row = region.width() * scale;
-                from.rows_per_layer = region.height() * scale;
-                SDL_GPUTextureRegion to{};
-                to.texture = feedbackTexture;
-                to.x = region.x0 * scale;
-                to.y = region.y0 * scale;
-                to.w = region.width() * scale;
-                to.h = region.height() * scale;
-                to.d = 1u;
-                // The preceding copy already cycled the snapshot's storage.
-                SDL_UploadToGPUTexture(copy, &from, &to, false);
-                offset += (region.width() * region.height() * scale * scale * 4u + 255u) & ~255u;
+        recordFeedbackCopyOps(copy, surface, feedbackTexture, width, height,
+                              surface.wholeRegion(), padding, tailBase, uploadBytes,
+                              gpuTailCopies.empty() ? nullptr : &gpuTailCopies,
+                              cpuTailSlices.empty() ? nullptr : &cpuTailSlices);
+        if (!ct16ReinterpretCols.empty()) {
+            for (const auto &item : ct16ReinterpretCols) {
+                SDL_GPUTextureLocation srcLoc{}, dstLoc{};
+                srcLoc.texture = item.owner->texture;
+                srcLoc.x = item.srcX * scale;
+                srcLoc.y = item.srcY * scale;
+                dstLoc.texture = ct16TailCt32;
+                dstLoc.x = item.col * 64u * scale;
+                dstLoc.y = 0u;
+                SDL_CopyGPUTextureToTexture(copy, &srcLoc, &dstLoc, 64u * scale, 32u * scale, 1u, false);
             }
         }
         SDL_EndGPUCopyPass(copy);
+        if (!ct16ReinterpretCols.empty()) {
+            if (!device.reinterpretColor(ct16TailCt32, ct16TailCt16,
+                                         ct16ReinterpretColsCount * 64u, 64u, true, scale,
+                                         error, commands))
+                return nullptr;
+            SDL_GPUCopyPass *tailCopy = SDL_BeginGPUCopyPass(commands);
+            if (!tailCopy) {
+                error = std::string("SDL_BeginGPUCopyPass(ct16 feedback tail): ") + SDL_GetError();
+                return nullptr;
+            }
+            for (const auto &item : ct16ReinterpretCols) {
+                const uint32_t colW = std::min(64u, padding.uploads[1].x1 - item.col * 64u);
+                SDL_GPUTextureLocation srcLoc{}, dstLoc{};
+                srcLoc.texture = ct16TailCt16;
+                srcLoc.x = item.col * 64u * scale;
+                srcLoc.y = 0u;
+                dstLoc.texture = feedbackTexture;
+                dstLoc.x = item.col * 64u * scale;
+                dstLoc.y = surface.height * scale;
+                SDL_CopyGPUTextureToTexture(tailCopy, &srcLoc, &dstLoc, colW * scale, 1u * scale, 1u, false);
+            }
+            SDL_EndGPUCopyPass(tailCopy);
+            ++stagedRenderPasses;
+        }
+        for (const FeedbackGpuCopy &item : gpuTailCopies) {
+            if (!item.texture || item.w == 0u || item.h == 0u || item.srcScale == scale)
+                continue;
+            SDL_GPUBlitInfo blit{};
+            blit.source.texture = item.texture;
+            blit.source.x = item.srcX * item.srcScale;
+            blit.source.y = item.srcY * item.srcScale;
+            blit.source.w = item.w * item.srcScale;
+            blit.source.h = item.h * item.srcScale;
+            blit.destination.texture = feedbackTexture;
+            blit.destination.x = item.dstX * scale;
+            blit.destination.y = item.dstY * scale;
+            blit.destination.w = item.w * scale;
+            blit.destination.h = item.h * scale;
+            blit.load_op = SDL_GPU_LOADOP_LOAD;
+            blit.filter = SDL_GPU_FILTER_NEAREST;
+            SDL_BlitGPUTexture(commands, &blit);
+        }
+        if (uploadBytes != 0u)
+            ++stagedUploadCycles;
         ++stats.feedbackCopies;
+        ++snapshotFeedbackCalls;
         return feedbackTexture;
     }
 
@@ -1100,6 +1915,105 @@ struct SdlGpuBackend::Impl {
         if (written.empty())
             return;
 
+        if (state.prim.type == GS_PRIM_SPRITE && batch.vertexCount == 2u) {
+            const double offsetX = context.xyoffset.ofx / 16.0;
+            const double offsetY = context.xyoffset.ofy / 16.0;
+            const double x0 = batch.vertices[0].x - offsetX;
+            const double y0 = batch.vertices[0].y - offsetY;
+            const double x1 = batch.vertices[1].x - offsetX;
+            const double y1 = batch.vertices[1].y - offsetY;
+            if (std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1)) {
+                const double minX = std::min(x0, x1);
+                const double maxX = std::max(x0, x1);
+                const double minY = std::min(y0, y1);
+                const double maxY = std::max(y0, y1);
+                if (minX == maxX || minY == maxY ||
+                    maxX <= static_cast<double>(context.scissor.x0) ||
+                    minX >= static_cast<double>(context.scissor.x1 + 1u) ||
+                    maxY <= static_cast<double>(context.scissor.y0) ||
+                    minY >= static_cast<double>(context.scissor.y1 + 1u)) {
+                    ++culledZeroPrimitives;
+                    return;
+                }
+            }
+        } else if ((state.prim.type == GS_PRIM_TRIANGLE || state.prim.type == GS_PRIM_TRISTRIP ||
+                    state.prim.type == GS_PRIM_TRIFAN) &&
+                   batch.vertexCount == 3u) {
+            const auto &v0 = batch.vertices[0];
+            const auto &v1 = batch.vertices[1];
+            const auto &v2 = batch.vertices[2];
+            if ((v0.x == v1.x && v0.y == v1.y) ||
+                (v1.x == v2.x && v1.y == v2.y) ||
+                (v0.x == v2.x && v0.y == v2.y)) {
+                ++culledZeroPrimitives;
+                return;
+            }
+        }
+
+        if (lastSubmitValid && !batches.empty() && sameDrawState(state, lastSubmitState)) {
+            const size_t open = batches.size();
+            const size_t minBatches = lastSubmitAlphaPass ? 2u : 1u;
+            bool canFastPath = open >= minBatches;
+            if (canFastPath && lastSubmitCheckConstAlpha) {
+                const uint8_t a = batch.vertices[batch.vertexCount - 1u].a;
+                const bool constant = !state.prim.iip || state.prim.type == GS_PRIM_SPRITE ||
+                    std::all_of(batch.vertices.begin(), batch.vertices.begin() + batch.vertexCount,
+                                [a](const GSVertex &v) { return v.a == a; });
+                const bool curConstAlpha = constant && a <= 0x80u;
+                if (curConstAlpha != lastSubmitUsesConstAlpha ||
+                    (curConstAlpha && a != lastSubmitConstAlpha)) {
+                    canFastPath = false;
+                }
+            }
+            if (canFastPath && lastSubmitSource != nullptr &&
+                !samplesFitSurface(batch, *lastSubmitSource)) {
+                canFastPath = false;
+            }
+            if (canFastPath && !lastSubmitDeferredDirty.empty()) {
+                GsRegion usedBounds;
+                if (!sampledTextureBounds(batch, usedBounds) ||
+                    usedBounds.intersects(lastSubmitDeferredDirty)) {
+                    canFastPath = false;
+                }
+            }
+            if (canFastPath) {
+                if (lastSubmitScaleAlpha) {
+                    for (uint8_t index = 0u; index < batch.vertexCount; ++index) {
+                        if (batch.vertices[index].a > 0x80u) {
+                            ++stats.saturatedBlendFactors;
+                            break;
+                        }
+                    }
+                }
+                if (lastSubmitSource != nullptr)
+                    ++stats.texturesFromLiveTargets;
+                const uint32_t firstVertex = static_cast<uint32_t>(vertices.size());
+                appendPrimitive(batch, lastSubmitOffsetX, lastSubmitOffsetY, lastSubmitDepthScale);
+                const uint32_t addedVertices = static_cast<uint32_t>(vertices.size()) - firstVertex;
+                if (addedVertices == 0u)
+                    return;
+                ++stats.primitivesDrawn;
+                stats.trianglesDrawn += addedVertices / 3u;
+                const size_t startIdx = open - minBatches;
+                for (size_t index = startIdx; index < open; ++index)
+                    batches[index].vertexCount += addedVertices;
+                if (!batches[startIdx].written.contains(written)) {
+                    GsPageSet wp;
+                    gsMarkPages(wp, lastSubmitColor->base, lastSubmitColor->bufferWidth,
+                                lastSubmitColor->psm, written.width(), written.height(),
+                                written.x0, written.y0);
+                    for (size_t index = startIdx; index < open; ++index) {
+                        batches[index].written.merge(written);
+                        batches[index].writtenPages |= wp;
+                    }
+                    notePending(lastSubmitColor, wp);
+                }
+                return;
+            }
+        }
+        lastSubmitValid = false;
+        lastSubmitDeferredDirty.clear();
+
         const uint32_t neededWidth = static_cast<uint32_t>(context.scissor.x1) + 1u;
         const uint32_t neededHeight = static_cast<uint32_t>(context.scissor.y1) + 1u;
 
@@ -1111,15 +2025,35 @@ struct SdlGpuBackend::Impl {
             setError(std::move(error));
             return;
         }
+        if (state.prim.type == GS_PRIM_SPRITE && batch.vertexCount == 2u &&
+            drawnPixels(batch, *color).empty()) {
+            ++culledZeroPrimitives;
+            return;
+        }
 
         // Distinct FRAME views can name the same GS pages. Finish the old
         // view before importing its pixels into the new one.
         const bool pendingAlias = pendingDrawsTouchOthers(color->pages, color);
         if (pendingAlias && !flushDraws())
             return;
-        if (!targets->prepareColorView(*color, error)) {
-            setError(std::move(error));
-            return;
+        if (textures && textures->hasPendingIndex8() && textures->pendingIndex8Touches(color->pages)) {
+            if (!textures->flushUploads(error)) {
+                setError(std::move(error));
+                return;
+            }
+        }
+        {
+            ScopedTimer prepTimer(prepViewNanos);
+            if (targets->needsPrepareColorView(*color)) {
+                if (stagedUploadCycles >= 128u && !submitStagedCommands())
+                    return;
+                SDL_GPUCommandBuffer *prepCommands = ensureStagedCommands(error);
+                if (!prepCommands || !targets->prepareColorView(*color, error, prepCommands)) {
+                    setError(std::move(error));
+                    return;
+                }
+                stagedHasTargetUpload = true;
+            }
         }
 
         const GsTestState test = gsDecodeTest(context.test);
@@ -1146,9 +2080,13 @@ struct SdlGpuBackend::Impl {
                     written.width(), written.height(), written.x0, written.y0);
 
         GsAlphaState alpha = gsDecodeAlpha(context.alpha);
+        const bool framebufferFetch = device.framebufferFetch();
+        const bool rawConstAlphaCheck = !framebufferFetch && state.prim.abe && alpha.c == kBlendAlphaSource &&
+            (!state.prim.tme || !context.tex0.tcc);
+        bool usedConstAlpha = false;
+        uint8_t usedConstAlphaVal = 0u;
         // A constant factor leaves the shader free to store the original alpha.
-        if (!device.framebufferFetch() && state.prim.abe && alpha.c == kBlendAlphaSource &&
-            (!state.prim.tme || !context.tex0.tcc)) {
+        if (rawConstAlphaCheck) {
             const uint8_t a = batch.vertices[batch.vertexCount - 1u].a;
             const bool constant = !state.prim.iip || state.prim.type == GS_PRIM_SPRITE ||
                 std::all_of(batch.vertices.begin(), batch.vertices.begin() + batch.vertexCount,
@@ -1156,31 +2094,45 @@ struct SdlGpuBackend::Impl {
             if (constant && a <= 0x80u) {
                 alpha.c = kBlendAlphaFixed;
                 alpha.fix = a;
+                usedConstAlpha = true;
+                usedConstAlphaVal = a;
             }
         }
         const GsBlendTranslation blend = gsTranslateBlend(alpha, state.prim.abe);
-        const bool framebufferFetch = device.framebufferFetch();
-        if (!framebufferFetch && blend.enabled && !blend.exact)
+        bool anyInexactStat = false;
+        if (!framebufferFetch && blend.enabled && !blend.exact) {
             ++stats.inexactBlends;
-        if (!framebufferFetch && state.colclamp == 0u)
+            anyInexactStat = true;
+        }
+        if (!framebufferFetch && state.colclamp == 0u) {
             ++stats.disabledColorClamps;
-        if (!framebufferFetch && test.destinationAlphaTestEnabled)
+            anyInexactStat = true;
+        }
+        if (!framebufferFetch && test.destinationAlphaTestEnabled) {
             ++stats.destinationAlphaTests;
-        if (test.alphaTestEnabled && test.alphaFail != kAfailKeep)
+            anyInexactStat = true;
+        }
+        if (test.alphaTestEnabled && test.alphaFail != kAfailKeep) {
             ++stats.alphaFailModes;
+            anyInexactStat = true;
+        }
 
         bool partialMask = false;
         uint8_t writeMask = colorWriteMaskFromFbmsk(context.frame.fbmsk, partialMask);
-        if (!framebufferFetch && partialMask)
+        if (!framebufferFetch && partialMask) {
             ++stats.partialChannelMasks;
+            anyInexactStat = true;
+        }
 
         // The GS blend factor is A/128 while the host reads the emitted alpha
         // as A/255, so the shader scales it. That makes the stored alpha wrong,
         // which only matters if the alpha channel is written at all -- so it is
         // dropped from the write mask instead. Framebuffer fetch avoids this
         // fallback limitation, including later effects which sample alpha.
-        if (!framebufferFetch && blend.enabled && alpha.c == kBlendAlphaDest)
+        if (!framebufferFetch && blend.enabled && alpha.c == kBlendAlphaDest) {
             ++stats.destinationAlphaFactors;
+            anyInexactStat = true;
+        }
         const bool scaleAlpha = !framebufferFetch && blend.enabled && alpha.c == kBlendAlphaSource;
         // Those draws still write their alpha on the GS, and games read it
         // back: DQ8 draws its characters into a layer whose alpha becomes the
@@ -1241,10 +2193,16 @@ struct SdlGpuBackend::Impl {
 
         float textureWidth = 1.0f;
         float textureHeight = 1.0f;
-        CommandBuffer feedbackCommands;
+        bool usedCopyFeedback = false;
+        bool eagerSelfFeedback = false;
         GsClampState clampState{};
         draw.texture = dummyTexture;
         float textureScale = 1.0f;
+        GsPageSet readPages;
+        GsPageSet sampledSourcePages;
+        GsRegion deferredTexDirty{};
+        bool hadSampledNonDirect = false;
+        bool hadCopyFeedback = false;
         if (state.prim.tme) {
             ++stats.texturedPrimitives;
 
@@ -1260,6 +2218,7 @@ struct SdlGpuBackend::Impl {
             GsSurface *sampled = nullptr;
             FeedbackPadding feedbackPadding;
             const GsPageSet sourcePages = textures->sourcePagesFor(state);
+            sampledSourcePages = sourcePages;
             // A live target that owes nothing to local memory needs no flush:
             // draws queued into it stay ahead of this one within the flush. The
             // target being drawn into is read through a snapshot taken there.
@@ -1267,12 +2226,43 @@ struct SdlGpuBackend::Impl {
                 : targets->sampleCandidate(context.tex0.tbp0, context.tex0.psm, context.tex0.tbw);
             const bool inOrder = candidate && candidate->cpuPatches.empty() && candidate->needsUpload.empty() &&
                                  !pendingDrawsTouchOthers(sourcePages, candidate);
-            const bool readsItself = inOrder && candidate == color &&
-                canSnapshotFeedback(batch, *color, feedbackPadding) &&
-                feedbackPadding.uploads[0].empty() && feedbackPadding.uploads[1].empty();
+            const bool canSnap = inOrder && candidate == color &&
+                                 canSnapshotFeedback(batch, *color, feedbackPadding);
+            const uint32_t fbScale = std::max(color->scale, 1u);
+            GsPageSet fbTailPages;
+            uint32_t fbTailBytes = 0u;
+            uint32_t fbSnapWidth = color->width * fbScale;
+            uint32_t fbSnapHeight = color->height * fbScale;
+            if (canSnap) {
+                for (const auto &region : feedbackPadding.uploads) {
+                    if (region.empty()) continue;
+                    fbSnapWidth = std::max(fbSnapWidth, region.x1 * fbScale);
+                    fbSnapHeight = std::max(fbSnapHeight, region.y1 * fbScale);
+                    fbTailBytes += (region.width() * region.height() * fbScale * fbScale * 4u + 255u) & ~255u;
+                    gsMarkPages(fbTailPages, color->base, color->bufferWidth, color->psm,
+                                region.width(), region.height(), region.x0, region.y0);
+                }
+            }
+            const bool readsItself = canSnap &&
+                (fbTailPages.none() || (!targets->ownsAny(fbTailPages) && !pendingDrawsTouch(fbTailPages)));
+            GsRegion selfSampledBounds;
+            if (canSnap) {
+                selfSampledBounds = sampledTexels(batch, *color);
+                if (feedbackPadding.rightColumn && color->height > 32u)
+                    selfSampledBounds.merge({0u, 32u, 1u, color->height});
+            }
+            const bool canReuseEagerSelfSnap =
+                canSnap && !readsItself && !batches.empty() && batches.back().feedback &&
+                batches.back().color == color && feedbackSnapshotBatch < batches.size() &&
+                batches[feedbackSnapshotBatch].texture != nullptr &&
+                !batches[feedbackSnapshotBatch].snapshot &&
+                batches[feedbackSnapshotBatch].snapshotWidth == fbSnapWidth &&
+                batches[feedbackSnapshotBatch].snapshotHeight == fbSnapHeight &&
+                batches[feedbackSnapshotBatch].snapshotPadding == feedbackPadding &&
+                (fastFeedbackEnabled() || !selfSampledBounds.intersects(feedbackWritten));
             if (inOrder && candidate != color && samplesFitSurface(batch, *candidate)) {
                 sampled = candidate;
-            } else if (!readsItself) {
+            } else if (!readsItself && !canReuseEagerSelfSnap) {
                 if (pendingDrawsTouch(sourcePages) && !flushDraws())
                     return;
                 if (!gsIsIndexedPsm(context.tex0.psm)) {
@@ -1281,7 +2271,7 @@ struct SdlGpuBackend::Impl {
                 }
             }
             const bool directSample = sampled && sampled != color && samplesFitSurface(batch, *sampled);
-            const bool copyFeedback = sampled && !directSample &&
+            const bool copyFeedback = !readsItself && sampled && !directSample &&
                 canSnapshotFeedback(batch, *sampled, feedbackPadding);
             // Live targets have not passed through texture-cache TEXA expansion.
             const auto liveTargetTexa = [&] {
@@ -1295,7 +2285,7 @@ struct SdlGpuBackend::Impl {
             };
             if (readsItself) {
                 ++stats.textureFeedbackHazards;
-                texture = feedbackTextureFor(color->width * color->scale, color->height * color->scale, error);
+                texture = feedbackTextureFor(fbSnapWidth, fbSnapHeight, error);
                 if (!texture) {
                     setError(std::move(error));
                     return;
@@ -1304,9 +2294,52 @@ struct SdlGpuBackend::Impl {
                 // pixels no earlier strip of the pass has drawn, so they can
                 // share one snapshot, and then one draw call.
                 draw.feedback = true;
-                draw.snapshot = batches.empty() || !batches.back().feedback || batches.back().color != color ||
-                                sampledTexels(batch, *color).intersects(feedbackWritten);
-                textureScale = static_cast<float>(color->scale);
+                GsRegion sampledBounds = sampledTexels(batch, *color);
+                if (feedbackPadding.rightColumn && color->height > 32u)
+                    sampledBounds.merge({0u, 32u, 1u, color->height});
+                const bool sameSnapLayout =
+                    !batches.empty() && batches.back().feedback && batches.back().color == color &&
+                    feedbackSnapshotBatch < batches.size() &&
+                    batches[feedbackSnapshotBatch].snapshotWidth == fbSnapWidth &&
+                    batches[feedbackSnapshotBatch].snapshotHeight == fbSnapHeight &&
+                    batches[feedbackSnapshotBatch].snapshotPadding == feedbackPadding;
+                draw.snapshot = !sameSnapLayout ||
+                                (!fastFeedbackEnabled() && sampledBounds.intersects(feedbackWritten));
+                if (!sampledBounds.empty()) {
+                    GsRegion paddedBounds{
+                        sampledBounds.x0 > 0u ? sampledBounds.x0 - 1u : 0u,
+                        sampledBounds.y0 > 0u ? sampledBounds.y0 - 1u : 0u,
+                        std::min(sampledBounds.x1 + 1u, color->width),
+                        std::min(sampledBounds.y1 + 1u, color->height)
+                    };
+                    draw.snapshotRegion = paddedBounds;
+                }
+                if (draw.snapshot) {
+                    draw.snapshotWidth = fbSnapWidth;
+                    draw.snapshotHeight = fbSnapHeight;
+                    draw.snapshotPadding = feedbackPadding;
+                    if (fbTailBytes != 0u) {
+                        const size_t tailOffset = (pendingFeedbackTailSize + 255u) & ~size_t(255u);
+                        const size_t newSize = tailOffset + fbTailBytes;
+                        if (pendingFeedbackTailBytes.size() < newSize)
+                            pendingFeedbackTailBytes.resize(newSize);
+                        fillFeedbackTailPixels(*color, feedbackPadding,
+                                               pendingFeedbackTailBytes.data() + tailOffset);
+                        pendingFeedbackTailSize = newSize;
+                        draw.snapshotTailOffset = static_cast<uint32_t>(tailOffset);
+                        draw.snapshotTailBytes = fbTailBytes;
+                    }
+                }
+                if (fbTailPages.any())
+                    readPages = fbTailPages;
+                textureScale = static_cast<float>(fbScale);
+                liveTargetTexa();
+            } else if (canReuseEagerSelfSnap) {
+                ++stats.textureFeedbackHazards;
+                texture = batches[feedbackSnapshotBatch].texture;
+                draw.feedback = true;
+                draw.snapshot = false;
+                textureScale = static_cast<float>(fbScale);
                 liveTargetTexa();
             } else if (directSample) {
                 texture = sampled->texture;
@@ -1315,19 +2348,36 @@ struct SdlGpuBackend::Impl {
                 ++stats.texturesFromLiveTargets;
                 liveTargetTexa();
             } else if (copyFeedback) {
-                if (sampled == color)
+                hadCopyFeedback = true;
+                if (sampled == color) {
                     ++stats.textureFeedbackHazards;
-                else
+                    ++fbSnapSelfCalls;
+                } else {
                     ++stats.texturesFromLiveTargets;
-                texture = snapshotFeedback(*sampled, error, feedbackPadding, feedbackCommands);
+                    ++fbSnapOtherCalls;
+                }
+                texture = snapshotFeedback(*sampled, error, feedbackPadding,
+                                           context.tex0.tcc == 0u || sampled->psm == GS_PSM_CT24);
                 if (!texture) {
                     if (!error.empty())
                         setError(std::move(error));
                     return;
                 }
+                if (sampled == color) {
+                    draw.feedback = true;
+                    draw.snapshot = false;
+                    draw.snapshotWidth = fbSnapWidth;
+                    draw.snapshotHeight = fbSnapHeight;
+                    draw.snapshotPadding = feedbackPadding;
+                    eagerSelfFeedback = true;
+                } else {
+                    usedCopyFeedback = true;
+                }
                 textureScale = static_cast<float>(sampled->scale);
                 liveTargetTexa();
             } else {
+                if (sampled != nullptr)
+                    hadSampledNonDirect = true;
                 if (sampled == color && sampled != nullptr)
                     ++stats.textureFeedbackHazards;
 
@@ -1338,15 +2388,24 @@ struct SdlGpuBackend::Impl {
                 // leave every queued batch holding a released texture.
                 if (!batches.empty() &&
                     (textures->evictionImminent() ||
-                     pendingDrawsTouch(textures->sourcePagesFor(state)))) {
+                     pendingDrawsTouch(sourcePages))) {
                     if (!flushDraws())
                         return;
                 }
 
                 std::string textureError;
-                texture = textures->acquire(state, textureError);
+                {
+                    ScopedTimer texAcqTimer(texAcquireNanos);
+                    GsRegion sampledBounds;
+                    const bool hasSampledBounds = sampledTextureBounds(batch, sampledBounds);
+                    texture = textures->acquire(state, textureError,
+                                                hasSampledBounds ? &sampledBounds : nullptr,
+                                                &deferredTexDirty);
+                }
                 if (!texture && !textureError.empty())
                     setError(std::move(textureError));
+                if (texture)
+                    readPages = sourcePages;
             }
 
             if (texture) {
@@ -1378,6 +2437,7 @@ struct SdlGpuBackend::Impl {
                 // with vertex colour alone rather than dropping it, so the
                 // geometry stays visible and the count says how often.
                 ++stats.untranslatedTextures;
+                anyInexactStat = true;
             }
         }
 
@@ -1428,6 +2488,7 @@ struct SdlGpuBackend::Impl {
         // order; with depth write off and the test widened to equality, each
         // pixel takes the alpha of the primitive that won it.
         DrawBatch alphaDraw;
+        bool widenedAlpha = false;
         if (alphaPass) {
             alphaDraw = draw;
             alphaDraw.pipeline.blendEnabled = 0u;
@@ -1436,9 +2497,11 @@ struct SdlGpuBackend::Impl {
             if (alphaDraw.pipeline.depthCompare == SDL_GPU_COMPAREOP_GREATER) {
                 alphaDraw.pipeline.depthCompare = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
                 ++stats.widenedAlphaReplays;
+                widenedAlpha = true;
             } else if (alphaDraw.pipeline.depthCompare == SDL_GPU_COMPAREOP_LESS) {
                 alphaDraw.pipeline.depthCompare = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
                 ++stats.widenedAlphaReplays;
+                widenedAlpha = true;
             }
             alphaDraw.usesBlendConstant = false;
             alphaDraw.blendConstant = 0.0f;
@@ -1451,6 +2514,12 @@ struct SdlGpuBackend::Impl {
         // frontend hands over one primitive at a time, so without this every
         // triangle would be its own draw call. A colour/alpha pair grows as a
         // pair.
+        pendingSurfacePages |= draw.color->pages;
+        if (draw.source)
+            pendingSurfacePages |= draw.source->pages;
+        if (readPages.any())
+            pendingReadPages |= readPages;
+
         const size_t open = batches.size();
         if (alphaPass && open >= 2u && batches[open - 2u].sameStateAs(draw) &&
             batches[open - 1u].sameStateAs(alphaDraw)) {
@@ -1459,16 +2528,28 @@ struct SdlGpuBackend::Impl {
                 batches[index].written.merge(draw.written);
                 batches[index].writtenPages |= draw.writtenPages;
             }
+            if (draw.feedback && feedbackSnapshotBatch < batches.size())
+                batches[feedbackSnapshotBatch].snapshotRegion.merge(draw.snapshotRegion);
             notePending(draw.color, draw.writtenPages);
         } else if (!alphaPass && open >= 1u && batches.back().sameStateAs(draw)) {
             batches.back().vertexCount += addedVertices;
             batches.back().written.merge(draw.written);
             batches.back().writtenPages |= draw.writtenPages;
+            if (draw.feedback && feedbackSnapshotBatch < batches.size())
+                batches[feedbackSnapshotBatch].snapshotRegion.merge(draw.snapshotRegion);
             notePending(draw.color, draw.writtenPages);
         } else {
             notePending(draw.color, draw.writtenPages);
             draw.firstVertex = firstVertex;
             draw.vertexCount = addedVertices;
+            if (draw.feedback) {
+                if (draw.snapshot || eagerSelfFeedback)
+                    feedbackSnapshotBatch = batches.size();
+                else if (feedbackSnapshotBatch < batches.size())
+                    batches[feedbackSnapshotBatch].snapshotRegion.merge(draw.snapshotRegion);
+            } else {
+                feedbackSnapshotBatch = SIZE_MAX;
+            }
             batches.push_back(draw);
             ++stats.batches;
             if (alphaPass) {
@@ -1478,13 +2559,38 @@ struct SdlGpuBackend::Impl {
                 ++stats.batches;
             }
         }
-        if (draw.snapshot)
+        if (draw.snapshot || eagerSelfFeedback)
             feedbackWritten.clear();
         if (draw.feedback)
             feedbackWritten.merge(drawnPixels(batch, *color));
         // Copy and consume the snapshot before another submission can change its source.
-        if (feedbackCommands)
-            flushDraws(std::move(feedbackCommands));
+        if (usedCopyFeedback) {
+            flushDraws(false);
+        } else {
+            bool readAliasesColor = (color->pages & readPages).any();
+            if (!readAliasesColor && sampledSourcePages.any())
+                readAliasesColor = (color->pages & sampledSourcePages).any();
+            if (!readAliasesColor && draw.source)
+                readAliasesColor = (color->pages & draw.source->pages).any();
+            if (!draw.feedback && !hadCopyFeedback && !hadSampledNonDirect &&
+                state.prim.type != GS_PRIM_SPRITE && !anyInexactStat &&
+                !widenedAlpha && !readAliasesColor) {
+                lastSubmitValid = true;
+                lastSubmitState = state;
+                lastSubmitColor = color;
+                lastSubmitSource = draw.source;
+                lastSubmitDeferredDirty =
+                    (state.prim.tme && draw.source == nullptr) ? deferredTexDirty : GsRegion{};
+                lastSubmitAlphaPass = alphaPass;
+                lastSubmitScaleAlpha = scaleAlpha;
+                lastSubmitCheckConstAlpha = rawConstAlphaCheck;
+                lastSubmitUsesConstAlpha = usedConstAlpha;
+                lastSubmitConstAlpha = usedConstAlphaVal;
+                lastSubmitOffsetX = offsetX;
+                lastSubmitOffsetY = offsetY;
+                lastSubmitDepthScale = depthScale;
+            }
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1498,7 +2604,7 @@ struct SdlGpuBackend::Impl {
             SDL_ReleaseGPUBuffer(device.handle(), vertexBuffer);
         vertexBuffer = nullptr;
 
-        uint32_t capacity = std::max<uint32_t>(requiredBytes, 64u * 1024u);
+        uint32_t capacity = std::max<uint32_t>(requiredBytes, 4u * 1024u * 1024u);
         // Round up so a slowly growing scene does not reallocate every frame.
         capacity = (capacity + 0xffffu) & ~0xffffu;
         SDL_GPUBufferCreateInfo info{};
@@ -1511,7 +2617,8 @@ struct SdlGpuBackend::Impl {
         return true;
     }
 
-    bool uploadVertices(SDL_GPUCommandBuffer *commands) {
+    bool uploadVertices(SDL_GPUCommandBuffer *commands, uint32_t &outVertexOffset) {
+        outVertexOffset = 0u;
         const uint32_t bytes =
             static_cast<uint32_t>(vertices.size() * sizeof(GsGpuVertex));
         if (bytes == 0u)
@@ -1530,75 +2637,345 @@ struct SdlGpuBackend::Impl {
                 return setError(std::string("SDL_CreateGPUTransferBuffer(vertices): ") + SDL_GetError());
             vertexUploadCapacity = info.size;
         }
-        // Cycle storage still referenced by queued GPU work instead of replacing it.
-        void *mapped = SDL_MapGPUTransferBuffer(device.handle(), vertexUpload, true);
+        const uint32_t alignedBytes = (bytes + 255u) & ~255u;
+        const uint32_t offset = vertexCursor;
+        const bool cycle = (offset == 0u);
+        // Cycle storage at cursor 0, or append into disjoint 256-byte slices.
+        void *mapped = SDL_MapGPUTransferBuffer(device.handle(), vertexUpload, cycle);
         if (!mapped)
             return setError(std::string("SDL_MapGPUTransferBuffer(vertices): ") + SDL_GetError());
-        std::memcpy(mapped, vertices.data(), bytes);
+        std::memcpy(static_cast<uint8_t *>(mapped) + offset, vertices.data(), bytes);
         SDL_UnmapGPUTransferBuffer(device.handle(), vertexUpload);
 
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
         if (!copy)
             return setError(std::string("SDL_BeginGPUCopyPass(vertices): ") + SDL_GetError());
-        const SDL_GPUTransferBufferLocation source{vertexUpload, 0u};
-        const SDL_GPUBufferRegion destination{vertexBuffer, 0u, bytes};
-        SDL_UploadToGPUBuffer(copy, &source, &destination, true);
+        const SDL_GPUTransferBufferLocation source{vertexUpload, offset};
+        const SDL_GPUBufferRegion destination{vertexBuffer, offset, bytes};
+        SDL_UploadToGPUBuffer(copy, &source, &destination, cycle);
         SDL_EndGPUCopyPass(copy);
+        outVertexOffset = offset;
+        vertexCursor = offset + alignedBytes;
         return true;
     }
 
-    bool flushDraws(CommandBuffer ownedCommands = {}) {
+    bool flushDraws(bool submitNow = false) {
+        std::string error;
         if (batches.empty()) {
             vertices.clear();
+            if (textures && textures->hasPendingUploads()) {
+                SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+                if (!commands)
+                    return setError(std::move(error));
+                if (!textures->recordUploads(commands, error))
+                    return setError(std::move(error));
+                ++stagedUploadCycles;
+            }
+            if (submitNow || stagedUploadCycles >= 128u || stagedSubFlushes >= 96u || stagedRenderPasses >= 512u) {
+                if (!submitStagedCommands())
+                    return false;
+            }
             return true;
         }
         if (!device.valid())
             return setError("SDL GPU device is not available");
 
+        ScopedTimer flushTimer(flushNanos);
+        ++flushCalls;
+
         // Every target must agree with local memory before it is drawn into.
-        std::string error;
+        pendingRefreshSurfaces.clear();
         for (DrawBatch &batch : batches) {
             // The first queued primitive can replace every pixel an upload would supply.
             if (batch.color && batch.overwritten.contains(batch.color->needsUpload))
                 batch.color->needsUpload.clear();
-            if (batch.color && !targets->refresh(*batch.color, error))
-                return setError(std::move(error));
+            if (batch.color && (!batch.color->cpuPatches.empty() || !batch.color->needsUpload.empty()))
+                pendingRefreshSurfaces.push_back(batch.color);
             // A sampled target that grew since the batch was queued reloads here too.
-            if (batch.source && !targets->refresh(*batch.source, error))
-                return setError(std::move(error));
+            if (batch.source && (!batch.source->cpuPatches.empty() || !batch.source->needsUpload.empty()))
+                pendingRefreshSurfaces.push_back(batch.source);
         }
 
-        if (!ownedCommands)
-            ownedCommands.reset(SDL_AcquireGPUCommandBuffer(device.handle()));
-        SDL_GPUCommandBuffer *commands = ownedCommands.get();
+        const uint32_t vBytes = static_cast<uint32_t>(vertices.size() * sizeof(GsGpuVertex));
+        const uint32_t vAligned = (vBytes + 255u) & ~255u;
+        if (stagedCommands && vBytes != 0u &&
+            (!vertexBuffer || !vertexUpload || vBytes > vertexBufferCapacity ||
+             vBytes > vertexUploadCapacity || vertexCursor + vAligned > vertexBufferCapacity)) {
+            if (!submitStagedCommands())
+                return false;
+        }
+        if (pendingFeedbackTailSize != 0u) {
+            const uint32_t fBytes = static_cast<uint32_t>(pendingFeedbackTailSize);
+            if (!ensureFeedbackUpload(fBytes, error))
+                return setError(std::move(error));
+            const uint32_t fAligned = (fBytes + 255u) & ~255u;
+            if (stagedCommands && feedbackUploadCursor + fAligned > feedbackUploadCapacity) {
+                if (!submitStagedCommands())
+                    return false;
+            }
+        }
+        SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
         if (!commands)
-            return setError(std::string("SDL_AcquireGPUCommandBuffer(draw): ") + SDL_GetError());
-        // Keep the upload ordered with its consumers without another submission.
-        if (!uploadVertices(commands)) {
+            return setError(std::move(error));
+        if (!pendingRefreshSurfaces.empty()) {
+            if (!targets->recordRefreshes(pendingRefreshSurfaces, commands, error))
+                return setError(std::move(error));
+        }
+        // Keep texture and vertex uploads ordered with their consumers without another submission.
+        if (textures && textures->hasPendingUploads()) {
+            if (!textures->recordUploads(commands, error))
+                return setError(std::move(error));
+        }
+        uint32_t batchVertexOffset = 0u;
+        if (!uploadVertices(commands, batchVertexOffset)) {
             return false;
+        }
+        uint32_t feedbackTailBase = 0u;
+        if (pendingFeedbackTailSize != 0u) {
+            uint8_t *mapped = nullptr;
+            if (!mapFeedbackUploadSlice(static_cast<uint32_t>(pendingFeedbackTailSize),
+                                        error, feedbackTailBase, mapped))
+                return setError(std::move(error));
+            std::memcpy(mapped, pendingFeedbackTailBytes.data(), pendingFeedbackTailSize);
+            SDL_UnmapGPUTransferBuffer(device.handle(), feedbackUpload);
+            ++stagedUploadCycles;
         }
 
         SDL_GPURenderPass *pass = nullptr;
         GsSurface *activeColor = nullptr;
         GsSurface *activeDepth = nullptr;
         GsPageSet drawnPages;
+        bool hasBoundPipeline = false;
+        GsPipelineKey boundPipelineKey{};
+        bool hasBoundScissor = false;
+        SDL_Rect boundScissor{};
+        SDL_GPUTexture *boundTexture = nullptr;
+        bool hasBoundBlendConst = false;
+        float boundBlendConst = 0.0f;
+        bool hasBoundVertexUniforms = false;
+        GsVertexUniforms boundVertexUniforms{};
+        bool hasBoundFragmentUniforms = false;
+        GsFragmentUniforms boundFragmentUniforms{};
 
         auto endPass = [&]() {
             if (pass) {
                 SDL_EndGPURenderPass(pass);
                 pass = nullptr;
             }
+            hasBoundPipeline = false;
+            hasBoundScissor = false;
+            boundTexture = nullptr;
+            hasBoundBlendConst = false;
+            hasBoundVertexUniforms = false;
+            hasBoundFragmentUniforms = false;
         };
 
-        for (const DrawBatch &batch : batches) {
+        auto isFusedBlurCandidate = [&](const DrawBatch &b, bool requireTcc, bool requireFst) {
+            if (fusedBlurDisabled() || device.framebufferFetch())
+                return false;
+            if (!b.feedback || b.source != nullptr || b.color == nullptr ||
+                b.color->psm != GS_PSM_CT32 || b.depth != nullptr)
+                return false;
+            if (b.snapshotPadding.rightColumn || !b.snapshotPadding.uploads[0].empty() ||
+                !b.snapshotPadding.uploads[1].empty())
+                return false;
+            if (b.pipeline.blendEnabled == 0u || b.pipeline.blendOperation != SDL_GPU_BLENDOP_ADD ||
+                b.pipeline.destinationFactor != SDL_GPU_BLENDFACTOR_ONE ||
+                b.pipeline.colorWriteMask != 0xfu)
+                return false;
+            const bool validSrcFactor =
+                b.pipeline.sourceFactor == SDL_GPU_BLENDFACTOR_ONE ||
+                (b.pipeline.sourceFactor == SDL_GPU_BLENDFACTOR_CONSTANT_COLOR &&
+                 b.usesBlendConstant && std::fabs(b.blendConstant - 1.0f) < 1e-4f);
+            if (!validSrcFactor)
+                return false;
+            const uint32_t ctrl = b.fragmentUniforms.control[0];
+            if ((ctrl & (kFragFlagTme | kFragFlagLinear | kFragFlagAte | kFragFlagFge | kFragFlagNativeGrid)) !=
+                (kFragFlagTme | kFragFlagLinear))
+                return false;
+            if (((ctrl & kFragFlagTcc) != 0u) != requireTcc ||
+                ((ctrl & kFragFlagFst) != 0u) != requireFst)
+                return false;
+            if (b.fragmentUniforms.control[2] != 0u ||
+                b.fragmentUniforms.control[3] != (uint32_t(kWrapClamp) | (uint32_t(kWrapClamp) << 2u)) ||
+                b.fragmentUniforms.misc[2] != 0.0f)
+                return false;
+            if (b.fragmentUniforms.textureSize[0] < static_cast<float>(b.color->width) ||
+                b.fragmentUniforms.textureSize[1] < static_cast<float>(b.color->height))
+                return false;
+            const uint32_t s = std::max(b.color->scale, 1u);
+            if (b.scissor.x != 0 || b.scissor.y != 0 ||
+                static_cast<uint32_t>(b.scissor.w) != b.color->width * s ||
+                static_cast<uint32_t>(b.scissor.h) != b.color->height * s)
+                return false;
+            if (b.vertexCount < 6u || (b.vertexCount % 6u) != 0u)
+                return false;
+            return true;
+        };
+
+        struct BlurQuadSpan {
+            SdlGpuDevice::GsFeedbackBlurPass pass{};
+            float s0 = 0.0f;
+            float t0 = 0.0f;
+            float s1 = 0.0f;
+            float t1 = 0.0f;
+        };
+
+        auto extractBlurQuad = [&](const DrawBatch &b, uint32_t vertOffset, bool tcc, bool fst,
+                                   BlurQuadSpan &outSpan) {
+            const GsGpuVertex &a = vertices[vertOffset + 0u];
+            const GsGpuVertex &c = vertices[vertOffset + 1u];
+            const GsGpuVertex &d = vertices[vertOffset + 2u];
+            const GsGpuVertex &f = vertices[vertOffset + 5u];
+            if (std::fabs(a.y - c.y) > 1e-3f || std::fabs(c.x - d.x) > 1e-3f ||
+                std::fabs(f.x - a.x) > 1e-3f || std::fabs(f.y - d.y) > 1e-3f ||
+                d.x <= a.x + 1e-3f || d.y <= a.y + 1e-3f)
+                return false;
+            if (std::fabs(a.t - c.t) > 1e-3f || std::fabs(c.s - d.s) > 1e-3f ||
+                std::fabs(f.s - a.s) > 1e-3f || std::fabs(f.t - d.t) > 1e-3f)
+                return false;
+            for (uint32_t k = 1u; k < 6u; ++k) {
+                const GsGpuVertex &v = vertices[vertOffset + k];
+                if (v.r != a.r || v.g != a.g || v.b != a.b || v.a != a.a)
+                    return false;
+            }
+            float s0 = a.s, t0 = a.t, s1 = d.s, t1 = d.t;
+            if (!fst) {
+                if (std::fabs(a.q) <= 1e-6f || std::fabs(a.q - d.q) > 1e-5f)
+                    return false;
+                s0 = (s0 / a.q) * b.fragmentUniforms.textureSize[0];
+                s1 = (s1 / d.q) * b.fragmentUniforms.textureSize[0];
+                t0 = (t0 / a.q) * b.fragmentUniforms.textureSize[1];
+                t1 = (t1 / d.q) * b.fragmentUniforms.textureSize[1];
+            }
+            outSpan.s0 = s0;
+            outSpan.t0 = t0;
+            outSpan.s1 = s1;
+            outSpan.t1 = t1;
+            outSpan.pass.scaleX = (s1 - s0) / (d.x - a.x);
+            outSpan.pass.scaleY = (t1 - t0) / (d.y - a.y);
+            outSpan.pass.offsetX = s0 - a.x * outSpan.pass.scaleX;
+            outSpan.pass.offsetY = t0 - a.y * outSpan.pass.scaleY;
+            outSpan.pass.x0 = a.x;
+            outSpan.pass.y0 = a.y;
+            outSpan.pass.x1 = d.x;
+            outSpan.pass.y1 = d.y;
+            constexpr float kTfxScale = 255.0f / 128.0f;
+            outSpan.pass.r = a.r * kTfxScale;
+            outSpan.pass.g = a.g * kTfxScale;
+            outSpan.pass.b = a.b * kTfxScale;
+            outSpan.pass.a = tcc ? (a.a * kTfxScale) : a.a;
+            return true;
+        };
+
+        GsSurface *markColor = nullptr;
+        GsRegion markRegion{};
+        GsPageSet markPages{};
+        auto flushMarked = [&]() {
+            if (markColor) {
+                targets->markDrawn(*markColor, markRegion, markPages);
+                markColor = nullptr;
+                markRegion.clear();
+                markPages.reset();
+            }
+        };
+
+        for (size_t i = 0u; i < batches.size(); ++i) {
+            const DrawBatch &batch = batches[i];
+            if (batch.feedback && batch.color != nullptr && !fusedBlurDisabled() && !device.framebufferFetch()) {
+                const bool runTcc = (batch.fragmentUniforms.control[0] & kFragFlagTcc) != 0u;
+                const bool runFst = (batch.fragmentUniforms.control[0] & kFragFlagFst) != 0u;
+                if (isFusedBlurCandidate(batch, runTcc, runFst)) {
+                    std::vector<BlurQuadSpan> spans;
+                    GsSurface *blurSurface = batch.color;
+                    size_t endIdx = i;
+                    uint32_t snapshotCount = 0u;
+                    bool validRun = true;
+                    while (endIdx < batches.size()) {
+                        const DrawBatch &cur = batches[endIdx];
+                        if (cur.color != blurSurface || !isFusedBlurCandidate(cur, runTcc, runFst))
+                            break;
+                        if (cur.snapshot)
+                            ++snapshotCount;
+                        const uint32_t quads = cur.vertexCount / 6u;
+                        for (uint32_t q = 0u; q < quads; ++q) {
+                            BlurQuadSpan curSpan{};
+                            if (!extractBlurQuad(cur, cur.firstVertex + q * 6u, runTcc, runFst, curSpan)) {
+                                validRun = false;
+                                break;
+                            }
+                            bool merged = false;
+                            if (!spans.empty()) {
+                                BlurQuadSpan &prev = spans.back();
+                                if (std::fabs(prev.pass.x1 - curSpan.pass.x0) <= 1e-3f &&
+                                    std::fabs(prev.pass.y0 - curSpan.pass.y0) <= 1e-3f &&
+                                    std::fabs(prev.pass.y1 - curSpan.pass.y1) <= 1e-3f &&
+                                    std::fabs(prev.s1 - curSpan.s0) <= 0.125f &&
+                                    std::fabs(prev.t0 - curSpan.t0) <= 0.125f &&
+                                    std::fabs(prev.t1 - curSpan.t1) <= 0.125f &&
+                                    std::fabs(prev.pass.scaleX - curSpan.pass.scaleX) <= 0.01f &&
+                                    std::fabs(prev.pass.scaleY - curSpan.pass.scaleY) <= 0.01f &&
+                                    std::fabs(prev.pass.r - curSpan.pass.r) <= 1e-5f &&
+                                    std::fabs(prev.pass.g - curSpan.pass.g) <= 1e-5f &&
+                                    std::fabs(prev.pass.b - curSpan.pass.b) <= 1e-5f &&
+                                    std::fabs(prev.pass.a - curSpan.pass.a) <= 1e-5f) {
+                                    prev.pass.x1 = curSpan.pass.x1;
+                                    prev.s1 = curSpan.s1;
+                                    prev.pass.scaleX = (prev.s1 - prev.s0) / (prev.pass.x1 - prev.pass.x0);
+                                    prev.pass.offsetX = prev.s0 - prev.pass.x0 * prev.pass.scaleX;
+                                    merged = true;
+                                }
+                            }
+                            if (!merged)
+                                spans.push_back(curSpan);
+                        }
+                        if (!validRun)
+                            break;
+                        ++endIdx;
+                    }
+                    if (validRun && snapshotCount >= 2u && !spans.empty()) {
+                        std::vector<SdlGpuDevice::GsFeedbackBlurPass> mergedPasses;
+                        mergedPasses.reserve(spans.size());
+                        for (const BlurQuadSpan &s : spans)
+                            mergedPasses.push_back(s.pass);
+                        endPass();
+                        uint32_t passesRecorded = 0u;
+                        if (!device.runFeedbackBlurChain(commands, blurSurface->texture,
+                                                         blurSurface->width, blurSurface->height,
+                                                         blurSurface->scale, runTcc, runFst,
+                                                         mergedPasses.data(), mergedPasses.size(),
+                                                         passesRecorded, error)) {
+                            return setError(std::move(error));
+                        }
+                        stats.renderPasses += passesRecorded;
+                        stagedRenderPasses += passesRecorded;
+                        stats.drawCalls += passesRecorded;
+                        for (size_t k = i; k < endIdx; ++k) {
+                            if (markColor != blurSurface) {
+                                flushMarked();
+                                markColor = blurSurface;
+                            }
+                            markRegion.merge(batches[k].written);
+                            markPages |= batches[k].writtenPages;
+                            drawnPages |= batches[k].writtenPages;
+                        }
+                        activeColor = nullptr;
+                        activeDepth = nullptr;
+                        i = endIdx - 1u;
+                        continue;
+                    }
+                }
+            }
             SDL_GPUTexture *sampledTexture = batch.source ? batch.source->texture : batch.texture;
             if (batch.snapshot) {
                 endPass();
-                sampledTexture = recordSnapshot(commands, *batch.color);
+                sampledTexture = recordSnapshot(commands, batch, feedbackTailBase);
                 if (!sampledTexture)
                     return false;
             }
-            if (!pass || batch.color != activeColor || batch.depth != activeDepth) {
+            const bool canReuseDepthPass =
+                pass != nullptr && batch.color == activeColor && batch.depth == nullptr && activeDepth != nullptr;
+            if (!pass || (!canReuseDepthPass && (batch.color != activeColor || batch.depth != activeDepth))) {
                 endPass();
                 SDL_GPUColorTargetInfo colorInfo{};
                 colorInfo.texture = batch.color->texture;
@@ -1628,6 +3005,7 @@ struct SdlGpuBackend::Impl {
                 activeColor = batch.color;
                 activeDepth = batch.depth;
                 ++stats.renderPasses;
+                ++stagedRenderPasses;
 
                 SDL_GPUViewport viewport{};
                 viewport.x = 0.0f;
@@ -1638,31 +3016,64 @@ struct SdlGpuBackend::Impl {
                 viewport.max_depth = 1.0f;
                 SDL_SetGPUViewport(pass, &viewport);
 
-                const SDL_GPUBufferBinding binding{vertexBuffer, 0u};
+                const SDL_GPUBufferBinding binding{vertexBuffer, batchVertexOffset};
                 SDL_BindGPUVertexBuffers(pass, 0u, &binding, 1u);
             }
 
-            SDL_GPUGraphicsPipeline *pipeline = device.pipeline(batch.pipeline, error);
-            if (!pipeline) {
-                endPass();
-                return setError(std::move(error));
+            GsPipelineKey effectivePipeline = batch.pipeline;
+            if (canReuseDepthPass) {
+                effectivePipeline.hasDepth = 1u;
+                effectivePipeline.depthCompare = SDL_GPU_COMPAREOP_ALWAYS;
+                effectivePipeline.depthWrite = 0u;
             }
-            SDL_BindGPUGraphicsPipeline(pass, pipeline);
-            SDL_SetGPUScissor(pass, &batch.scissor);
-            if (batch.usesBlendConstant) {
+            if (!hasBoundPipeline || !(effectivePipeline == boundPipelineKey)) {
+                SDL_GPUGraphicsPipeline *pipeline = device.pipeline(effectivePipeline, error);
+                if (!pipeline) {
+                    endPass();
+                    return setError(std::move(error));
+                }
+                SDL_BindGPUGraphicsPipeline(pass, pipeline);
+                boundPipelineKey = effectivePipeline;
+                hasBoundPipeline = true;
+            }
+            if (!hasBoundScissor || batch.scissor.x != boundScissor.x ||
+                batch.scissor.y != boundScissor.y || batch.scissor.w != boundScissor.w ||
+                batch.scissor.h != boundScissor.h) {
+                SDL_SetGPUScissor(pass, &batch.scissor);
+                boundScissor = batch.scissor;
+                hasBoundScissor = true;
+            }
+            if (batch.usesBlendConstant &&
+                (!hasBoundBlendConst || batch.blendConstant != boundBlendConst)) {
                 const SDL_FColor constant{batch.blendConstant, batch.blendConstant,
                                           batch.blendConstant, batch.blendConstant};
                 SDL_SetGPUBlendConstants(pass, constant);
+                boundBlendConst = batch.blendConstant;
+                hasBoundBlendConst = true;
             }
 
-            const SDL_GPUTextureSamplerBinding textureBinding{
-                sampledTexture ? sampledTexture : dummyTexture, device.sampler()};
-            SDL_BindGPUFragmentSamplers(pass, 0u, &textureBinding, 1u);
+            SDL_GPUTexture *const resolvedTexture = sampledTexture ? sampledTexture : dummyTexture;
+            if (resolvedTexture != boundTexture) {
+                const SDL_GPUTextureSamplerBinding textureBinding{
+                    resolvedTexture, device.sampler()};
+                SDL_BindGPUFragmentSamplers(pass, 0u, &textureBinding, 1u);
+                boundTexture = resolvedTexture;
+            }
 
-            SDL_PushGPUVertexUniformData(commands, 0u, &batch.vertexUniforms,
-                                         sizeof(batch.vertexUniforms));
-            SDL_PushGPUFragmentUniformData(commands, 0u, &batch.fragmentUniforms,
-                                           sizeof(batch.fragmentUniforms));
+            if (!hasBoundVertexUniforms ||
+                std::memcmp(&boundVertexUniforms, &batch.vertexUniforms, sizeof(boundVertexUniforms)) != 0) {
+                SDL_PushGPUVertexUniformData(commands, 0u, &batch.vertexUniforms,
+                                             sizeof(batch.vertexUniforms));
+                boundVertexUniforms = batch.vertexUniforms;
+                hasBoundVertexUniforms = true;
+            }
+            if (!hasBoundFragmentUniforms ||
+                std::memcmp(&boundFragmentUniforms, &batch.fragmentUniforms, sizeof(boundFragmentUniforms)) != 0) {
+                SDL_PushGPUFragmentUniformData(commands, 0u, &batch.fragmentUniforms,
+                                               sizeof(batch.fragmentUniforms));
+                boundFragmentUniforms = batch.fragmentUniforms;
+                hasBoundFragmentUniforms = true;
+            }
             SDL_DrawGPUPrimitives(pass, batch.vertexCount, 1u, batch.firstVertex, 0u);
             ++stats.drawCalls;
 
@@ -1685,13 +3096,18 @@ struct SdlGpuBackend::Impl {
                     batch.scissor.x, batch.scissor.y, batch.scissor.w, batch.scissor.h);
             }
 
-            targets->markDrawn(*batch.color, batch.written);
+            if (markColor != batch.color) {
+                flushMarked();
+                markColor = batch.color;
+            }
+            markRegion.merge(batch.written);
+            markPages |= batch.writtenPages;
             drawnPages |= batch.writtenPages;
         }
 
+        flushMarked();
         endPass();
-        if (!SDL_SubmitGPUCommandBuffer(ownedCommands.release()))
-            return setError(std::string("SDL_SubmitGPUCommandBuffer(draw): ") + SDL_GetError());
+        ++stagedSubFlushes;
         clearBatches();
         vertices.clear();
 
@@ -1701,6 +3117,11 @@ struct SdlGpuBackend::Impl {
         // showing the frame before last -- or, on the first frame, nothing.
         if (textures && drawnPages.any())
             textures->invalidate(drawnPages, GsTextureCache::InvalidationSource::Draw);
+
+        if (submitNow || stagedSubFlushes >= 96u || stagedRenderPasses >= 512u || stagedUploadCycles >= 128u) {
+            if (!submitStagedCommands())
+                return false;
+        }
         return true;
     }
 
@@ -1925,25 +3346,107 @@ struct SdlGpuBackend::Impl {
         }
 
         const auto delta = [](uint64_t a, uint64_t b) { return a - b; };
-        static uint64_t previousBackendNanos = 0u;
-        const uint64_t totalBackendNanos = backendNanos + displayNanos.load(std::memory_order_relaxed);
-        const double backendSeconds =
-            static_cast<double>(totalBackendNanos - previousBackendNanos) / 1e9;
-        previousBackendNanos = totalBackendNanos;
+        static uint64_t previousWorkerNanos = 0u;
+        static uint64_t previousDisplayNanos = 0u;
+        const uint64_t currentWorkerNanos = backendNanos;
+        const uint64_t currentDisplayNanos = displayNanos.load(std::memory_order_relaxed);
+        const double workerSeconds =
+            static_cast<double>(currentWorkerNanos - previousWorkerNanos) / 1e9;
+        const double displaySeconds =
+            static_cast<double>(currentDisplayNanos - previousDisplayNanos) / 1e9;
+        const double backendSeconds = workerSeconds + displaySeconds;
+        previousWorkerNanos = currentWorkerNanos;
+        previousDisplayNanos = currentDisplayNanos;
 
-        // The frontend's total includes the backend calls it makes, so its own
-        // share is the difference.
+        // Measured directly on GameThread (no cross-thread subtraction).
         static uint64_t previousFrontendNanos = 0u;
         static uint64_t previousFrontendPackets = 0u;
         const uint64_t frontendNanos =
             g_gsFrontendPacketNanos.load(std::memory_order_relaxed);
         const uint64_t frontendPackets =
             g_gsFrontendPacketCount.load(std::memory_order_relaxed);
-        // The two totals are accumulated on different threads, so the
-        // subtraction can land slightly negative on a quiet interval.
-        const double frontendSeconds = std::max(
-            0.0, static_cast<double>(frontendNanos - previousFrontendNanos) / 1e9 - backendSeconds);
+        const double frontendSeconds =
+            static_cast<double>(frontendNanos - previousFrontendNanos) / 1e9;
         previousFrontendNanos = frontendNanos;
+
+        static uint64_t previousFlushCalls = 0u;
+        static uint64_t previousFlushNanos = 0u;
+        static uint64_t previousGpuSubmits = 0u;
+        static uint64_t previousRecordSnap = 0u;
+        static uint64_t previousFullSnap = 0u;
+        static GsTargetCacheStats previousTarget{};
+        static GsTextureCacheStats previousTexture{};
+        const GsTargetCacheStats &curTarget = targetStats();
+        const GsTextureCacheStats &curTexture = textureStats();
+        const uint64_t dFlushCalls = flushCalls - previousFlushCalls;
+        const double dFlushMs = static_cast<double>(flushNanos - previousFlushNanos) / 1e6;
+        const uint64_t dGpuSubmits = gpuSubmits - previousGpuSubmits;
+        const uint64_t dRecordSnap = recordSnapshotCalls - previousRecordSnap;
+        const uint64_t dFullSnap = snapshotFeedbackCalls - previousFullSnap;
+        const double dResolveMs =
+            static_cast<double>(delta(curTarget.resolveNanos, previousTarget.resolveNanos)) / 1e6;
+        const double dRefreshMs =
+            static_cast<double>(delta(curTarget.refreshNanos, previousTarget.refreshNanos)) / 1e6;
+        const double dTexExpandMs =
+            static_cast<double>(delta(curTexture.expandNanos, previousTexture.expandNanos)) / 1e6;
+        const uint64_t dResolveWaits = delta(curTarget.resolveFenceWaits, previousTarget.resolveFenceWaits);
+        const uint64_t dResolveTex = delta(curTarget.resolveCallsTexture, previousTarget.resolveCallsTexture);
+        const uint64_t dResolveHost = delta(curTarget.resolveCallsHostWrite, previousTarget.resolveCallsHostWrite);
+        const uint64_t dResolveView = delta(curTarget.resolveCallsColorView, previousTarget.resolveCallsColorView);
+        const uint64_t dResolveFb = delta(curTarget.resolveCallsFeedbackTail, previousTarget.resolveCallsFeedbackTail);
+        const uint64_t dResolveOth = delta(curTarget.resolveCallsOther, previousTarget.resolveCallsOther);
+        const uint64_t dRefreshSubmits = delta(curTarget.refreshSubmits, previousTarget.refreshSubmits);
+        const uint64_t dPsmCt32 = delta(curTexture.updatePsmCt32, previousTexture.updatePsmCt32);
+        const uint64_t dPsmT8 = delta(curTexture.updatePsmT8, previousTexture.updatePsmT8);
+        const uint64_t dPsmT8h = delta(curTexture.updatePsmT8h, previousTexture.updatePsmT8h);
+        const uint64_t dPsmT4 = delta(curTexture.updatePsmT4, previousTexture.updatePsmT4);
+        const uint64_t dPsmOth = delta(curTexture.updatePsmOther, previousTexture.updatePsmOther);
+        const uint64_t dFromTgt = delta(curTexture.expandedFromTargets, previousTexture.expandedFromTargets);
+        const uint64_t dHashHits = delta(curTexture.hashCacheHits, previousTexture.hashCacheHits);
+        const uint64_t dStagedTexFl = delta(curTexture.stagedUploadFlushes, previousTexture.stagedUploadFlushes);
+        const uint64_t dStandaloneTexFl = delta(curTexture.standaloneUploadFlushes, previousTexture.standaloneUploadFlushes);
+        static uint64_t previousRetireNanos = 0u, previousComposeNanos = 0u, previousSnapFbNanos = 0u;
+        static uint64_t previousPrepViewNanos = 0u, previousTexAcqNanos = 0u, previousTransferNanos = 0u;
+        static uint64_t previousGpuLocalNanos = 0u, previousGpuLocalCalls = 0u;
+        static uint64_t previousFbSelf = 0u, previousFbOther = 0u, previousFbRcol = 0u, previousFbUp = 0u;
+        static uint64_t previousCulledZero = 0u;
+        static uint64_t previousFrontendCulledZero = 0u;
+        const double dRetireMs = static_cast<double>(delta(presentRetireNanos, previousRetireNanos)) / 1e6;
+        const double dPresMs = static_cast<double>(delta(presentComposeNanos, previousComposeNanos)) / 1e6;
+        const double dSnapFbMs = static_cast<double>(delta(snapFbNanos, previousSnapFbNanos)) / 1e6;
+        const double dPrepViewMs = static_cast<double>(delta(prepViewNanos, previousPrepViewNanos)) / 1e6;
+        const double dTexAcqMs = static_cast<double>(delta(texAcquireNanos, previousTexAcqNanos)) / 1e6;
+        const double dXferMs = static_cast<double>(delta(transferNanos, previousTransferNanos)) / 1e6;
+        const double dGpuLocalMs = static_cast<double>(delta(gpuLocalNanos, previousGpuLocalNanos)) / 1e6;
+        const uint64_t dGpuLocalCalls = delta(gpuLocalCalls, previousGpuLocalCalls);
+        const uint64_t dFbSelf = delta(fbSnapSelfCalls, previousFbSelf);
+        const uint64_t dFbOther = delta(fbSnapOtherCalls, previousFbOther);
+        const uint64_t dFbRcol = delta(fbSnapRightColCalls, previousFbRcol);
+        const uint64_t dFbUp = delta(fbSnapUploadCalls, previousFbUp);
+        const uint64_t dCulledZero = delta(culledZeroPrimitives, previousCulledZero);
+        const uint64_t frontendCulledZero = g_gsFrontendCulledZero.load(std::memory_order_relaxed);
+        const uint64_t dFrontendCulledZero = delta(frontendCulledZero, previousFrontendCulledZero);
+        previousFlushCalls = flushCalls;
+        previousFlushNanos = flushNanos;
+        previousGpuSubmits = gpuSubmits;
+        previousRecordSnap = recordSnapshotCalls;
+        previousFullSnap = snapshotFeedbackCalls;
+        previousTarget = curTarget;
+        previousTexture = curTexture;
+        previousRetireNanos = presentRetireNanos;
+        previousComposeNanos = presentComposeNanos;
+        previousSnapFbNanos = snapFbNanos;
+        previousPrepViewNanos = prepViewNanos;
+        previousTexAcqNanos = texAcquireNanos;
+        previousTransferNanos = transferNanos;
+        previousGpuLocalNanos = gpuLocalNanos;
+        previousGpuLocalCalls = gpuLocalCalls;
+        previousFbSelf = fbSnapSelfCalls;
+        previousFbOther = fbSnapOtherCalls;
+        previousFbRcol = fbSnapRightColCalls;
+        previousFbUp = fbSnapUploadCalls;
+        previousCulledZero = culledZeroPrimitives;
+        previousFrontendCulledZero = frontendCulledZero;
 
         // The native image-upload path is where DQ8's movie tiles arrive: one
         // DMA chain per 16x16 tile, never touching processGIFPacket.
@@ -1993,21 +3496,91 @@ struct SdlGpuBackend::Impl {
         static uint64_t previousEnterGuestCount = 0u;
         const uint64_t enterGuestCount = g_eeEnterGuestCount.load(std::memory_order_relaxed);
 
+        static uint64_t previousVu0Calls = 0u, previousVu0Nanos = 0u;
+        static uint64_t previousVifFlushCalls = 0u, previousVifFlushNanos = 0u;
+        static uint64_t previousDmaChainCalls = 0u, previousDmaChainNanos = 0u;
+        static uint64_t previousVuBoundsCalls = 0u, previousVuBoundsNanos = 0u;
+        static uint64_t previousBranchCalls = 0u, previousChkptCalls = 0u;
+        static uint64_t previousVu1BusyNanos = 0u, previousVu1WaitNanos = 0u, previousEeWaitNanos = 0u;
+        uint64_t vu0Calls = 0u, vifFlushCalls = 0u, dmaChainCalls = 0u, vuBoundsCalls = 0u;
+        const double vu0Ms = sample(g_eeVu0Nanos, g_eeVu0Calls, previousVu0Nanos, vu0Calls) * 1e3;
+        const double vifFlushMs = sample(g_eeVifFlushNanos, g_eeVifFlushCalls, previousVifFlushNanos, vifFlushCalls) * 1e3;
+        const double dmaChainMs = sample(g_eeDmaChainNanos, g_eeDmaChainCalls, previousDmaChainNanos, dmaChainCalls) * 1e3;
+        const double vuBoundsMs = sample(g_dq8VuBoundsNanos, g_dq8VuBoundsCalls, previousVuBoundsNanos, vuBoundsCalls) * 1e3;
+        const uint64_t branchCalls = g_eeDispatchBranchCalls.load(std::memory_order_relaxed);
+        const uint64_t chkptCalls = g_eeCheckpointCalls.load(std::memory_order_relaxed);
+        const uint64_t vu1BusyNanos = g_vu1StageBusyNanos.load(std::memory_order_relaxed);
+        const uint64_t vu1WaitNanos = g_vu1StageWaitNanos.load(std::memory_order_relaxed);
+        const uint64_t eeWaitNanos = g_eeWaitEventNanos.load(std::memory_order_relaxed);
+        const double vu1BusySec = static_cast<double>(vu1BusyNanos - previousVu1BusyNanos) / 1e9;
+        const double vu1WaitMs = static_cast<double>(vu1WaitNanos - previousVu1WaitNanos) / 1e6;
+        const double eeWaitSec = static_cast<double>(eeWaitNanos - previousEeWaitNanos) / 1e9;
+        previousVu1BusyNanos = vu1BusyNanos;
+        previousVu1WaitNanos = vu1WaitNanos;
+        previousEeWaitNanos = eeWaitNanos;
+        const double vu1BusyPct = seconds > 0.0 ? (vu1BusySec / seconds) * 100.0 : 0.0;
+        const double eeBusyPct = seconds > 0.0 ? std::clamp((1.0 - eeWaitSec / seconds) * 100.0, 0.0, 100.0) : 0.0;
+        static uint64_t prevVu1CompNanos = 0u, prevVu1CompCalls = 0u, prevVu1CompPairs = 0u;
+        static uint64_t prevVu1InterpNanos = 0u, prevVu1InterpCalls = 0u, prevVu1InterpPairs = 0u;
+        static uint64_t prevVu1ExactUpper = 0u, prevVif1UnpackNanos = 0u;
+        static uint64_t prevVif1Fast = 0u, prevVif1Slow = 0u, prevVif1Mpg = 0u, prevVif1MpgSame = 0u;
+        static uint64_t prevGifDirect = 0u, prevGifQueued = 0u;
+        uint64_t vu1CompCalls = 0u, vu1InterpCalls = 0u, vif1Fast = 0u;
+        const double vu1CompMs = sample(g_vu1CompNanos, g_vu1CompCalls, prevVu1CompNanos, vu1CompCalls) * 1e3;
+        const double vu1InterpMs = sample(g_vu1InterpNanos, g_vu1InterpCalls, prevVu1InterpNanos, vu1InterpCalls) * 1e3;
+        const double vif1UnpackMs = sample(g_vif1UnpackNanos, g_vif1UnpackFastCalls, prevVif1UnpackNanos, vif1Fast) * 1e3;
+        const uint64_t vu1CompPairs = g_vu1CompPairs.load(std::memory_order_relaxed);
+        const uint64_t vu1InterpPairs = g_vu1InterpPairs.load(std::memory_order_relaxed);
+        const uint64_t vu1ExactUpper = g_vu1ExactUpperCalls.load(std::memory_order_relaxed);
+        const uint64_t vif1Slow = g_vif1UnpackSlowCalls.load(std::memory_order_relaxed);
+        const uint64_t vif1Mpg = g_vif1MpgCalls.load(std::memory_order_relaxed);
+        const uint64_t vif1MpgSame = g_vif1MpgSameCalls.load(std::memory_order_relaxed);
+        const uint64_t gifDirect = g_gifSubmitDirectCalls.load(std::memory_order_relaxed);
+        const uint64_t gifQueued = g_gifSubmitQueuedCalls.load(std::memory_order_relaxed);
+        const uint64_t dVu1CompCalls = vu1CompCalls - prevVu1CompCalls;
+        const uint64_t dVu1InterpCalls = vu1InterpCalls - prevVu1InterpCalls;
+        const uint64_t dCompPairs = vu1CompPairs - prevVu1CompPairs;
+        const uint64_t dInterpPairs = vu1InterpPairs - prevVu1InterpPairs;
+        const uint64_t dExactUpper = vu1ExactUpper - prevVu1ExactUpper;
+        const uint64_t dVif1Fast = vif1Fast - prevVif1Fast;
+        const uint64_t dVif1Slow = vif1Slow - prevVif1Slow;
+        const uint64_t dVif1Mpg = vif1Mpg - prevVif1Mpg;
+        const uint64_t dVif1MpgSame = vif1MpgSame - prevVif1MpgSame;
+        const uint64_t dGifDirect = gifDirect - prevGifDirect;
+        const uint64_t dGifQueued = gifQueued - prevGifQueued;
+        prevVu1CompCalls = vu1CompCalls;
+        prevVu1InterpCalls = vu1InterpCalls;
+        prevVu1CompPairs = vu1CompPairs;
+        prevVu1InterpPairs = vu1InterpPairs;
+        prevVu1ExactUpper = vu1ExactUpper;
+        prevVif1Fast = vif1Fast;
+        prevVif1Slow = vif1Slow;
+        prevVif1Mpg = vif1Mpg;
+        prevVif1MpgSame = vif1MpgSame;
+        prevGifDirect = gifDirect;
+        prevGifQueued = gifQueued;
+
         std::fprintf(stderr,
-                     "[gfx] %.1f fps (backend %.0f%% of wall) over %u frames | transfers=%llu (%llu KiB, "
+                     "[gfx] %.1f fps (backend %.0f%% [worker %.0f%% display %.0f%%] of wall) over %u frames | transfers=%llu (%llu KiB, "
                      "%llu forced flushes) draws=%llu passes=%llu | resolves=%llu "
                      "(%llu Kpx) refreshes=%llu (%llu Kpx) | tex builds=%llu "
                      "(%llu Ktexels) bound-live=%llu feedback-copies=%llu | tex-inval draw=%llu write=%llu | "
                      "partial-updates=%llu (%llu Ktexels) | gif packets=%llu frontend=%.0f%% | "
                      "native-uploads=%llu upload-path=%.0f%%\n"
+                     "  detail: flushes=%llu (%.1fms, submits=%llu) | resolve=%.1fms (waits=%llu tex=%llu host=%llu view=%llu fb=%llu other=%llu) | refresh=%.1fms (submits=%llu) | tex-expand=%.1fms (ct32=%llu t8=%llu t8h=%llu t4=%llu oth=%llu) | fb-snap inpass=%llu full=%llu\n"
+                     "  detail2: retire=%.1fms pres=%.1fms snapfb=%.1fms (self=%llu oth=%llu rcol=%llu up=%llu) prepview=%.1fms texacq=%.1fms (from-tgt=%llu hcache=%llu) xfer=%.1fms gpulocal=%.1fms (%llu) texfl=%llu/%llu cull=%llu+%llu\n"
                      "  movie: get-picture=%llu (%.0f%%) write-frame=%llu (%.0f%%) "
                      "demux=%llu (%.0f%%) refused=%llu es-buffer-peak=%lluKiB | threads: demux=%u get-picture=%u"
                      " | ee-dispatches=%llu (%llu/frame) throws=%llu\n"
                      "  sched: loop=%llu (%.0f/s) resumes=%llu pumps=%llu enter-guest=%llu suspends=%llu"
                      " | presents native=%llu composed=%llu gpu-composed=%llu dual-circuit=%llu"
-                     " | widened-alpha-replays=%llu interrupted-covered-transfers=%llu\n",
+                     " | widened-alpha-replays=%llu interrupted-covered-transfers=%llu\n"
+                     "  cpu: vu0=%.1fms (%llu) vubounds=%.1fms (%llu) dma=%.1fms (%llu) vif-flush=%.1fms (%llu) branches=%llu chkpts=%llu vu1=%.0f%% (wait=%.1fms) ee=%.0f%%\n"
+                     "  vu1: comp=%.1fms (%llu, %.2fMp, exact=%llu) interp=%.1fms (%llu, %.2fMp) unpack=%.1fms (fast=%llu slow=%llu) mpg=%llu (same=%llu) gif=%llu/%llu\n",
                      seconds > 0.0 ? static_cast<double>(interval) / seconds : 0.0,
                      seconds > 0.0 ? (backendSeconds / seconds) * 100.0 : 0.0,
+                     seconds > 0.0 ? (workerSeconds / seconds) * 100.0 : 0.0,
+                     seconds > 0.0 ? (displaySeconds / seconds) * 100.0 : 0.0,
                      interval,
                      static_cast<unsigned long long>(delta(stats.transfersBegun, previous.transfersBegun)),
                      static_cast<unsigned long long>(delta(stats.transferBytes, previous.transferBytes) / 1024u),
@@ -2030,6 +3603,44 @@ struct SdlGpuBackend::Impl {
                      seconds > 0.0 ? (frontendSeconds / seconds) * 100.0 : 0.0,
                      static_cast<unsigned long long>(uploadCount - previousUploadCount),
                      seconds > 0.0 ? (uploadSeconds / seconds) * 100.0 : 0.0,
+                     static_cast<unsigned long long>(dFlushCalls),
+                     dFlushMs,
+                     static_cast<unsigned long long>(dGpuSubmits),
+                     dResolveMs,
+                     static_cast<unsigned long long>(dResolveWaits),
+                     static_cast<unsigned long long>(dResolveTex),
+                     static_cast<unsigned long long>(dResolveHost),
+                     static_cast<unsigned long long>(dResolveView),
+                     static_cast<unsigned long long>(dResolveFb),
+                     static_cast<unsigned long long>(dResolveOth),
+                     dRefreshMs,
+                     static_cast<unsigned long long>(dRefreshSubmits),
+                     dTexExpandMs,
+                     static_cast<unsigned long long>(dPsmCt32),
+                     static_cast<unsigned long long>(dPsmT8),
+                     static_cast<unsigned long long>(dPsmT8h),
+                     static_cast<unsigned long long>(dPsmT4),
+                     static_cast<unsigned long long>(dPsmOth),
+                     static_cast<unsigned long long>(dRecordSnap),
+                     static_cast<unsigned long long>(dFullSnap),
+                     dRetireMs,
+                     dPresMs,
+                     dSnapFbMs,
+                     static_cast<unsigned long long>(dFbSelf),
+                     static_cast<unsigned long long>(dFbOther),
+                     static_cast<unsigned long long>(dFbRcol),
+                     static_cast<unsigned long long>(dFbUp),
+                     dPrepViewMs,
+                     dTexAcqMs,
+                     static_cast<unsigned long long>(dFromTgt),
+                     static_cast<unsigned long long>(dHashHits),
+                     dXferMs,
+                     dGpuLocalMs,
+                     static_cast<unsigned long long>(dGpuLocalCalls),
+                     static_cast<unsigned long long>(dStagedTexFl),
+                     static_cast<unsigned long long>(dStandaloneTexFl),
+                     static_cast<unsigned long long>(dCulledZero),
+                     static_cast<unsigned long long>(dFrontendCulledZero),
                      static_cast<unsigned long long>(getPictureCount - previousGetPictureCount),
                      seconds > 0.0 ? (getPictureSeconds / seconds) * 100.0 : 0.0,
                      static_cast<unsigned long long>(writeFrameCount - previousWriteFrameCount),
@@ -2056,7 +3667,33 @@ struct SdlGpuBackend::Impl {
                      static_cast<unsigned long long>(stats.gpuComposedPresents),
                      static_cast<unsigned long long>(stats.secondaryDisplayCircuits),
                      static_cast<unsigned long long>(stats.widenedAlphaReplays),
-                     static_cast<unsigned long long>(stats.interruptedCoveredTransfers));
+                     static_cast<unsigned long long>(stats.interruptedCoveredTransfers),
+                     vu0Ms, static_cast<unsigned long long>(vu0Calls - previousVu0Calls),
+                     vuBoundsMs, static_cast<unsigned long long>(vuBoundsCalls - previousVuBoundsCalls),
+                     dmaChainMs, static_cast<unsigned long long>(dmaChainCalls - previousDmaChainCalls),
+                     vifFlushMs, static_cast<unsigned long long>(vifFlushCalls - previousVifFlushCalls),
+                     static_cast<unsigned long long>(branchCalls - previousBranchCalls),
+                     static_cast<unsigned long long>(chkptCalls - previousChkptCalls),
+                     vu1BusyPct, vu1WaitMs, eeBusyPct,
+                     vu1CompMs, static_cast<unsigned long long>(dVu1CompCalls),
+                     static_cast<double>(dCompPairs) / 1e6,
+                     static_cast<unsigned long long>(dExactUpper),
+                     vu1InterpMs, static_cast<unsigned long long>(dVu1InterpCalls),
+                     static_cast<double>(dInterpPairs) / 1e6,
+                     vif1UnpackMs,
+                     static_cast<unsigned long long>(dVif1Fast),
+                     static_cast<unsigned long long>(dVif1Slow),
+                     static_cast<unsigned long long>(dVif1Mpg),
+                     static_cast<unsigned long long>(dVif1MpgSame),
+                     static_cast<unsigned long long>(dGifDirect),
+                     static_cast<unsigned long long>(dGifQueued));
+
+        previousVu0Calls = vu0Calls;
+        previousVifFlushCalls = vifFlushCalls;
+        previousDmaChainCalls = dmaChainCalls;
+        previousVuBoundsCalls = vuBoundsCalls;
+        previousBranchCalls = branchCalls;
+        previousChkptCalls = chkptCalls;
 
         previous = stats;
         previous.textureInvalidationsFromDraw = textureStats().invalidationsFromDraw;
@@ -2444,7 +4081,7 @@ struct SdlGpuBackend::Impl {
         const uint32_t requested = requestedScale.exchange(0u, std::memory_order_acq_rel);
         if (requested == 0u || !targets || requested == scale)
             return;
-        if (!flushDraws())
+        if (!flushDraws(true))
             return;
         std::string error;
         if (!targets->resolveAll(error)) {
@@ -2617,7 +4254,7 @@ struct SdlGpuBackend::Impl {
     void acquirePresentation(const GSPresentationRequest &request, PresentStage &stage) {
         PresentationFrame &frame = stage.frame;
         ++stats.presents;
-        if (!flushDraws() || !device.valid())
+        if (!flushDraws(true) || !device.valid())
             return;
         stage.gsActive = stats.drawCalls != previousPresentDraws ||
                          stats.transferBytes != previousPresentTransfers;
@@ -2643,6 +4280,11 @@ struct SdlGpuBackend::Impl {
             circuit1.originY = circuit2.originY;
         if (!circuit1.valid && !circuit2.valid)
             return;
+        if (targets) {
+            targets->setDisplayBases(
+                circuit1.valid ? (circuit1.fbp << 5u) : UINT32_MAX,
+                circuit2.valid ? (circuit2.fbp << 5u) : UINT32_MAX);
+        }
         if (circuit1.valid && circuit2.valid)
             ++stats.secondaryDisplayCircuits;
 
@@ -2926,6 +4568,7 @@ SdlGpuBackend::SdlGpuBackend() : m_impl(std::make_unique<Impl>()) {}
 SdlGpuBackend::~SdlGpuBackend() {
     CancelPreparedPresentations();
     if (m_impl->device.valid()) {
+        m_impl->resetStagedState();
         for (auto &slot : m_impl->presentationPool->slots) {
             for (auto *fence : {slot.prepared, slot.displayed}) {
                 if (!fence) continue;
@@ -2942,6 +4585,8 @@ SdlGpuBackend::~SdlGpuBackend() {
             SDL_ReleaseGPUBuffer(m_impl->device.handle(), m_impl->vertexBuffer);
         if (m_impl->vertexUpload)
             SDL_ReleaseGPUTransferBuffer(m_impl->device.handle(), m_impl->vertexUpload);
+        if (m_impl->feedbackUpload)
+            SDL_ReleaseGPUTransferBuffer(m_impl->device.handle(), m_impl->feedbackUpload);
         if (m_impl->dummyTexture)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->dummyTexture);
         for (const auto &feedback : m_impl->feedbackTextures)
@@ -2950,6 +4595,10 @@ SdlGpuBackend::~SdlGpuBackend() {
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->presentUpload);
         for (auto *scratch : {&m_impl->sharpTexture, &m_impl->compositeTexture, &m_impl->captureTexture})
             m_impl->releaseScratch(*scratch);
+        if (m_impl->ct16TailCt32)
+            SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->ct16TailCt32);
+        if (m_impl->ct16TailCt16)
+            SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->ct16TailCt16);
         if (m_impl->window) {
             SDL_ReleaseWindowFromGPUDevice(m_impl->device.handle(), m_impl->window);
             SDL_DestroyWindow(m_impl->window);
@@ -2964,6 +4613,9 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     m_impl->vram.attach(vram, vramSize);
     m_impl->transferCommand = {};
     m_impl->patchingHostWrite = false;
+    m_impl->coveredTransferOpen = false;
+    m_impl->indexedPatchTransferOpen = false;
+    m_impl->indexedPatchCompletedBands = 0u;
     m_impl->transfer = std::make_unique<GsTransferEngine>(m_impl->vram);
     m_impl->transfer->setResolveHook([impl = m_impl.get()](const GsPageSet &pages) {
         impl->settleFor(pages);
@@ -2973,20 +4625,50 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     });
     if (!m_impl->targets)
         m_impl->targets = std::make_unique<GsTargetCache>(m_impl->device, m_impl->vram);
-    if (!m_impl->textures)
+    if (!m_impl->textures) {
         m_impl->textures = std::make_unique<GsTextureCache>(m_impl->device, m_impl->vram,
                                                             *m_impl->targets);
+    }
+    const bool timed = statsInterval() != 0u;
     m_impl->targets->setScale(m_impl->scale);
+    m_impl->targets->setTimingEnabled(timed);
+    m_impl->targets->setBeforeStandaloneSubmit([impl = m_impl.get()](std::string &error) {
+        if (!impl->submitStagedCommands()) {
+            error = impl->lastError;
+            return false;
+        }
+        return true;
+    });
     m_impl->targets->reset();
+    m_impl->textures->setDeferredUploads(true);
+    m_impl->textures->setTimingEnabled(timed);
+    m_impl->textures->setBeforeStandaloneSubmit([impl = m_impl.get()](std::string &error) {
+        if (!impl->submitStagedCommands()) {
+            error = impl->lastError;
+            return false;
+        }
+        return true;
+    });
+    m_impl->textures->setActiveCommandProvider([impl = m_impl.get()](std::string &error) -> SDL_GPUCommandBuffer * {
+        SDL_GPUCommandBuffer *commands = impl->ensureStagedCommands(error);
+        if (commands)
+            ++impl->stagedUploadCycles;
+        return commands;
+    });
     m_impl->textures->reset();
 }
 
 void SdlGpuBackend::Reset() {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->resetStagedState();
     m_impl->clearBatches();
     m_impl->vertices.clear();
+    m_impl->localCopyCache.clear();
     m_impl->transferCommand = {};
     m_impl->patchingHostWrite = false;
+    m_impl->coveredTransferOpen = false;
+    m_impl->indexedPatchTransferOpen = false;
+    m_impl->indexedPatchCompletedBands = 0u;
     if (m_impl->transfer)
         m_impl->transfer->reset();
     if (m_impl->textures)
@@ -3010,37 +4692,55 @@ void SdlGpuBackend::SubmitMany(const GSPrimitiveBatch *const *batches, size_t co
 
 void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->lastSubmitValid = false;
     if (!m_impl->transfer)
         return;
     Impl::ScopedTimer timer(m_impl->backendNanos);
+    Impl::ScopedTimer xferTimer(m_impl->transferNanos);
     ++m_impl->stats.transfersBegun;
     m_impl->noteTransferInterrupted();
+    m_impl->transferPagesValid = false;
+    m_impl->transferCoveredValid = false;
+    m_impl->indexedPatchTransferOpen = false;
+    m_impl->indexedPatchCompletedBands = 0u;
     if (command.direction == 2u) {
         if (!m_impl->flushDraws()) return;
-        if (m_impl->gpuLocalCopy(command)) {
+        bool localCopied = false;
+        {
+            Impl::ScopedTimer localTimer(m_impl->gpuLocalNanos);
+            localCopied = m_impl->gpuLocalCopy(command);
+        }
+        if (localCopied) {
+            ++m_impl->gpuLocalCalls;
             m_impl->transferCommand = command;
             return;
         }
     }
     if (command.direction == 0u || command.direction == 2u) {
-        GsPageSet pages;
-        gsMarkPages(pages, command.bitbltbuf.dbp,
+        m_impl->transferPages.reset();
+        gsMarkPages(m_impl->transferPages, command.bitbltbuf.dbp,
                     std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
                     command.bitbltbuf.dpsm,
                     command.trxreg.rrw, command.trxreg.rrh,
                     command.trxpos.dsax, command.trxpos.dsay);
-        if (!m_impl->batches.empty())
+        m_impl->transferPagesValid = true;
+        if (command.direction == 0u && !m_impl->batches.empty() &&
+            ((m_impl->pendingSurfacePages | m_impl->pendingReadPages) & m_impl->transferPages).any()) {
             ++m_impl->stats.transferFlushes;
-        if (!m_impl->flushDraws()) return;
-        if (command.direction != 0u || command.bitbltbuf.dpsm != GS_PSM_CT32 ||
-            !m_impl->targets->canPatchHostWrite(pages)) {
-            GsPageSet covered;
-            gsMarkCoveredPages(covered, command.bitbltbuf.dbp,
+            if (!m_impl->flushDraws()) return;
+        }
+        const bool patchable =
+            command.direction == 0u &&
+            (command.bitbltbuf.dpsm == GS_PSM_CT32 || isBlockAlignedIndexedTransfer(command));
+        if (!patchable || !m_impl->targets->canPatchHostWrite(m_impl->transferPages)) {
+            m_impl->transferCoveredPages.reset();
+            gsMarkCoveredPages(m_impl->transferCoveredPages, command.bitbltbuf.dbp,
                                std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
                                command.bitbltbuf.dpsm, command.trxreg.rrw, command.trxreg.rrh,
                                command.trxpos.dsax, command.trxpos.dsay);
-            if (!m_impl->settleFor(pages, true, covered)) return;
-            m_impl->coveredTransferOpen = command.direction == 0u && covered.any();
+            m_impl->transferCoveredValid = true;
+            if (!m_impl->settleFor(m_impl->transferPages, true, m_impl->transferCoveredPages)) return;
+            m_impl->coveredTransferOpen = command.direction == 0u && m_impl->transferCoveredPages.any();
         }
     }
     m_impl->transferCommand = command;
@@ -3049,30 +4749,48 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
 
 void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->lastSubmitValid = false;
+    m_impl->lastSubmitDeferredDirty.clear();
     Impl::ScopedTimer timer(m_impl->backendNanos);
+    Impl::ScopedTimer xferTimer(m_impl->transferNanos);
     m_impl->stats.transferBytes += sizeBytes;
     if (!m_impl->transfer) return;
     const auto before = m_impl->transfer->snapshot();
     const auto &command = m_impl->transferCommand;
-    GsPageSet pages;
+    const bool isCt32Patch = (command.bitbltbuf.dpsm == GS_PSM_CT32);
+    const bool isIndexedPatch = isBlockAlignedIndexedTransfer(command);
+    GsPageSet localPages;
+    const GsPageSet *pagesPtr = nullptr;
     if (before.direction == 0u && before.totalPixels != 0u &&
-        command.bitbltbuf.dpsm == GS_PSM_CT32 && data && sizeBytes != 0u) {
-        gsMarkPages(pages, command.bitbltbuf.dbp,
-                    std::max<uint32_t>(command.bitbltbuf.dbw, 1u), GS_PSM_CT32,
-                    command.trxreg.rrw, command.trxreg.rrh,
-                    command.trxpos.dsax, command.trxpos.dsay);
+        (isCt32Patch || isIndexedPatch) && data && sizeBytes != 0u) {
+        if (m_impl->transferPagesValid) {
+            pagesPtr = &m_impl->transferPages;
+        } else {
+            gsMarkPages(localPages, command.bitbltbuf.dbp,
+                        std::max<uint32_t>(command.bitbltbuf.dbw, 1u), command.bitbltbuf.dpsm,
+                        command.trxreg.rrw, command.trxreg.rrh,
+                        command.trxpos.dsax, command.trxpos.dsay);
+            pagesPtr = &localPages;
+        }
         // Draws can occur between IMAGE fragments, so recheck ownership at
         // each payload before any CPU bytes change.
-        if (!m_impl->flushDraws()) return;
-        m_impl->patchingHostWrite = m_impl->targets->canPatchHostWrite(pages);
-        GsPageSet covered;
-        gsMarkCoveredPages(covered, command.bitbltbuf.dbp,
-                           std::max<uint32_t>(command.bitbltbuf.dbw, 1u), GS_PSM_CT32,
-                           command.trxreg.rrw, command.trxreg.rrh,
-                           command.trxpos.dsax, command.trxpos.dsay);
+        if (!m_impl->batches.empty() &&
+            ((m_impl->pendingSurfacePages | m_impl->pendingReadPages) & *pagesPtr).any() &&
+            !m_impl->flushDraws())
+            return;
+        m_impl->patchingHostWrite = m_impl->targets->canPatchHostWrite(*pagesPtr);
         if (!m_impl->patchingHostWrite) {
-            if (!m_impl->settleFor(pages, true, covered)) return;
-            m_impl->coveredTransferOpen = m_impl->coveredTransferOpen || covered.any();
+            m_impl->indexedPatchTransferOpen = false;
+            if (!m_impl->transferCoveredValid) {
+                m_impl->transferCoveredPages.reset();
+                gsMarkCoveredPages(m_impl->transferCoveredPages, command.bitbltbuf.dbp,
+                                   std::max<uint32_t>(command.bitbltbuf.dbw, 1u), command.bitbltbuf.dpsm,
+                                   command.trxreg.rrw, command.trxreg.rrh,
+                                   command.trxpos.dsax, command.trxpos.dsay);
+                m_impl->transferCoveredValid = true;
+            }
+            if (!m_impl->settleFor(*pagesPtr, true, m_impl->transferCoveredPages)) return;
+            m_impl->coveredTransferOpen = m_impl->coveredTransferOpen || m_impl->transferCoveredPages.any();
         }
     }
     m_impl->transfer->upload(data, sizeBytes);
@@ -3080,20 +4798,40 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
         const auto state = m_impl->transfer->snapshot();
         m_impl->coveredTransferOpen = state.direction == 0u && state.copiedPixels < state.totalPixels;
     }
-    if (m_impl->patchingHostWrite) {
+    if (m_impl->patchingHostWrite && pagesPtr != nullptr) {
         const auto after = m_impl->transfer->snapshot();
-        if (after.copiedPixels > before.copiedPixels)
-            m_impl->targets->patchHostWrite(pages, command.bitbltbuf.dbp,
-                std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
-                command.trxpos.dsax, command.trxpos.dsay, command.trxreg.rrw,
-                before.copiedPixels, after.copiedPixels);
+        if (isCt32Patch) {
+            if (after.copiedPixels > before.copiedPixels)
+                m_impl->targets->patchHostWrite(*pagesPtr, command.bitbltbuf.dbp,
+                    std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
+                    command.trxpos.dsax, command.trxpos.dsay, command.trxreg.rrw,
+                    before.copiedPixels, after.copiedPixels);
+        } else if (isIndexedPatch) {
+            const uint32_t rrw = command.trxreg.rrw;
+            const uint32_t completedRows =
+                (after.direction != 0u || after.copiedPixels >= before.totalPixels)
+                    ? command.trxreg.rrh
+                    : (rrw != 0u ? after.copiedPixels / rrw : 0u);
+            const uint32_t completedBands = completedRows / 16u;
+            if (completedBands > m_impl->indexedPatchCompletedBands) {
+                const uint32_t bandStartY = command.trxpos.dsay + m_impl->indexedPatchCompletedBands * 16u;
+                const uint32_t bandHeight = (completedBands - m_impl->indexedPatchCompletedBands) * 16u;
+                m_impl->targets->patchHostWriteIndexed(
+                    *pagesPtr, command.bitbltbuf.dbp,
+                    std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
+                    command.bitbltbuf.dpsm, command.trxpos.dsax, bandStartY, rrw, bandHeight);
+                m_impl->indexedPatchCompletedBands = completedBands;
+            }
+            m_impl->indexedPatchTransferOpen =
+                after.direction == 0u && after.copiedPixels < before.totalPixels;
+        }
         m_impl->patchingHostWrite = false;
     }
 }
 
 void SdlGpuBackend::Flush() {
     std::lock_guard lock(m_impl->mutex);
-    m_impl->flushDraws();
+    m_impl->flushDraws(true);
 }
 
 void SdlGpuBackend::TextureFlush() {
@@ -3112,7 +4850,7 @@ void SdlGpuBackend::Sync(GSSyncReason reason) {
     case GSSyncReason::Finish:
     case GSSyncReason::Presentation:
     default:
-        m_impl->flushDraws();
+        m_impl->flushDraws(true);
         break;
     }
 }
@@ -3129,7 +4867,10 @@ GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequ
     {
         std::lock_guard lock(m_impl->mutex);
         Impl::ScopedTimer timer(m_impl->backendNanos);
-        m_impl->retirePresentationFences(slot);
+        {
+            Impl::ScopedTimer retireTimer(m_impl->presentRetireNanos);
+            m_impl->retirePresentationFences(slot);
+        }
         m_impl->preparingSlot = &slot;
         struct ClearPreparingSlot {
             Impl &impl;
@@ -3141,8 +4882,11 @@ GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequ
         m_impl->reportStats();
         m_impl->lastError.clear();
         m_impl->applyRequestedScale();
-        m_impl->acquirePresentation(request, stage);
-        m_impl->finishPresentation(stage);
+        {
+            Impl::ScopedTimer composeTimer(m_impl->presentComposeNanos);
+            m_impl->acquirePresentation(request, stage);
+            m_impl->finishPresentation(stage);
+        }
         if (!m_impl->lastError.empty())
             throw std::runtime_error(m_impl->lastError);
     }
@@ -3193,9 +4937,10 @@ void SdlGpuBackend::CancelPreparedPresentations() noexcept {
 
 bool SdlGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->lastSubmitValid = false;
     if (!m_impl->device.valid() || !gsIsColorFramePsm(context.frame.psm))
         return false;
-    if (!m_impl->flushDraws())
+    if (!m_impl->flushDraws(true))
         return false;
 
     std::string error;
@@ -3233,6 +4978,7 @@ uint32_t SdlGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw,
 void SdlGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw,
                               uint32_t x, uint32_t y, uint32_t value) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->lastSubmitValid = false;
     GsPageSet pages;
     gsMarkPages(pages, base, bw, psm, x + 1u, y + 1u);
     m_impl->settleFor(pages, true);
@@ -3261,7 +5007,8 @@ void SdlGpuBackend::setCompletedRenderCounter(CompletedRenderCounter counter) {
 
 void SdlGpuBackend::setResolutionScale(uint32_t scale) {
     std::lock_guard lock(m_impl->mutex);
-    m_impl->flushDraws();
+    m_impl->lastSubmitValid = false;
+    m_impl->flushDraws(true);
     std::string error;
     if (m_impl->targets) {
         m_impl->targets->resolveAll(error);
@@ -3470,6 +5217,7 @@ std::unique_ptr<SdlGpuBackend> createSdlGpuBackend(std::string &error) {
         backend->m_impl->device, backend->m_impl->vram);
     backend->m_impl->textures = std::make_unique<GsTextureCache>(
         backend->m_impl->device, backend->m_impl->vram, *backend->m_impl->targets);
+    backend->m_impl->textures->setDeferredUploads(true);
     return backend;
 }
 

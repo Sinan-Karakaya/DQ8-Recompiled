@@ -142,7 +142,17 @@ public:
     // The caller validates extents/ownership and commits their state afterward.
     bool reinterpretColor(SDL_GPUTexture *source, SDL_GPUTexture *destination,
                           uint32_t width, uint32_t height, bool destination16, uint32_t scale,
-                          std::string &error);
+                          std::string &error, SDL_GPUCommandBuffer *commands = nullptr);
+
+    struct Index8Expand {
+        SDL_GPUTexture *target = nullptr;
+        SDL_GPUTexture *destination = nullptr;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        SDL_Rect region{};
+        std::array<uint32_t, 4> pages{};
+        std::array<uint32_t, 256> palette{};
+    };
 
     // Builds an 8-bit indexed texture from the CT32 target holding its bytes,
     // through `palette` (256 RGBA8). `pages`: the texture's base page and pages
@@ -150,6 +160,9 @@ public:
     bool expandIndexed8(SDL_GPUTexture *target, const uint32_t *palette, SDL_GPUTexture *destination,
                         uint32_t width, uint32_t height, const SDL_Rect &region,
                         const std::array<uint32_t, 4> &pages, std::string &error);
+    bool recordExpandIndexed8Batch(SDL_GPUCommandBuffer *commands, const Index8Expand *items,
+                                   size_t count, std::string &error);
+    void resetStagedUploadCursors() noexcept { m_index8UploadCursor = 0u; }
 
     // A GS local-to-local transfer between CT32 targets at the same scale.
     // `mapping` holds four codes per pixel of `box` in the destination (see
@@ -157,7 +170,28 @@ public:
     // before the pass writes.
     bool localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination, uint32_t width, uint32_t height,
                    uint32_t scale, const SDL_Rect &box, const std::vector<uint32_t> &mapping,
-                   std::string &error);
+                   std::string &error, SDL_GPUCommandBuffer *commands = nullptr);
+
+    struct GsFeedbackBlurPass {
+        float scaleX = 1.0f;
+        float scaleY = 1.0f;
+        float offsetX = 0.0f;
+        float offsetY = 0.0f;
+        float x0 = 0.0f;
+        float y0 = 0.0f;
+        float x1 = 0.0f;
+        float y1 = 0.0f;
+        float r = 1.0f;
+        float g = 1.0f;
+        float b = 1.0f;
+        float a = 1.0f;
+    };
+
+    bool runFeedbackBlurChain(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *surfaceTexture,
+                              uint32_t width, uint32_t height, uint32_t scale,
+                              bool tcc, bool fst,
+                              const GsFeedbackBlurPass *passes, size_t passCount,
+                              uint32_t &outPassesRecorded, std::string &error);
 
     bool composeDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2,
                         SDL_GPUTexture *destination, uint32_t width, uint32_t height,
@@ -179,6 +213,7 @@ private:
     SDL_GPUShader *m_vertexShader = nullptr;
     SDL_GPUShader *m_fragmentShader = nullptr;
     SDL_GPUSampler *m_sampler = nullptr;
+    SDL_GPUSampler *m_linearSampler = nullptr;
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     bool m_framebufferFetch = false;
     bool createIndex8(std::string &error);
@@ -186,11 +221,20 @@ private:
 
     SDL_GPUGraphicsPipeline *m_reinterpretPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_localCopyPipeline = nullptr;
+    SDL_GPUGraphicsPipeline *m_feedbackBlurPipeline = nullptr;
+    SDL_GPUTexture *m_feedbackBlurPingPong = nullptr;
+    uint32_t m_feedbackBlurWidth = 0u;
+    uint32_t m_feedbackBlurHeight = 0u;
+    void releaseFeedbackBlur();
     SDL_GPUGraphicsPipeline *m_displayPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_index8Pipeline = nullptr;
     SDL_GPUTexture *m_index8Palette = nullptr;
     SDL_GPUTexture *m_index8Placement = nullptr;
     SDL_GPUTransferBuffer *m_index8Upload = nullptr;
+    uint32_t m_index8UploadCapacity = 0u;
+    uint32_t m_index8UploadCursor = 0u;
+    std::array<uint32_t, 256> m_lastIndex8Palette{};
+    bool m_lastIndex8PaletteValid = false;
     // Kept from one local copy to the next, grown as needed and cycled by SDL
     // while the GPU still reads them: on Vulkan each new transfer buffer was
     // its own memory allocation, and a frame can do hundreds of copies.

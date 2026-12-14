@@ -53,6 +53,11 @@ int main(int argc, char **argv) try {
         auto hardware = createSdlGpuBackend(error);
         if (!hardware) throw std::runtime_error(error);
         gpu = hardware.get();
+        if (const char *scaleEnv = std::getenv("DQ8_GFX_REPLAY_SCALE")) {
+            const long s = std::atol(scaleEnv);
+            if (s >= 1 && s <= 8)
+                gpu->setResolutionScale(static_cast<uint32_t>(s));
+        }
         backend = std::move(hardware);
     }
     const char *workerValue = std::getenv("DQ8_GS_WORKER");
