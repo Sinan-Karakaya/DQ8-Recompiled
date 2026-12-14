@@ -1,3 +1,4 @@
+#include <cstring>
 // DQ8_LINK_GENERATED enables the game launcher. Without it, the executable
 // reports its version so the project can build without a game dump.
 
@@ -114,6 +115,66 @@ namespace
     using dq8::addr::kDefaultEntryPoint;
 }
 
+
+#if defined(DQ8_GAME_PAL)
+// --trace-printf diagnostics for the PAL disc: newlib's __assert and kill()
+// (abort) print where the guest died, and DQ8_TRACE_HEAP logs sbrk and large
+// operator new calls. The retail build sends all of this to a stderr nobody reads.
+void ps2___assert_0012d4d8_0x12d4d8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+void kill_00116ff8_0x116ff8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+void sbrk_00116f20_0x116f20(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+void FUN_00100860_0x100860(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+
+namespace
+{
+    const char *guestString(uint8_t *rdram, uint32_t address)
+    {
+        return address ? reinterpret_cast<const char *>(rdram + (address & 0x01FFFFFFu)) : "(null)";
+    }
+    // kill(pid, sig) is how the retail abort()/raise() end the game. Print a
+    // heuristic guest backtrace: stack words that are return addresses (the
+    // word two instructions back is a jal).
+    void tracedKill(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t sp = getRegU32(ctx, 29);
+        std::fprintf(stderr, "[dq8] guest kill(pid=%u, sig=%u) ra=0x%08X sp=0x%08X; stack return addresses:",
+                     getRegU32(ctx, 4), getRegU32(ctx, 5), getRegU32(ctx, 31), sp);
+        for (uint32_t a = sp; a < sp + 0x800u; a += 4)
+        {
+            uint32_t v; std::memcpy(&v, rdram + (a & 0x01FFFFFCu), 4);
+            if (v < 0x00100008u || v >= 0x00486C80u || (v & 3u)) continue;
+            uint32_t insn; std::memcpy(&insn, rdram + ((v - 8u) & 0x01FFFFFCu), 4);
+            if ((insn >> 26) == 3u || (insn & 0xFC1F07FFu) == 0x00000009u)
+                std::fprintf(stderr, " %08X@+%X", v, a - sp);
+        }
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+        kill_00116ff8_0x116ff8(rdram, ctx, runtime);
+    }
+    void tracedSbrk(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        uint32_t cur; std::memcpy(&cur, rdram + 0x0039D174u, 4);
+        const uint32_t incr = getRegU32(ctx, 4), ra = getRegU32(ctx, 31);
+        sbrk_00116f20_0x116f20(rdram, ctx, runtime);
+        std::fprintf(stderr, "[dq8] sbrk(0x%X) brk=0x%08X -> 0x%08X (ra=0x%08X)\n", incr, cur, getRegU32(ctx, 2), ra);
+    }
+    void tracedNew(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t size = getRegU32(ctx, 4), ra = getRegU32(ctx, 31);
+        if (size >= 0x100000u) std::fprintf(stderr, "[dq8] operator new(0x%X) ra=0x%08X\n", size, ra);
+        FUN_00100860_0x100860(rdram, ctx, runtime);
+    }
+    void tracedAssert(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        std::fprintf(stderr, "[dq8] guest assert: %s:%u: %s (ra=0x%08X)\n",
+                     guestString(rdram, getRegU32(ctx, 4)), getRegU32(ctx, 5),
+                     guestString(rdram, getRegU32(ctx, 6)), getRegU32(ctx, 31));
+        std::fflush(stderr);
+        ps2___assert_0012d4d8_0x12d4d8(rdram, ctx, runtime);
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     std::string elfPath;
@@ -190,6 +251,8 @@ int main(int argc, char **argv)
     std::printf("DQ8Recomp %s -- loading %s, entry 0x%08X\n",
                DQ8_VERSION, elfPath.c_str(), entryPoint);
 
+    if (dq8::addr::kGuestHeapHardLimit != 0u)
+        PS2Runtime::setGuestHeapHardLimit(dq8::addr::kGuestHeapHardLimit);
     PS2Runtime runtime;
 
 #if defined(DQ8_HAS_SDLGPU)
@@ -367,6 +430,15 @@ int main(int argc, char **argv)
             (kDebugPrintfWrapper == 0u ||
              runtime.replaceFunction(kDebugPrintfWrapper, &FUN_00119508_0x119508)) &&
             runtime.replaceFunction(kBattleLogWrapper, &FUN_00119508_0x119508);
+#if defined(DQ8_GAME_PAL)
+        runtime.replaceFunction(0x0012D4D8u, &tracedAssert);
+        runtime.replaceFunction(0x00116FF8u, &tracedKill);
+        if (std::getenv("DQ8_TRACE_HEAP"))
+        {
+            runtime.replaceFunction(0x00116F20u, &tracedSbrk);
+            runtime.replaceFunction(0x00100860u, &tracedNew);
+        }
+#endif
         if (redirected)
         {
             std::printf("[dq8] debug-printf tracing on: 0x%08X and 0x%08X -> 0x00119508\n",

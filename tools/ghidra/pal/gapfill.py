@@ -3,7 +3,16 @@ A piece starts at the first non-nop word and ends after jr ra / j + delay slot.
 Usage: gapfill.py <elf> <functions.csv> [--apply]"""
 import csv,struct,sys
 elf,path=sys.argv[1],sys.argv[2]; apply='--apply' in sys.argv
-f=open(elf,'rb').read(); base=0x100000; off=0x180; code_hi=0x38DA80
+f=open(elf,'rb').read()
+# Image layout: the PAL main ELF (code ends at 0x38DA80, data follows), or an
+# overlay ELF from build/overlays (first PT_LOAD is .text, .data follows it).
+def _layout(f):
+    ph,=struct.unpack_from('<I',f,0x1C); n,=struct.unpack_from('<H',f,0x2C)
+    segs=[struct.unpack_from('<IIIII',f,ph+i*32) for i in range(n)]
+    segs=[s for s in segs if s[0]==1 and s[4]]
+    if segs[0][2]==0x100000: return 0x100000,segs[0][1],segs[0][4],0x38DA80
+    return segs[0][2],segs[0][1],sum(s[4] for s in segs),segs[0][2]+segs[0][4]
+base,off,size,code_hi=_layout(f)
 w=lambda a: struct.unpack_from('<I',f,off+a-base)[0]
 term=lambda x: x==0x03e00008 or (x>>26)==2
 rows=list(csv.DictReader(open(path))); hdr=list(rows[0].keys())

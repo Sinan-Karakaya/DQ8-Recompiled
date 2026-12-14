@@ -23,6 +23,11 @@ inline constexpr uint32_t kOverlayArenaStart = 0x0045EC80u;
 inline constexpr uint32_t kOverlayArenaEnd = 0x00486C80u;
 inline constexpr uint32_t kOverlayPathTable = 0x003A1440u;
 inline constexpr bool kHasViewerOverlay = false;
+// crt0 runs SetupThread(stack 0x01F60000, size 0xA0000) and SetupHeap(_end, -1),
+// so on hardware the heap may grow to 0x01F60000. Loading a save needs more
+// than the runtime's default 0x01F00000 cap. The runtime also carves its
+// 16 KiB invocation stacks down from 0x02000000 to this limit, so only 64 KiB more.
+inline constexpr uint32_t kGuestHeapHardLimit = 0x01F10000u;
 #else
 // SLUS_212.07.
 inline constexpr const char *kGameVersion = "SLUS_212.07";
@@ -36,6 +41,7 @@ inline constexpr uint32_t kOverlayArenaStart = 0x00461C80u;
 inline constexpr uint32_t kOverlayArenaEnd = 0x00489A80u;
 inline constexpr uint32_t kOverlayPathTable = 0x003950F0u;
 inline constexpr bool kHasViewerOverlay = true;
+inline constexpr uint32_t kGuestHeapHardLimit = 0u; // 0 = runtime default
 #endif
 // Same code and addresses on both discs.
 inline constexpr uint32_t kOverlayImageLoadedHook = 0x00100320u;

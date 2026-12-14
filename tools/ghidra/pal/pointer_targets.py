@@ -5,14 +5,21 @@ Usage: pointer_targets.py <elf> <functions.csv> [--apply]"""
 import csv,struct,sys,bisect
 elf,path=sys.argv[1],sys.argv[2]; apply='--apply' in sys.argv
 f=open(elf,'rb').read()
-base=0x100000; off=0x180; size=0x2e0280
+# Image layout: the PAL main ELF (code ends at 0x38DA80, data follows), or an
+# overlay ELF from build/overlays (first PT_LOAD is .text, .data follows it).
+def _layout(f):
+    ph,=struct.unpack_from('<I',f,0x1C); n,=struct.unpack_from('<H',f,0x2C)
+    segs=[struct.unpack_from('<IIIII',f,ph+i*32) for i in range(n)]
+    segs=[s for s in segs if s[0]==1 and s[4]]
+    if segs[0][2]==0x100000: return 0x100000,segs[0][1],segs[0][4],0x38DA80
+    return segs[0][2],segs[0][1],sum(s[4] for s in segs),segs[0][2]+segs[0][4]
+base,off,size,code_hi=_layout(f)
 def w(a): return struct.unpack_from('<I',f,off+a-base)[0]
 def ends_block(a):  # instruction at a is jr ra or j
     x=w(a); return x==0x03e00008 or (x>>26)==2
 rows=list(csv.DictReader(open(path))); hdr=list(rows[0].keys())
 fs={int(r['Start'],16):r for r in rows}
 starts=sorted(fs)
-code_hi=0x38DA80
 def entry_ok(p,prev_end):
     if p==prev_end: return True
     q=p-4

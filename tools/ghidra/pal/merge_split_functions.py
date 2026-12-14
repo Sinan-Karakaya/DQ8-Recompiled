@@ -5,7 +5,16 @@ are kept as overlapping functions; the rest are dropped.
 Usage: merge_split_functions.py <elf> <functions.csv> [--apply]"""
 import csv,struct,sys,bisect
 elf,path=sys.argv[1],sys.argv[2]; apply='--apply' in sys.argv
-f=open(elf,'rb').read(); base=0x100000; off=0x180; size=0x2e0280; code_hi=0x38DA80
+f=open(elf,'rb').read()
+# Image layout: the PAL main ELF (code ends at 0x38DA80, data follows), or an
+# overlay ELF from build/overlays (first PT_LOAD is .text, .data follows it).
+def _layout(f):
+    ph,=struct.unpack_from('<I',f,0x1C); n,=struct.unpack_from('<H',f,0x2C)
+    segs=[struct.unpack_from('<IIIII',f,ph+i*32) for i in range(n)]
+    segs=[s for s in segs if s[0]==1 and s[4]]
+    if segs[0][2]==0x100000: return 0x100000,segs[0][1],segs[0][4],0x38DA80
+    return segs[0][2],segs[0][1],sum(s[4] for s in segs),segs[0][2]+segs[0][4]
+base,off,size,code_hi=_layout(f)
 w=lambda a: struct.unpack_from('<I',f,off+a-base)[0]
 def bt(a):
     x=w(a); op=x>>26; rt=(x>>16)&0x1f
@@ -36,12 +45,13 @@ for it in range(20):
             lo=min(s,g); hi=max(e,E(g))
             if hi-lo>0x10000: report.append((hex(s),hex(a),hex(t))); continue
             # find the function to own [lo,hi): the earliest start
-            owner=lo
+            owner=lo; dropped=0
             for k in [k for k in st2 if lo<k<hi]:
                 if is_entry(k): continue
-                hi=max(hi,E(k)); del fs[k]
-            fs[owner]['End']=f'0x{hi:08X}'; fs[owner]['Size']=str(hi-owner)
-            changes+=1; ch=True
+                hi=max(hi,E(k)); del fs[k]; dropped+=1
+            if dropped or hi!=E(owner):
+                fs[owner]['End']=f'0x{hi:08X}'; fs[owner]['Size']=str(hi-owner)
+                changes+=1; ch=True
             break
     if not ch: break
 print('merges',changes,'skipped(too far)',len(report),file=sys.stderr)
