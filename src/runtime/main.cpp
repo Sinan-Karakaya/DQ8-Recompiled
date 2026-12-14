@@ -257,6 +257,11 @@ int main(int argc, char **argv)
     std::printf("DQ8Recomp %s -- loading %s, entry 0x%08X\n",
                DQ8_VERSION, elfPath.c_str(), entryPoint);
 
+#if defined(DQ8_GAME_PAL)
+    // The PAL disc renders 512x512 for a TV to stretch to 4:3; show it that way
+    // unless the caller chose another aspect.
+    setenv("PS2X_DISPLAY_ASPECT", "1.3333", 0);
+#endif
     if (dq8::addr::kGuestHeapHardLimit != 0u)
         PS2Runtime::setGuestHeapHardLimit(dq8::addr::kGuestHeapHardLimit);
     PS2Runtime runtime;
