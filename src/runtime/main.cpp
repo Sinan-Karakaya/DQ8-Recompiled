@@ -278,6 +278,10 @@ int main(int argc, char **argv)
     // The PAL disc renders 512x512 for a TV to stretch to 4:3; show it that way
     // unless the caller chose another aspect.
     setenv("PS2X_DISPLAY_ASPECT", "1.3333", 0);
+    // SLES-53974 is the PAL release: 50 Hz vblank, so the game, its 25 fps
+    // movies and CD streams run at their own pace. PS2X_VIDEO_MODE=NTSC
+    // brings back 60 Hz.
+    setenv("PS2X_VIDEO_MODE", "PAL", 0);
 #endif
     if (dq8::addr::kGuestHeapHardLimit != 0u)
         PS2Runtime::setGuestHeapHardLimit(dq8::addr::kGuestHeapHardLimit);

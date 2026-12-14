@@ -1,3 +1,4 @@
+#include "runtime/video_mode.h"
 #include "perf_monitor.h"
 
 #if defined(__linux__)
@@ -714,7 +715,7 @@ void start(PS2Runtime &runtime)
     config.interval = envNumber("DQ8_PERF_INTERVAL", 5.0);
     config.exitAfter = envNumber("DQ8_EXIT_AFTER", 0.0);
     config.profileHz = static_cast<unsigned>(std::clamp(envNumber("DQ8_PROFILE_HZ", 1000.0), 10.0, 10000.0));
-    config.vblankHz = envNumber("PS2X_VBLANK_HZ", 60.0);
+    config.vblankHz = envNumber("PS2X_VBLANK_HZ", ps2x::videoFieldRate().pal ? 50.0 : 60.0);
     config.measureFromVsync = static_cast<uint64_t>(envNumber("DQ8_MEASURE_FROM_VSYNC", 0.0));
     config.exitAtVsync = static_cast<uint64_t>(envNumber("DQ8_EXIT_AT_VSYNC", 0.0));
     if (config.perfLogPath.empty() && config.profilePath.empty() && config.exitAfter <= 0.0 &&
