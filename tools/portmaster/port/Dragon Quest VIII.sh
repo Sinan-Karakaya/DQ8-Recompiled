@@ -30,6 +30,11 @@ LANGUAGE=en
 SHOW_FPS=0
 [ -f "$GAMEDIR/dq8.conf" ] && SHOW_FPS=$(sed -n 's/^show_fps=//p' "$GAMEDIR/dq8.conf" | head -n 1)
 export DQ8_SHOW_FPS=${SHOW_FPS:-0}
+# frameskip= in dq8.conf: 0 draws every frame, auto skips one frame at a
+# time while the game runs behind, 1 or 2 always skip that many.
+FRAMESKIP=0
+[ -f "$GAMEDIR/dq8.conf" ] && FRAMESKIP=$(sed -n 's/^frameskip=//p' "$GAMEDIR/dq8.conf" | head -n 1)
+[ -n "$FRAMESKIP" ] && [ "$FRAMESKIP" != "0" ] && export PS2X_FRAMESKIP="$FRAMESKIP"
 
 ISO=$(ls "$GAMEDIR"/game/*.iso "$GAMEDIR"/game/*.ISO 2>/dev/null | head -n 1)
 if [ -z "$ISO" ] || [ ! -f "$GAMEDIR/dq8" ]; then
