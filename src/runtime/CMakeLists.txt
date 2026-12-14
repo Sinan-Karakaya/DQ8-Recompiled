@@ -128,6 +128,10 @@ if(DQ8_LINK_GENERATED)
     # recompiled functions -- --trace-printf redirects the stubbed debug-log
     # wrappers onto one of them.
     target_include_directories(dq8 PRIVATE "${DQ8_GENERATED_DIR}")
+    if(WIN32 AND MSVC)
+        set_target_properties(dq8 PROPERTIES WIN32_EXECUTABLE TRUE)
+        target_link_options(dq8 PRIVATE /ENTRY:mainCRTStartup)
+    endif()
 else()
     if(DQ8_LINK_OVERLAYS)
         message(FATAL_ERROR
