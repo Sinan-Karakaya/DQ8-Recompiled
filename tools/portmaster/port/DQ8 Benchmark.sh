@@ -115,6 +115,8 @@ export DQ8_SKIP_MOVIES=1
 # present, can change these settings; DQ8_BENCH_THREADS="3 2" runs the scene
 # once per raster thread count, each into its own subfolder.
 export DQ8_GS_THREADS=3
+# Frame rate and speed in the top-left corner while it runs.
+export DQ8_SHOW_FPS=1
 DQ8_BENCH_THREADS=""
 [ -f "$GAMEDIR/bench/env.sh" ] && . "$GAMEDIR/bench/env.sh"
 echo "== settings" >> "$OUT/device.txt"

@@ -26,6 +26,10 @@ cd "$GAMEDIR" || exit 1
 # Settings: language=en|fr|es|de|it
 LANGUAGE=en
 [ -f "$GAMEDIR/dq8.conf" ] && LANGUAGE=$(sed -n 's/^language=//p' "$GAMEDIR/dq8.conf" | head -n 1)
+# show_fps=1 in dq8.conf: frame rate and speed in the top-left corner.
+SHOW_FPS=0
+[ -f "$GAMEDIR/dq8.conf" ] && SHOW_FPS=$(sed -n 's/^show_fps=//p' "$GAMEDIR/dq8.conf" | head -n 1)
+export DQ8_SHOW_FPS=${SHOW_FPS:-0}
 
 ISO=$(ls "$GAMEDIR"/game/*.iso "$GAMEDIR"/game/*.ISO 2>/dev/null | head -n 1)
 if [ -z "$ISO" ] || [ ! -f "$GAMEDIR/dq8" ]; then

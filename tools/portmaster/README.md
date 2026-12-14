@@ -31,7 +31,7 @@ everyone builds it from their own disc.
 Copy `out/ports/*` into the handheld's `ports` folder and your PAL disc image
 into `ports/dq8/game/`. The first launch copies about 4 MB of small files out of
 the image into `ports/dq8/disc/`; everything else is read from the image.
-Saves go to `ports/dq8/disc/mc0/`. The language is set in `ports/dq8/dq8.conf`.
+Saves go to `ports/dq8/disc/mc0/`. The language is set in `ports/dq8/dq8.conf`, which also has `show_fps=1` to show the frame rate and speed in a corner.
 
 ## Measuring speed
 
