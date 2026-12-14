@@ -98,6 +98,9 @@ if(DQ8_LINK_GENERATED)
     # main.cpp includes ps2_runtime.h, whose SIMD helpers need sse2neon on
     # ARM64. The SDL GPU backend brought this in; builds without SDL3 have none.
     target_link_libraries(dq8 PRIVATE dq8_host_simd)
+    # gfx/gsdump/gs_backend_trace.h (header only): DQ8_GS_TRACE records the
+    # software GS too, for offline replay with dq8-gs-trace-replay.
+    target_include_directories(dq8 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
     # On Windows the runtime's FFmpeg is DLLs; the launcher starts dq8.exe from
     # this build folder, so they go beside it. Elsewhere this does nothing.
     ps2x_stage_ffmpeg_runtime_dlls(dq8)

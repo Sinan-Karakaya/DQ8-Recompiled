@@ -59,13 +59,20 @@ target_include_directories(dq8-gsreplay PRIVATE
     "${PS2X_RUNTIME}/include/runtime"
 )
 target_link_libraries(dq8-gsreplay PRIVATE dq8_gfx_gs)
+# Replays a backend trace (DQ8_GS_TRACE) through either renderer. The
+# software one needs no SDL3, so the tool builds everywhere.
+add_executable(dq8-gs-trace-replay backend_trace_replay.cpp guest_stubs.cpp
+    "${PS2X_RUNTIME}/src/lib/gs/gs_threaded_backend.cpp"
+    "${DQ8_ROOT}/src/gfx/gsdump/gs_frame_image.cpp"
+    "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+    "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp")
+target_include_directories(dq8-gs-trace-replay PRIVATE
+    "${PS2X_RUNTIME}/include"
+    "${PS2X_RUNTIME}/include/runtime")
+target_link_libraries(dq8-gs-trace-replay PRIVATE dq8_gfx_gs)
 if(TARGET dq8_gfx_sdlgpu)
-    add_executable(dq8-gs-trace-replay backend_trace_replay.cpp guest_stubs.cpp
-        "${PS2X_RUNTIME}/src/lib/gs/gs_threaded_backend.cpp"
-        "${DQ8_ROOT}/src/gfx/gsdump/gs_frame_image.cpp"
-        "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
-        "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp")
     target_link_libraries(dq8-gs-trace-replay PRIVATE dq8_gfx_sdlgpu)
+    target_compile_definitions(dq8-gs-trace-replay PRIVATE DQ8_TRACE_REPLAY_HAS_SDLGPU=1)
     target_link_libraries(dq8-gsreplay PRIVATE dq8_gfx_sdlgpu)
     target_compile_definitions(dq8-gsreplay PRIVATE DQ8_GSDUMP_HAS_SDLGPU=1)
 endif()

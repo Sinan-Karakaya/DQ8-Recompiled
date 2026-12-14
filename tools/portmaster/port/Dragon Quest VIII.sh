@@ -46,6 +46,8 @@ fi
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export PS2X_FULLSCREEN=1
+# Draw on 3 threads next to the game's own (4 cores).
+export DQ8_GS_THREADS=${DQ8_GS_THREADS:-3}
 
 $GPTOKEYB "dq8" &
 pm_platform_helper "$GAMEDIR/dq8"

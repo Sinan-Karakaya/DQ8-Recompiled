@@ -116,6 +116,12 @@ export DQ8_PROFILE="$OUT/profile.txt"
 # The wall-clock cap only matters on a device too slow to finish in 15 minutes.
 export DQ8_EXIT_AFTER=900
 export DQ8_GFX_SCREENSHOT_DIR="$OUT/shots" DQ8_GFX_SCREENSHOT_EVERY=300
+# Draw on 3 threads next to the game's own (4 cores). bench/env.sh, when
+# present, can change these settings to compare variants.
+export DQ8_GS_THREADS=3
+[ -f "$GAMEDIR/bench/env.sh" ] && . "$GAMEDIR/bench/env.sh"
+echo "== settings" >> "$OUT/device.txt"
+env | grep -E "^DQ8_GS|^PS2X" | sort >> "$OUT/device.txt"
 
 echo "Benchmark ($SCENE) running; it quits by itself. Results: $OUT"
 $GPTOKEYB "dq8" &

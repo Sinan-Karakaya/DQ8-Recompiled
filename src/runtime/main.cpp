@@ -25,13 +25,13 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "gfx/gsdump/gs_backend_trace.h"
 #include "screen_size.h"
 #include "vu_bounds.h"
 #include "../../tools/runtime/render_cadence.h"
 
 #if defined(DQ8_HAS_SDLGPU)
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
-#include "gfx/gsdump/gs_backend_trace.h"
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
@@ -400,16 +400,38 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "[dq8] --gs=%s: expected sw or sdlgpu\n", rasterBackend.c_str());
         return 1;
     }
-    else if (const char *worker = std::getenv("DQ8_GS_WORKER"); worker && std::string(worker) == "1")
+    else
     {
-        // Software rasterising on its own thread, overlapping the EE. Opt-in:
-        // reads of GS memory then wait for the queue to drain.
-        runtime.gs().setRasterBackend(std::make_unique<GSThreadedBackend>(std::make_unique<GSCpuBackend>(), [] {
-            const char *mib = std::getenv("DQ8_GS_QUEUE_MB");
-            const long value = mib ? std::atol(mib) : 0;
-            return static_cast<size_t>(value > 0 ? value : 4) * 1024u * 1024u;
-        }()));
-        std::printf("[dq8] software GS on its own thread\n");
+        // The software rasteriser can run on its own thread, overlapping the
+        // EE (opt-in: reads of GS memory then wait for the queue to drain),
+        // and its command stream can be recorded for offline replay with
+        // dq8-gs-trace-replay (DQ8_GS_TRACE=FILE, from presentation
+        // DQ8_GS_TRACE_START for DQ8_GS_TRACE_FRAMES frames).
+        const char *worker = std::getenv("DQ8_GS_WORKER");
+        const char *trace = std::getenv("DQ8_GS_TRACE");
+        if ((worker && std::string(worker) == "1") || trace)
+        {
+            std::unique_ptr<GSRasterBackend> backend = std::make_unique<GSCpuBackend>();
+            if (trace)
+            {
+                const char *start = std::getenv("DQ8_GS_TRACE_START");
+                const char *frames = std::getenv("DQ8_GS_TRACE_FRAMES");
+                const char *trigger = std::getenv("DQ8_GS_TRACE_TRIGGER");
+                backend = std::make_unique<dq8::gfx::GsTraceBackend>(
+                    std::move(backend), trace, start ? std::strtoul(start, nullptr, 10) : 7550u,
+                    frames ? std::strtoul(frames, nullptr, 10) : 4u, trigger ? trigger : "");
+            }
+            if (worker && std::string(worker) == "1")
+            {
+                backend = std::make_unique<GSThreadedBackend>(std::move(backend), [] {
+                    const char *mib = std::getenv("DQ8_GS_QUEUE_MB");
+                    const long value = mib ? std::atol(mib) : 0;
+                    return static_cast<size_t>(value > 0 ? value : 4) * 1024u * 1024u;
+                }());
+                std::printf("[dq8] software GS on its own thread\n");
+            }
+            runtime.gs().setRasterBackend(std::move(backend));
+        }
     }
 
     if (!runtime.loadELF(elfPath))

@@ -1,7 +1,9 @@
 #include "gfx/gsdump/gs_backend_trace.h"
 #include "gfx/gs/gs_vram.h"
 #include "gfx/gsdump/gs_frame_image.h"
+#if defined(DQ8_TRACE_REPLAY_HAS_SDLGPU)
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#endif
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_threaded_backend.h"
 #include <chrono>
@@ -47,13 +49,19 @@ int main(int argc, char **argv) try {
     read(file, vram.data(), vram.size());
     std::string error;
     std::unique_ptr<GSRasterBackend> backend;
+#if defined(DQ8_TRACE_REPLAY_HAS_SDLGPU)
     SdlGpuBackend *gpu = nullptr;
+#endif
     if (std::string(argv[2]) == "sw") backend = std::make_unique<GSCpuBackend>();
     else {
+#if defined(DQ8_TRACE_REPLAY_HAS_SDLGPU)
         auto hardware = createSdlGpuBackend(error);
         if (!hardware) throw std::runtime_error(error);
         gpu = hardware.get();
         backend = std::move(hardware);
+#else
+        throw std::runtime_error("this build has no SDL GPU backend");
+#endif
     }
     const char *workerValue = std::getenv("DQ8_GS_WORKER");
     const bool worker = workerValue && std::strcmp(workerValue, "1") == 0;
@@ -199,7 +207,9 @@ int main(int argc, char **argv) try {
         seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::printf("execution=worker (backend-seconds measures caller time, not worker CPU time)\n");
     }
+#if defined(DQ8_TRACE_REPLAY_HAS_SDLGPU)
     if (gpu && !gpu->lastError().empty()) throw std::runtime_error(gpu->lastError());
+#endif
     std::printf("records=%llu draws=%llu frames=%llu backend-seconds=%.3f\n",
         static_cast<unsigned long long>(records), static_cast<unsigned long long>(draws),
         static_cast<unsigned long long>(frames), seconds);
@@ -212,6 +222,7 @@ int main(int argc, char **argv) try {
     for (const uint8_t byte : final)
         hash = (hash ^ byte) * 1099511628211ull;
     std::printf("vram-hash=%016llx\n", static_cast<unsigned long long>(hash));
+#if defined(DQ8_TRACE_REPLAY_HAS_SDLGPU)
     if (gpu) {
         const auto s = gpu->stats();
         std::printf("resolves=%llu resolved-pixels=%llu refreshes=%llu draws=%llu passes=%llu feedback-copies=%llu gpu-local-copies=%llu\n",
@@ -239,6 +250,7 @@ int main(int argc, char **argv) try {
             static_cast<unsigned long long>(s.widenedAlphaReplays),
             static_cast<unsigned long long>(s.interruptedCoveredTransfers));
     }
+#endif
 } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what()); return 1;
 }
