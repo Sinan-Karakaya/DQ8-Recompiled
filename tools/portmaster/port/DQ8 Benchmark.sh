@@ -111,37 +111,53 @@ export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export PS2X_FULLSCREEN=1
 export DQ8_SKIP_MOVIES=1
-export DQ8_PERF_LOG="$OUT/perf.log" DQ8_PERF_INTERVAL=10
-export DQ8_PROFILE="$OUT/profile.txt"
-# The wall-clock cap only matters on a device too slow to finish in 15 minutes.
-export DQ8_EXIT_AFTER=900
-export DQ8_GFX_SCREENSHOT_DIR="$OUT/shots" DQ8_GFX_SCREENSHOT_EVERY=300
 # Draw on 3 threads next to the game's own (4 cores). bench/env.sh, when
-# present, can change these settings to compare variants.
+# present, can change these settings; DQ8_BENCH_THREADS="3 2" runs the scene
+# once per raster thread count, each into its own subfolder.
 export DQ8_GS_THREADS=3
+DQ8_BENCH_THREADS=""
 [ -f "$GAMEDIR/bench/env.sh" ] && . "$GAMEDIR/bench/env.sh"
 echo "== settings" >> "$OUT/device.txt"
-env | grep -E "^DQ8_GS|^PS2X" | sort >> "$OUT/device.txt"
+env | grep -E "^DQ8_GS|^DQ8_BENCH|^PS2X" | sort >> "$OUT/device.txt"
 
-echo "Benchmark ($SCENE) running; it quits by itself. Results: $OUT"
 $GPTOKEYB "dq8" &
 pm_platform_helper "$GAMEDIR/dq8"
-./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en &
-DQ8_PID=$!
-# Every 30 s, per thread: CPU time, time spent waiting for a CPU, and how
-# often it slept by itself or was pushed off (sched.txt).
-(
-  while kill -0 "$DQ8_PID" 2>/dev/null; do
-    sleep 30
-    echo "== $(date +%T)"
-    for t in /proc/"$DQ8_PID"/task/*; do
-      echo "$(cat "$t/comm" 2>/dev/null) schedstat=$(cat "$t/schedstat" 2>/dev/null)" \
-           "$(grep -E '^(voluntary|nonvoluntary)_ctxt_switches' "$t/status" 2>/dev/null | tr -s '\t\n' '  ')"
+SUMMARY=""
+for THREADS in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
+  RUN="$OUT"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/threads-$THREADS"
+  mkdir -p "$RUN/shots"
+  export DQ8_GS_THREADS="$THREADS"
+  export DQ8_PERF_LOG="$RUN/perf.log" DQ8_PERF_INTERVAL=10
+  export DQ8_PROFILE="$RUN/profile.txt"
+  # The wall-clock cap only matters on a device too slow to finish in 15 minutes.
+  export DQ8_EXIT_AFTER=900
+  export DQ8_GFX_SCREENSHOT_DIR="$RUN/shots" DQ8_GFX_SCREENSHOT_EVERY=300
+  # Every run starts from the same copy of the memory card.
+  rm -rf "$GAMEDIR/bench/mc0"
+  mkdir -p "$GAMEDIR/bench/mc0"
+  [ -n "$CARD" ] && cp -r "$CARD/." "$GAMEDIR/bench/mc0/"
+
+  echo "Benchmark ($SCENE, $THREADS raster threads) running; it quits by itself. Results: $RUN"
+  ./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en &
+  DQ8_PID=$!
+  # Every 30 s, per thread: CPU time, time spent waiting for a CPU, and how
+  # often it slept by itself or was pushed off (sched.txt).
+  (
+    while kill -0 "$DQ8_PID" 2>/dev/null; do
+      sleep 30
+      echo "== $(date +%T)"
+      for t in /proc/"$DQ8_PID"/task/*; do
+        echo "$(cat "$t/comm" 2>/dev/null) schedstat=$(cat "$t/schedstat" 2>/dev/null)" \
+             "$(grep -E '^(voluntary|nonvoluntary)_ctxt_switches' "$t/status" 2>/dev/null | tr -s '\t\n' '  ')"
+      done
     done
-  done
-) > "$OUT/sched.txt" 2>&1 &
-wait "$DQ8_PID"
-echo "dq8 exit code $?"
-echo "scene $SCENE: $(grep RESULT "$OUT/perf.log")"
+  ) > "$RUN/sched.txt" 2>&1 &
+  wait "$DQ8_PID"
+  echo "dq8 with $THREADS raster threads: exit code $?"
+  SUMMARY="$SUMMARY
+threads $THREADS: $(grep RESULT "$RUN/perf.log")"
+done
+echo "scene $SCENE:$SUMMARY"
 sync
 pm_finish
