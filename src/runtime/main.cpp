@@ -283,6 +283,10 @@ int main(int argc, char **argv)
     // brings back 60 Hz.
     setenv("PS2X_VIDEO_MODE", "PAL", 0);
 #endif
+    // The music streamer polls libsdr's sceSdBlockTransStatus (sdr RPC 0x8100)
+    // thousands of times a second; it only reads SPU2 state, so the native IOP
+    // answers repeats from a cache until IOP time or state moves.
+    setenv("PS2X_IOP_QUERY_RPC", "80000701:8100", 0);
     if (dq8::addr::kGuestHeapHardLimit != 0u)
         PS2Runtime::setGuestHeapHardLimit(dq8::addr::kGuestHeapHardLimit);
     PS2Runtime runtime;
