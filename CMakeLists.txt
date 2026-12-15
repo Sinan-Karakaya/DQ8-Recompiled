@@ -64,6 +64,11 @@ if(NOT DQ8_COMPILER_CACHE)
     set(PS2X_ENABLE_SCCACHE OFF)
 endif()
 
+# After the block above, so that a ccache it takes out of an old build directory
+# is not carried along.
+include(cmake/Dq8MsvcEnglishOutput.cmake)
+dq8_use_english_msvc_output()
+
 # Apple's ar does not accept Ninja's @response files, which the 12k-file corpus
 # needs as one archive. Without llvm-ar it is split into archives small enough
 # to need none (src/runtime/CMakeLists.txt).

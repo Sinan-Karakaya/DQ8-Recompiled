@@ -18,6 +18,8 @@ endif()
 # Locate the repository root whether this is configured standalone or as a
 # subdirectory of the main project.
 get_filename_component(DQ8_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+include("${DQ8_ROOT}/cmake/Dq8MsvcEnglishOutput.cmake")
+dq8_use_english_msvc_output()
 set(PS2X_RUNTIME "${DQ8_ROOT}/thirdparty/PS2Recomp/ps2xRuntime")
 if(NOT EXISTS "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp")
     message(FATAL_ERROR
