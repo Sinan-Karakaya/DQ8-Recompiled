@@ -36,6 +36,12 @@ OUT="$GAMEDIR/bench/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT/shots"
 exec > >(tee "$OUT/log.txt") 2>&1
 
+# Which package this is, so a result can't come from an old copy.
+VERSION=$(head -n 1 "$GAMEDIR/VERSION" 2>/dev/null)
+VERSION=${VERSION:-unknown version}
+echo "Package: $VERSION"
+export DQ8_VERSION_LABEL="$VERSION"
+
 ISO=$(ls "$GAMEDIR"/game/*.iso "$GAMEDIR"/game/*.ISO 2>/dev/null | head -n 1)
 if [ -z "$ISO" ] || [ ! -f "$GAMEDIR/dq8" ]; then
   echo "Missing ports/dq8/dq8 or a disc image in ports/dq8/game/ (see README.md)."
@@ -106,6 +112,7 @@ else
   export DQ8_MEASURE_FROM_VSYNC=1400 DQ8_EXIT_AT_VSYNC=2300
 fi
 echo "scene=$SCENE" >> "$OUT/device.txt"
+echo "package=$VERSION" >> "$OUT/device.txt"
 
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
