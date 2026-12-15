@@ -110,4 +110,17 @@ if(TARGET ps2_runtime)
     target_link_libraries(dq8-sound-tests PRIVATE ps2_iop)
     add_test(NAME sound COMMAND dq8-sound-tests)
     set_tests_properties(sound PROPERTIES TIMEOUT 60)
+
+    if(MSVC)
+        foreach(rt_test_target IN ITEMS
+                dq8-render-cadence-tests
+                dq8-kernel-tests
+                dq8-ee-pacing-tests
+                dq8-vu-tests
+                dq8-vu-math-tests
+                dq8-vu-bounds-tests
+                dq8-memory-tests)
+            target_link_options(${rt_test_target} PRIVATE "/STACK:8388608")
+        endforeach()
+    endif()
 endif()
