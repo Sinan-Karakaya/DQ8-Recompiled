@@ -125,17 +125,36 @@ env | grep -E "^DQ8_GS|^DQ8_BENCH|^PS2X" | sort >> "$OUT/device.txt"
 $GPTOKEYB "dq8" &
 pm_platform_helper "$GAMEDIR/dq8"
 SUMMARY=""
-# Each DQ8_BENCH_THREADS entry is a raster thread count, optionally with a
-# frame skip setting after a colon ("2:auto", "2:1").
+# Each DQ8_BENCH_THREADS entry is a raster thread count, optionally followed
+# by settings after colons: a frame skip ("2:auto", "2:1", "2:skip=auto"),
+# "pin=N" to give the game thread CPU N to itself (PS2X_GAME_CPU) and
+# "nice=N" for its priority (PS2X_GAME_NICE). The same entry can be listed
+# more than once to repeat a run; each gets its own folder.
+RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
+  RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""
-  [ "$VARIANT" != "$THREADS" ] && SKIP="${VARIANT#*:}"
+  SKIP=""; PIN=""; NICE=""
+  REST=""
+  [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
+  while [ -n "$REST" ]; do
+    OPT="${REST%%:*}"
+    if [ "$OPT" = "$REST" ]; then REST=""; else REST="${REST#*:}"; fi
+    case "$OPT" in
+      pin=*) PIN="${OPT#pin=}" ;;
+      nice=*) NICE="${OPT#nice=}" ;;
+      skip=*) SKIP="${OPT#skip=}" ;;
+      *) SKIP="$OPT" ;;
+    esac
+  done
+  LABEL="$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/threads-$THREADS${SKIP:+-skip-$SKIP}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
+  if [ -n "$PIN" ]; then export PS2X_GAME_CPU="$PIN"; else unset PS2X_GAME_CPU; fi
+  if [ -n "$NICE" ]; then export PS2X_GAME_NICE="$NICE"; else unset PS2X_GAME_NICE; fi
   export DQ8_PERF_LOG="$RUN/perf.log" DQ8_PERF_INTERVAL=10
   export DQ8_PROFILE="$RUN/profile.txt"
   # The wall-clock cap only matters on a device too slow to finish in 15 minutes.
@@ -146,7 +165,7 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   mkdir -p "$GAMEDIR/bench/mc0"
   [ -n "$CARD" ] && cp -r "$CARD/." "$GAMEDIR/bench/mc0/"
 
-  echo "Benchmark ($SCENE, $THREADS raster threads${SKIP:+, frame skip $SKIP}) running; it quits by itself. Results: $RUN"
+  echo "Benchmark ($SCENE, $LABEL) running; it quits by itself. Results: $RUN"
   ./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en &
   DQ8_PID=$!
   # Every 30 s, per thread: CPU time, time spent waiting for a CPU, and how
@@ -162,9 +181,9 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
     done
   ) > "$RUN/sched.txt" 2>&1 &
   wait "$DQ8_PID"
-  echo "dq8 with $THREADS raster threads${SKIP:+, frame skip $SKIP}: exit code $?"
+  echo "dq8 with $LABEL: exit code $?"
   SUMMARY="$SUMMARY
-threads $THREADS${SKIP:+ skip $SKIP}: $(grep RESULT "$RUN/perf.log")"
+$LABEL: $(grep RESULT "$RUN/perf.log")"
 done
 echo "scene $SCENE:$SUMMARY"
 sync

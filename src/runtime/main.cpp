@@ -16,6 +16,7 @@
 #include <string>
 
 #include "ps2_runtime.h"
+#include "ThreadPlacement.h"
 #include "disc_extract.h"
 #include "perf_monitor.h"
 #include "game_addresses.h"
@@ -287,6 +288,13 @@ int main(int argc, char **argv)
     // thousands of times a second; it only reads SPU2 state, so the native IOP
     // answers repeats from a cache until IOP time or state moves.
     setenv("PS2X_IOP_QUERY_RPC", "80000701:8100", 0);
+    // A cached answer means nothing changed since the last poll: space those
+    // polls out (the music thread asks ~120 times a frame, each one a round of
+    // thread switches). Replies with news keep the normal 150 us latency.
+    setenv("PS2X_IOP_QUERY_LATENCY_US", "600", 0);
+    // PS2X_GAME_CPU: keep every thread created from here on (window, audio,
+    // perf monitor, raster workers) off the game thread's CPU.
+    ThreadPlacement::apply(ThreadPlacement::Role::Other);
     if (dq8::addr::kGuestHeapHardLimit != 0u)
         PS2Runtime::setGuestHeapHardLimit(dq8::addr::kGuestHeapHardLimit);
     PS2Runtime runtime;
