@@ -9,6 +9,7 @@
 
 #if defined(DQ8_LINK_GENERATED)
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -287,10 +288,14 @@ int main(int argc, char **argv)
             }
             if (const char *trace = std::getenv("DQ8_GS_TRACE")) {
                 const char *start = std::getenv("DQ8_GS_TRACE_START");
+                const char *framesEnv = std::getenv("DQ8_GS_TRACE_FRAMES");
                 const char *trigger = std::getenv("DQ8_GS_TRACE_TRIGGER");
+                const uint32_t traceFrames = framesEnv
+                    ? std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(framesEnv, nullptr, 10)))
+                    : 4u;
                 backend = std::make_unique<dq8::gfx::GsTraceBackend>(
                     std::move(backend), trace, start ? std::strtoul(start, nullptr, 10) : 7550u,
-                    4u, trigger ? trigger : "");
+                    traceFrames, trigger ? trigger : "");
             }
             runtime.gs().setRasterBackend(dq8::diagnostics::wrapGsFanProbe(
                 std::move(backend), runtime.memory().getRDRAM(), PS2_RAM_SIZE));
