@@ -129,13 +129,15 @@ SUMMARY=""
 # by settings after colons: a frame skip ("2:auto", "2:1", "2:skip=auto"),
 # "pin=N" to give the game thread CPU N to itself (PS2X_GAME_CPU) and
 # "nice=N" for its priority (PS2X_GAME_NICE) and "audio" to record what the
-# game played (audio.raw, 48 kHz stereo s16). The same entry can be listed
+# game played (audio.raw, 48 kHz stereo s16), "nocache" to answer the music
+# stream's status polls from the IOP every time instead of from the cache
+# (PS2X_IOP_QUERY_RPC empty). The same entry can be listed
 # more than once to repeat a run; each gets its own folder.
 RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -146,12 +148,13 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       nice=*) NICE="${OPT#nice=}" ;;
       skip=*) SKIP="${OPT#skip=}" ;;
       audio) AUDIO=1 ;;
+      nocache) NOCACHE=1 ;;
       *) SKIP="$OPT" ;;
     esac
   done
-  LABEL="$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}"
+  LABEL="$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
@@ -159,6 +162,7 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   if [ -n "$NICE" ]; then export PS2X_GAME_NICE="$NICE"; else unset PS2X_GAME_NICE; fi
   # "audio": keep what the game played as raw 48 kHz stereo s16 (audio.raw).
   if [ -n "$AUDIO" ]; then export PS2X_AUDIO_DUMP="$RUN/audio.raw"; else unset PS2X_AUDIO_DUMP; fi
+  if [ -n "$NOCACHE" ]; then export PS2X_IOP_QUERY_RPC=""; else unset PS2X_IOP_QUERY_RPC; fi
   export DQ8_PERF_LOG="$RUN/perf.log" DQ8_PERF_INTERVAL=10
   export DQ8_PROFILE="$RUN/profile.txt"
   # The wall-clock cap only matters on a device too slow to finish in 15 minutes.
