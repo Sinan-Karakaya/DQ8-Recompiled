@@ -32,6 +32,10 @@ endif()
 
 add_library(dq8_gfx_gs STATIC ${DQ8_GFX_GS_SOURCES})
 target_link_libraries(dq8_gfx_gs PUBLIC dq8_host_simd)
+if(MSVC AND DQ8_HOST_OPTIMIZATIONS)
+    target_compile_options(dq8_gfx_gs PRIVATE
+        $<$<CONFIG:Release>:/Oi /Gy /Gw /GF /Zc:inline /fp:fast /arch:AVX2 /GS- /Qspectre->)
+endif()
 
 target_include_directories(dq8_gfx_gs PUBLIC "${DQ8_GFX_ROOT}/src")
 target_include_directories(dq8_gfx_gs SYSTEM PUBLIC
@@ -80,6 +84,10 @@ if(DQ8_GFX_SDL_TARGET)
         backends/sdlgpu/sdlgpu_window_icon.cpp
     )
     target_link_libraries(dq8_gfx_sdlgpu PUBLIC dq8_gfx_gs ${DQ8_GFX_SDL_TARGET})
+    if(MSVC AND DQ8_HOST_OPTIMIZATIONS)
+        target_compile_options(dq8_gfx_sdlgpu PRIVATE
+            $<$<CONFIG:Release>:/Oi /Gy /Gw /GF /Zc:inline /fp:fast /arch:AVX2 /GS- /Qspectre->)
+    endif()
     include("${DQ8_GFX_ROOT}/cmake/Dq8Icon.cmake")
     dq8_embed_window_icon(dq8_gfx_sdlgpu)
 

@@ -96,6 +96,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
 endif()
 
+option(DQ8_HOST_OPTIMIZATIONS
+    "MSVC: tune for this machine (AVX2, fast math in the renderer, no stack cookies). The result needs a CPU with AVX2; do not distribute it."
+    OFF)
 option(DQ8_BUILD_PS2RECOMP
     "Build PS2Recomp tools/runtime; configure may fetch dependencies."
     OFF)
@@ -123,6 +126,10 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     # objects, every inline function and variable of the runtime and STL
     # headers they include, used or not, which lib.exe then has to archive.
     set(DQ8_GENERATED_OPTFLAGS "/O2 /Zc:inline")
+    if(DQ8_HOST_OPTIMIZATIONS)
+        # No stack cookies in the 12k generated functions, and VEX encodings.
+        string(APPEND DQ8_GENERATED_OPTFLAGS " /GS- /arch:AVX2")
+    endif()
 endif()
 
 if(DQ8_LINK_GENERATED AND NOT DQ8_BUILD_PS2RECOMP)
@@ -189,6 +196,13 @@ if(DQ8_BUILD_PS2RECOMP)
             message(STATUS "DQ8Recomp: no VU1 programs in ${DQ8_VU_PROGRAMS_DIR}; "
                            "run setup.py recompile, then configure again, to compile them.")
         endif()
+    endif()
+    if(DQ8_HOST_OPTIMIZATIONS)
+        # AVX2 for the runtime and the VU programs, and no unhandled-RPC
+        # logging in the hot path. Plain variables, so the cache keeps the
+        # defaults and turning the option off undoes this.
+        set(PS2X_ENABLE_AVX2 ON)
+        set(PS2X_ENABLE_IOP_RPC_TRACE OFF)
     endif()
     add_subdirectory(thirdparty/PS2Recomp)
 
