@@ -96,7 +96,7 @@ class VerificationTests(unittest.TestCase):
 
 @unittest.skipIf(tomllib is None, "tomllib needs Python 3.11")
 class RecompileTests(unittest.TestCase):
-    def recompile(self, repo: Path, extracted: Path):
+    def recompile(self, repo: Path, extracted: Path, side_effect=None):
         """The main config's [general] table and ps2_recomp's call, with no tool run."""
         (extracted / "BIN").mkdir(parents=True)
         (extracted / "SLUS_212.07").touch()
@@ -106,7 +106,9 @@ class RecompileTests(unittest.TestCase):
         (repo / "ps2_recomp").touch()
         args = argparse.Namespace(version="SLUS_212.07", extracted=str(extracted),
                                   recompiler=str(repo / "ps2_recomp"))
-        with patch.object(setup, "REPO_ROOT", repo), patch.object(setup.subprocess, "run") as run:
+        with patch.object(setup, "REPO_ROOT", repo), \
+                patch.object(setup.subprocess, "run", side_effect=side_effect) as run:
+            self.calls = run.call_args_list
             setup.cmd_recompile(args)
         call = run.call_args_list[0]
         config = (repo / call.args[0][1]).read_text(encoding="utf-8")
@@ -130,6 +132,31 @@ class RecompileTests(unittest.TestCase):
             root = Path(directory).resolve()
             general, _ = self.recompile(root / "source", root / name / "Extracted_Usa")
         self.assertEqual(general["input"], os.path.join("..", name, "Extracted_Usa", "SLUS_212.07"))
+
+    def test_stub_state_check_runs_after_the_generation_steps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.recompile(root / "source", root / "Extracted_Usa")
+            elf = str(root / "Extracted_Usa" / "SLUS_212.07")
+        last = self.calls[-1].args[0]
+        self.assertEqual(Path(last[1]).name, "stub_state_check.py")
+        self.assertEqual(last[last.index("--elf") + 1], elf)
+
+    def test_stub_state_findings_stop_recompile_with_a_message(self):
+        self.assert_check_exit(1, "--update-baseline")
+
+    def test_a_check_that_could_not_run_is_not_reported_as_findings(self):
+        self.assert_check_exit(2, "could not run")
+
+    def assert_check_exit(self, code, message):
+        def fail_the_check(command, **_):
+            if Path(command[1]).name == "stub_state_check.py":
+                raise setup.subprocess.CalledProcessError(code, command)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with self.assertRaisesRegex(SystemExit, message):
+                self.recompile(root / "source", root / "Extracted_Usa", side_effect=fail_the_check)
 
 
 if __name__ == "__main__":

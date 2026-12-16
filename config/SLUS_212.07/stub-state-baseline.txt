@@ -1,0 +1,50 @@
+# Replaced functions that share guest state with live guest code, as reported by
+# tools/oracle/stub_state_check.py. A line means the pair was seen, not that it
+# is proven harmless: the check only fails for a pair that is not listed here.
+# Regenerate with --update-baseline after a deliberate change, and read the diff.
+#
+# <replaced function> <address>  # guest functions that use the address
+sceIoctl 0x390000  # gap_001377b8 gap_00138528
+sceCdInit 0x3926d0  # _sceCd_scmd_prechk_0012ac90
+sceCdInit 0x3926e0  # cmd_sem_init_0012a398
+sceCdInit 0x3926e4  # PowerOffCB_0012a5f8
+sceCdInit 0x3926e8  # cmd_sem_init_0012a398
+sceCdNcmdDiskReady 0x3926e8  # cmd_sem_init_0012a398
+sceCdRead 0x3926e8  # cmd_sem_init_0012a398
+sceCdSearchFile 0x3926e8  # cmd_sem_init_0012a398
+sceCdSeek 0x3926e8  # cmd_sem_init_0012a398
+sceCdDiskReady 0x3926ec  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 cmd_sem_init_0012a398 sceCdGetDiskType2_0012b868
+sceCdGetError 0x3926ec  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 cmd_sem_init_0012a398 sceCdGetDiskType2_0012b868
+sceCdInit 0x3926ec  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 cmd_sem_init_0012a398 sceCdGetDiskType2_0012b868
+sceCdMmode 0x3926ec  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 cmd_sem_init_0012a398 sceCdGetDiskType2_0012b868
+sceCdTrayReq 0x3926ec  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 cmd_sem_init_0012a398 sceCdGetDiskType2_0012b868
+sceCdDiskReady 0x3926f0  # cmd_sem_init_0012a398
+sceCdInit 0x3926f0  # cmd_sem_init_0012a398
+sceCdCallback 0x3926f4  # cmd_sem_init_0012a398
+sceCdNcmdDiskReady 0x3926f4  # cmd_sem_init_0012a398
+sceCdRead 0x3926f4  # cmd_sem_init_0012a398
+sceCdSearchFile 0x3926f4  # cmd_sem_init_0012a398
+sceCdSeek 0x3926f4  # cmd_sem_init_0012a398
+sceCdSync 0x3926f4  # cmd_sem_init_0012a398
+sceCdInit 0x392708  # PowerOffCB_0012a5f8 sceCdPOffCallback_0012a520
+sceCdInit 0x392714  # _sceCd_scmd_prechk_0012ac90
+sceCdDiskReady 0x3938c0  # FUN_0012b9c0
+sceCdInit 0x3938c0  # FUN_0012b9c0
+sceCdMmode 0x3938c0  # FUN_0012b9c0
+sceCdTrayReq 0x3938c0  # FUN_0012b9c0
+sceCdMmode 0x393d00  # FUN_0012b9c0
+sceCdTrayReq 0x393d00  # FUN_0012b9c0
+sceCdDiskReady 0x394240  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 sceCdGetDiskType2_0012b868
+sceCdGetError 0x394240  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 sceCdGetDiskType2_0012b868
+sceCdInit 0x394240  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 sceCdGetDiskType2_0012b868
+sceCdMmode 0x394240  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 sceCdGetDiskType2_0012b868
+sceCdSyncS 0x394240  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 sceCdGetDiskType2_0012b868
+sceCdTrayReq 0x394240  # FUN_0012b9c0 _sceCd_scmd_prechk_0012ac90 sceCdGetDiskType2_0012b868
+exit 0x3945d8  # FUN_001301b8 FUN_001316b8 FUN_00134f18 FUN_001350a0 ...
+fflush 0x3945d8  # FUN_001301b8 FUN_001316b8 FUN_00134f18 FUN_001350a0 ...
+fseek 0x3945d8  # FUN_001301b8 FUN_001316b8 FUN_00134f18 FUN_001350a0 ...
+ftell 0x3945d8  # FUN_001301b8 FUN_001316b8 FUN_00134f18 FUN_001350a0 ...
+vsprintf 0x3945d8  # FUN_001301b8 FUN_001316b8 FUN_00134f18 FUN_001350a0 ...
+sceMpegGetPicture 0x3b6b20  # FUN_00184760
+sceMpegGetPictureRAW8 0x3b6b20  # FUN_00184760
+sceMpegGetPictureRAW8xy 0x3b6b20  # FUN_00184760

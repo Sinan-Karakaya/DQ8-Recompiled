@@ -272,6 +272,18 @@ def cmd_recompile(args: argparse.Namespace) -> None:
                     "--game-root", str(extracted),
                     "--output", str(build / "generated" / f"{args.version}-vu1")],
                    check=True)
+    # A host-replaced function must not leave guest state that guest code uses.
+    # The code above is complete; this only stops a build from the unreviewed list.
+    try:
+        subprocess.run([sys.executable, str(REPO_ROOT / "tools/oracle/stub_state_check.py"),
+                        "--elf", str(extracted / args.version), "--version", args.version],
+                       check=True)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            sys.exit("recompile: stub_state_check could not run (see above).")
+        sys.exit("recompile: stub_state_check found replaced functions that share guest state "
+                 "(see above). Review them, then record them with "
+                 "tools/oracle/stub_state_check.py --update-baseline.")
 
 
 # ---------------------------------------------------------------------------

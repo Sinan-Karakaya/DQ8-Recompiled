@@ -150,6 +150,8 @@ stubs = [
     "sceSifInitIopHeap@0x0011EAD0",
     "sceSifAllocIopHeap@0x0011EB58",
     "sceSifAllocSysMemory@0x0011EBC8",
+    "sceSifFreeSysMemory@0x0011EC48",
+    "sceSifFreeIopHeap@0x0011ECC0",
     "sceSifLoadIopHeap@0x0011ECE0",
     "sceSifLoadFileReset@0x0011F1B0",
     # Bind the public wrapper; the internal entry has a different ABI.
@@ -249,7 +251,6 @@ stubs = [
     "memcpy@0x00132690",
     "memmove@0x00132740",
     "memset@0x00132848",
-    "rand@0x001343F8",
     "strcasecmp@0x001352A0",
     "strcat@0x00135378",
     "strchr@0x001354A8",
