@@ -42,6 +42,7 @@ if(TARGET ps2_runtime)
         "${PS2X}/ps2xTest/src/test_function_table.cpp"
         "${PS2X}/ps2xTest/src/ps2_runtime_kernel_tests.cpp"
         "${PS2X}/ps2xTest/src/ps2_runtime_io_tests.cpp"
+        "${PS2X}/ps2xTest/src/ps2_cd_drive_tests.cpp"
         "${PS2X}/ps2xTest/src/ps2_sif_rpc_tests.cpp"
         "${PS2X}/ps2xTest/src/ps2_runtime_interrupt_tests.cpp")
     target_include_directories(dq8-kernel-tests PRIVATE
