@@ -27,7 +27,6 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_threaded_backend.h"
 #include "screen_size.h"
-#include "vu_bounds.h"
 #include "fast_softfloat.h"
 #include "../../tools/runtime/render_cadence.h"
 
@@ -889,9 +888,6 @@ int main(int argc, char **argv)
     // override it with crt0_start (or the caller's --entry) before the
     // scheduler starts executing.
     runtime.cpu().pc = entryPoint;
-
-    if (!std::getenv("DQ8_DISABLE_VU_BOUNDS_FIX") && !dq8::installVuBoundsComparisons(runtime))
-        std::fprintf(stderr, "[dq8] VU bounds comparison repair could not be installed\n");
 
     if (!std::getenv("DQ8_DISABLE_FAST_SOFTFLOAT") && !dq8::installFastSoftFloat(runtime))
         std::fprintf(stderr, "[dq8] fast soft-float acceleration could not be installed\n");

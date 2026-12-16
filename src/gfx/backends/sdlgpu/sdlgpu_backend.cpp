@@ -70,8 +70,6 @@ extern std::atomic<uint64_t> g_eeDispatchBranchCalls;
 extern std::atomic<uint64_t> g_eeCheckpointCalls;
 extern std::atomic<uint64_t> g_eeDmaChainCalls;
 extern std::atomic<uint64_t> g_eeDmaChainNanos;
-extern std::atomic<uint64_t> g_dq8VuBoundsCalls;
-extern std::atomic<uint64_t> g_dq8VuBoundsNanos;
 extern std::atomic<uint64_t> g_vu1StageBusyNanos;
 extern std::atomic<uint64_t> g_vu1StageWaitNanos;
 extern std::atomic<uint64_t> g_eeWaitEventNanos;
@@ -3499,14 +3497,12 @@ struct SdlGpuBackend::Impl {
         static uint64_t previousVu0Calls = 0u, previousVu0Nanos = 0u;
         static uint64_t previousVifFlushCalls = 0u, previousVifFlushNanos = 0u;
         static uint64_t previousDmaChainCalls = 0u, previousDmaChainNanos = 0u;
-        static uint64_t previousVuBoundsCalls = 0u, previousVuBoundsNanos = 0u;
         static uint64_t previousBranchCalls = 0u, previousChkptCalls = 0u;
         static uint64_t previousVu1BusyNanos = 0u, previousVu1WaitNanos = 0u, previousEeWaitNanos = 0u;
-        uint64_t vu0Calls = 0u, vifFlushCalls = 0u, dmaChainCalls = 0u, vuBoundsCalls = 0u;
+        uint64_t vu0Calls = 0u, vifFlushCalls = 0u, dmaChainCalls = 0u;
         const double vu0Ms = sample(g_eeVu0Nanos, g_eeVu0Calls, previousVu0Nanos, vu0Calls) * 1e3;
         const double vifFlushMs = sample(g_eeVifFlushNanos, g_eeVifFlushCalls, previousVifFlushNanos, vifFlushCalls) * 1e3;
         const double dmaChainMs = sample(g_eeDmaChainNanos, g_eeDmaChainCalls, previousDmaChainNanos, dmaChainCalls) * 1e3;
-        const double vuBoundsMs = sample(g_dq8VuBoundsNanos, g_dq8VuBoundsCalls, previousVuBoundsNanos, vuBoundsCalls) * 1e3;
         const uint64_t branchCalls = g_eeDispatchBranchCalls.load(std::memory_order_relaxed);
         const uint64_t chkptCalls = g_eeCheckpointCalls.load(std::memory_order_relaxed);
         const uint64_t vu1BusyNanos = g_vu1StageBusyNanos.load(std::memory_order_relaxed);
@@ -3575,7 +3571,7 @@ struct SdlGpuBackend::Impl {
                      "  sched: loop=%llu (%.0f/s) resumes=%llu pumps=%llu enter-guest=%llu suspends=%llu"
                      " | presents native=%llu composed=%llu gpu-composed=%llu dual-circuit=%llu"
                      " | widened-alpha-replays=%llu interrupted-covered-transfers=%llu\n"
-                     "  cpu: vu0=%.1fms (%llu) vubounds=%.1fms (%llu) dma=%.1fms (%llu) vif-flush=%.1fms (%llu) branches=%llu chkpts=%llu vu1=%.0f%% (wait=%.1fms) ee=%.0f%%\n"
+                     "  cpu: vu0=%.1fms (%llu) dma=%.1fms (%llu) vif-flush=%.1fms (%llu) branches=%llu chkpts=%llu vu1=%.0f%% (wait=%.1fms) ee=%.0f%%\n"
                      "  vu1: comp=%.1fms (%llu, %.2fMp, exact=%llu) interp=%.1fms (%llu, %.2fMp) unpack=%.1fms (fast=%llu slow=%llu) mpg=%llu (same=%llu) gif=%llu/%llu\n",
                      seconds > 0.0 ? static_cast<double>(interval) / seconds : 0.0,
                      seconds > 0.0 ? (backendSeconds / seconds) * 100.0 : 0.0,
@@ -3669,7 +3665,6 @@ struct SdlGpuBackend::Impl {
                      static_cast<unsigned long long>(stats.widenedAlphaReplays),
                      static_cast<unsigned long long>(stats.interruptedCoveredTransfers),
                      vu0Ms, static_cast<unsigned long long>(vu0Calls - previousVu0Calls),
-                     vuBoundsMs, static_cast<unsigned long long>(vuBoundsCalls - previousVuBoundsCalls),
                      dmaChainMs, static_cast<unsigned long long>(dmaChainCalls - previousDmaChainCalls),
                      vifFlushMs, static_cast<unsigned long long>(vifFlushCalls - previousVifFlushCalls),
                      static_cast<unsigned long long>(branchCalls - previousBranchCalls),
@@ -3691,7 +3686,6 @@ struct SdlGpuBackend::Impl {
         previousVu0Calls = vu0Calls;
         previousVifFlushCalls = vifFlushCalls;
         previousDmaChainCalls = dmaChainCalls;
-        previousVuBoundsCalls = vuBoundsCalls;
         previousBranchCalls = branchCalls;
         previousChkptCalls = chkptCalls;
 

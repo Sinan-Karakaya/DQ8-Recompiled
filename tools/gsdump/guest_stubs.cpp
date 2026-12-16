@@ -31,8 +31,6 @@ std::atomic<uint64_t> g_eeDispatchBranchCalls{0};
 std::atomic<uint64_t> g_eeCheckpointCalls{0};
 std::atomic<uint64_t> g_eeDmaChainCalls{0};
 std::atomic<uint64_t> g_eeDmaChainNanos{0};
-std::atomic<uint64_t> g_dq8VuBoundsCalls{0};
-std::atomic<uint64_t> g_dq8VuBoundsNanos{0};
 std::atomic<uint64_t> g_vu1StageBusyNanos{0};
 std::atomic<uint64_t> g_vu1StageWaitNanos{0};
 std::atomic<uint64_t> g_eeWaitEventNanos{0};

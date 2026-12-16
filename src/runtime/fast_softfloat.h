@@ -8,6 +8,10 @@
 #include <cmath>
 #include <cstdint>
 
+// The EE's libgcc packs results by truncation, the host rounds to nearest. The functions below
+// recover the exact rounding error, which needs strict floating-point semantics.
+#pragma float_control(precise, on, push)
+
 namespace dq8 {
 
 namespace fast_softfloat_detail {
@@ -33,12 +37,33 @@ inline bool isNormalOrZeroBits32(uint32_t bits) noexcept {
     return (bits & 0x7FFFFFFFu) == 0u; // True +-0.0; reject subnormals
 }
 
+// The original addition drops the smaller operand entirely from this exponent distance on,
+// so no borrow reaches the truncated result.
+inline bool addendIsDiscarded(double a, double b) noexcept {
+    const auto exponent = [](double v) { return static_cast<int>((std::bit_cast<uint64_t>(v) >> 52) & 0x7FF); };
+    const int distance = exponent(a) - exponent(b);
+    return a != 0.0 && b != 0.0 && (distance >= 64 || distance <= -64);
+}
+
+// One ulp toward zero when rounding to nearest had moved the magnitude away from it.
+inline double towardZero(double rounded, bool awayFromZero) noexcept {
+    return awayFromZero ? std::bit_cast<double>(std::bit_cast<uint64_t>(rounded) - 1u) : rounded;
+}
+
+// Below this magnitude the error term of a product or quotient can itself underflow.
+inline bool errorTermIsExact(double value) noexcept {
+    return value == 0.0 || std::fabs(value) >= 0x1p-900;
+}
+
 inline int32_t dpcmpExact(uint64_t aBits, uint64_t bBits) noexcept {
     const double a = std::bit_cast<double>(aBits);
     const double b = std::bit_cast<double>(bBits);
-    if (std::isnan(a) || std::isnan(b))
-        return 1;
     return (a < b) ? -1 : (a > b ? 1 : 0);
+}
+
+// The fast comparisons only handle normal or zero operands; anything else goes to the original.
+inline bool comparableOperands(const R5900Context *ctx) noexcept {
+    return isNormalOrZeroBits64(GPR_U64(ctx, 4)) && isNormalOrZeroBits64(GPR_U64(ctx, 5));
 }
 
 // 0: fptodp (0x0013bfc0) - input $f12 -> output $v0 (64-bit IEEE double)
@@ -58,11 +83,16 @@ inline void fast_fptodp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) 
 inline void fast_dptofp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
     const uint64_t aBits = GPR_U64(ctx, 4);
     if (isNormalOrZeroBits64(aBits)) {
-        const float f = static_cast<float>(std::bit_cast<double>(aBits));
+        const double d = std::bit_cast<double>(aBits);
+        float f = static_cast<float>(d);
         if (isNormalOrZeroBits32(std::bit_cast<uint32_t>(f))) {
-            ctx->f[0] = f;
-            ctx->pc = GPR_U32(ctx, 31);
-            return;
+            if (std::fabs(static_cast<double>(f)) > std::fabs(d))
+                f = std::bit_cast<float>(std::bit_cast<uint32_t>(f) - 1u);
+            if (isNormalOrZeroBits32(std::bit_cast<uint32_t>(f))) {
+                ctx->f[0] = f;
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
         }
     }
     g_originals[1](rdram, ctx, runtime);
@@ -73,9 +103,19 @@ inline void fast_dpadd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
     const uint64_t aBits = GPR_U64(ctx, 4);
     const uint64_t bBits = GPR_U64(ctx, 5);
     if (isNormalOrZeroBits64(aBits) && isNormalOrZeroBits64(bBits)) {
-        const double r = std::bit_cast<double>(aBits) + std::bit_cast<double>(bBits);
-        const uint64_t rBits = std::bit_cast<uint64_t>(r);
-        if (isNormalOrZeroBits64(rBits)) {
+        const double a = std::bit_cast<double>(aBits);
+        const double b = std::bit_cast<double>(bBits);
+        if (addendIsDiscarded(a, b)) {
+            SET_GPR_U64(ctx, 2, std::bit_cast<uint64_t>(std::fabs(a) > std::fabs(b) ? a : b));
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
+        const double r = a + b;
+        const double bv = r - a;
+        const double err = (a - (r - bv)) + (b - bv);   // exact sum = r + err
+        const uint64_t rBits = std::bit_cast<uint64_t>(
+            towardZero(r, isNormalOrZeroBits64(std::bit_cast<uint64_t>(r)) && err != 0.0 && std::signbit(err) != std::signbit(r)));
+        if (std::isfinite(err) && isNormalOrZeroBits64(std::bit_cast<uint64_t>(r)) && isNormalOrZeroBits64(rBits)) {
             SET_GPR_U64(ctx, 2, rBits);
             ctx->pc = GPR_U32(ctx, 31);
             return;
@@ -89,9 +129,19 @@ inline void fast_dpsub(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
     const uint64_t aBits = GPR_U64(ctx, 4);
     const uint64_t bBits = GPR_U64(ctx, 5);
     if (isNormalOrZeroBits64(aBits) && isNormalOrZeroBits64(bBits)) {
-        const double r = std::bit_cast<double>(aBits) - std::bit_cast<double>(bBits);
-        const uint64_t rBits = std::bit_cast<uint64_t>(r);
-        if (isNormalOrZeroBits64(rBits)) {
+        const double a = std::bit_cast<double>(aBits);
+        const double b = -std::bit_cast<double>(bBits);
+        if (addendIsDiscarded(a, b)) {
+            SET_GPR_U64(ctx, 2, std::bit_cast<uint64_t>(std::fabs(a) > std::fabs(b) ? a : b));
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
+        const double r = a + b;
+        const double bv = r - a;
+        const double err = (a - (r - bv)) + (b - bv);   // exact sum = r + err
+        const uint64_t rBits = std::bit_cast<uint64_t>(
+            towardZero(r, isNormalOrZeroBits64(std::bit_cast<uint64_t>(r)) && err != 0.0 && std::signbit(err) != std::signbit(r)));
+        if (std::isfinite(err) && isNormalOrZeroBits64(std::bit_cast<uint64_t>(r)) && isNormalOrZeroBits64(rBits)) {
             SET_GPR_U64(ctx, 2, rBits);
             ctx->pc = GPR_U32(ctx, 31);
             return;
@@ -105,12 +155,18 @@ inline void fast_dpmul(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
     const uint64_t aBits = GPR_U64(ctx, 4);
     const uint64_t bBits = GPR_U64(ctx, 5);
     if (isNormalOrZeroBits64(aBits) && isNormalOrZeroBits64(bBits)) {
-        const double r = std::bit_cast<double>(aBits) * std::bit_cast<double>(bBits);
-        const uint64_t rBits = std::bit_cast<uint64_t>(r);
-        if (isNormalOrZeroBits64(rBits)) {
-            SET_GPR_U64(ctx, 2, rBits);
-            ctx->pc = GPR_U32(ctx, 31);
-            return;
+        const double a = std::bit_cast<double>(aBits);
+        const double b = std::bit_cast<double>(bBits);
+        const double r = a * b;
+        if (errorTermIsExact(r)) {
+            const double err = std::fma(a, b, -r);      // exact product = r + err
+            const uint64_t rBits = std::bit_cast<uint64_t>(
+                towardZero(r, isNormalOrZeroBits64(std::bit_cast<uint64_t>(r)) && err != 0.0 && std::signbit(err) != std::signbit(r)));
+            if (isNormalOrZeroBits64(std::bit_cast<uint64_t>(r)) && isNormalOrZeroBits64(rBits)) {
+                SET_GPR_U64(ctx, 2, rBits);
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
         }
     }
     g_originals[4](rdram, ctx, runtime);
@@ -123,12 +179,17 @@ inline void fast_dpdiv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
     if (isNormalOrZeroBits64(aBits) && isNormalOrZeroBits64(bBits)) {
         const double b = std::bit_cast<double>(bBits);
         if (b != 0.0) {
-            const double r = std::bit_cast<double>(aBits) / b;
-            const uint64_t rBits = std::bit_cast<uint64_t>(r);
-            if (isNormalOrZeroBits64(rBits)) {
-                SET_GPR_U64(ctx, 2, rBits);
-                ctx->pc = GPR_U32(ctx, 31);
-                return;
+            const double a = std::bit_cast<double>(aBits);
+            const double r = a / b;
+            if (errorTermIsExact(a) && errorTermIsExact(r)) {
+                const double rem = std::fma(-r, b, a);  // a - r*b; |r| is too big when its sign opposes a
+                const uint64_t rBits = std::bit_cast<uint64_t>(
+                    towardZero(r, isNormalOrZeroBits64(std::bit_cast<uint64_t>(r)) && rem != 0.0 && std::signbit(rem) != std::signbit(a)));
+                if (isNormalOrZeroBits64(std::bit_cast<uint64_t>(r)) && isNormalOrZeroBits64(rBits)) {
+                    SET_GPR_U64(ctx, 2, rBits);
+                    ctx->pc = GPR_U32(ctx, 31);
+                    return;
+                }
             }
         }
     }
@@ -136,7 +197,11 @@ inline void fast_dpdiv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
 }
 
 // 6: dpcmp (0x0013c9a0)
-inline void fast_dpcmp(uint8_t *, R5900Context *ctx, PS2Runtime *) {
+inline void fast_dpcmp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    if (!comparableOperands(ctx)) {
+        g_originals[6](rdram, ctx, runtime);
+        return;
+    }
     SET_GPR_S32(ctx, 2, dpcmpExact(GPR_U64(ctx, 4), GPR_U64(ctx, 5)));
     ctx->pc = GPR_U32(ctx, 31);
 }
@@ -177,32 +242,56 @@ inline void fast_dptoul(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) 
 }
 
 // 10..15: _dpfge, _dpfgt, _dpfle, _dpflt, _dpfne, _dpfeq
-inline void fast_dpfge(uint8_t *, R5900Context *ctx, PS2Runtime *) {
+inline void fast_dpfge(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    if (!comparableOperands(ctx)) {
+        g_originals[10](rdram, ctx, runtime);
+        return;
+    }
     SET_GPR_U64(ctx, 2, dpcmpExact(GPR_U64(ctx, 4), GPR_U64(ctx, 5)) >= 0 ? 1u : 0u);
     ctx->pc = GPR_U32(ctx, 31);
 }
 
-inline void fast_dpfgt(uint8_t *, R5900Context *ctx, PS2Runtime *) {
+inline void fast_dpfgt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    if (!comparableOperands(ctx)) {
+        g_originals[11](rdram, ctx, runtime);
+        return;
+    }
     SET_GPR_U64(ctx, 2, dpcmpExact(GPR_U64(ctx, 4), GPR_U64(ctx, 5)) > 0 ? 1u : 0u);
     ctx->pc = GPR_U32(ctx, 31);
 }
 
-inline void fast_dpfle(uint8_t *, R5900Context *ctx, PS2Runtime *) {
+inline void fast_dpfle(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    if (!comparableOperands(ctx)) {
+        g_originals[12](rdram, ctx, runtime);
+        return;
+    }
     SET_GPR_U64(ctx, 2, dpcmpExact(GPR_U64(ctx, 4), GPR_U64(ctx, 5)) <= 0 ? 1u : 0u);
     ctx->pc = GPR_U32(ctx, 31);
 }
 
-inline void fast_dpflt(uint8_t *, R5900Context *ctx, PS2Runtime *) {
+inline void fast_dpflt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    if (!comparableOperands(ctx)) {
+        g_originals[13](rdram, ctx, runtime);
+        return;
+    }
     SET_GPR_U64(ctx, 2, dpcmpExact(GPR_U64(ctx, 4), GPR_U64(ctx, 5)) < 0 ? 1u : 0u);
     ctx->pc = GPR_U32(ctx, 31);
 }
 
-inline void fast_dpfne(uint8_t *, R5900Context *ctx, PS2Runtime *) {
+inline void fast_dpfne(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    if (!comparableOperands(ctx)) {
+        g_originals[14](rdram, ctx, runtime);
+        return;
+    }
     SET_GPR_U64(ctx, 2, dpcmpExact(GPR_U64(ctx, 4), GPR_U64(ctx, 5)) != 0 ? 1u : 0u);
     ctx->pc = GPR_U32(ctx, 31);
 }
 
-inline void fast_dpfeq(uint8_t *, R5900Context *ctx, PS2Runtime *) {
+inline void fast_dpfeq(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    if (!comparableOperands(ctx)) {
+        g_originals[15](rdram, ctx, runtime);
+        return;
+    }
     SET_GPR_U64(ctx, 2, dpcmpExact(GPR_U64(ctx, 4), GPR_U64(ctx, 5)) == 0 ? 1u : 0u);
     ctx->pc = GPR_U32(ctx, 31);
 }
@@ -245,3 +334,5 @@ inline bool installFastSoftFloat(PS2Runtime &runtime) {
 }
 
 } // namespace dq8
+
+#pragma float_control(pop)
