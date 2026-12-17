@@ -15,6 +15,7 @@ using gfx::ControllerSelection;
 using gfx::PadInput;
 using gfx::SdlGpuAspect;
 using gfx::SdlGpuFilter;
+using gfx::SdlGpuSmooth2d;
 
 template <typename T>
 struct Named {
@@ -26,6 +27,9 @@ constexpr Named<SdlGpuAspect> kAspects[] = {
     {SdlGpuAspect::Native, "native"}, {SdlGpuAspect::Stretch, "stretch"}};
 constexpr Named<SdlGpuFilter> kFilters[] = {
     {SdlGpuFilter::Sharp, "sharp"}, {SdlGpuFilter::Smooth, "smooth"}, {SdlGpuFilter::Nearest, "nearest"}};
+constexpr Named<SdlGpuSmooth2d> kSmooth2dModes[] = {
+    {SdlGpuSmooth2d::Off, "off"}, {SdlGpuSmooth2d::Bicubic, "bicubic"}, {SdlGpuSmooth2d::BicubicSharp, "sharp"},
+    {SdlGpuSmooth2d::Mmpx, "mmpx"}, {SdlGpuSmooth2d::ScaleFx, "scalefx"}};
 constexpr Named<SDL_GPUPresentMode> kPresentModes[] = {
     {SDL_GPU_PRESENTMODE_VSYNC, "vsync"}, {SDL_GPU_PRESENTMODE_MAILBOX, "mailbox"},
     {SDL_GPU_PRESENTMODE_IMMEDIATE, "immediate"}};
@@ -64,6 +68,16 @@ void parseBool(const std::string &text, bool &out) {
         out = false;
 }
 
+// The names the menu writes, plus the older 0 (off) and 1 (on, now sharp).
+void parseSmooth2d(const std::string &text, SdlGpuSmooth2d &out) {
+    if (text == "0" || text == "false" || text == "no")
+        out = SdlGpuSmooth2d::Off;
+    else if (text == "1" || text == "true" || text == "yes")
+        out = SdlGpuSmooth2d::BicubicSharp;
+    else
+        parseNamed(kSmooth2dModes, text, out);
+}
+
 template <typename T>
 void parseNumber(const std::string &text, T &out, T low, T high) {
     char *end = nullptr;
@@ -98,6 +112,9 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "filter") parseNamed(kFilters, value, s.display.filter);
         else if (key == "integer_scale") parseBool(value, s.display.integerScale);
         else if (key == "remove_line_blend") parseBool(value, s.display.removeLineBlend);
+        else if (key == "area_downscale") parseBool(value, s.display.areaDownscale);
+        else if (key == "smooth_2d") parseSmooth2d(value, s.display.smooth2d);
+        else if (key == "enhance_video") parseBool(value, s.display.enhanceVideo);
         else if (key == "present") parseNamed(kPresentModes, value, s.display.presentMode);
     } else if (section == "sound") {
         if (key == "volume") parseNumber(value, s.volume, 0, 100);
@@ -147,6 +164,9 @@ std::string serializeSettings(const Settings &s) {
         << "\nfilter = " << nameOf(kFilters, s.display.filter)
         << "\ninteger_scale = " << flag(s.display.integerScale)
         << "\nremove_line_blend = " << flag(s.display.removeLineBlend)
+        << "\narea_downscale = " << flag(s.display.areaDownscale)
+        << "\nsmooth_2d = " << nameOf(kSmooth2dModes, s.display.smooth2d)
+        << "\nenhance_video = " << flag(s.display.enhanceVideo)
         << "\npresent = " << nameOf(kPresentModes, s.display.presentMode) << "\n\n"
         << "[sound]\nvolume = " << s.volume << "\nmuted = " << flag(s.muted)
         << "\nmute_in_background = " << flag(s.muteInBackground) << "\n\n"

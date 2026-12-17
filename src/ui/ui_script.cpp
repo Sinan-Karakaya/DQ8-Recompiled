@@ -95,7 +95,7 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
                                                           gfx::SdlGpuFilter::Nearest};
     SettingsPage page{};
     // Settings the script changes are saved as the menu's own changes are.
-    static constexpr const char *kSaved[] = {"aspect", "filter", "integer", "scale", "fps", "speed"};
+    static constexpr const char *kSaved[] = {"aspect", "filter", "integer", "supersample", "smooth2d", "videoenhance", "scale", "fps", "speed"};
     if (std::find(std::begin(kSaved), std::end(kSaved), command) != std::end(kSaved))
         markDirty();
     if (command == "menu") {
@@ -123,6 +123,21 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "integer") {
         m_settings.display.integerScale = on;
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "supersample") {
+        m_settings.display.areaDownscale = on;
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "smooth2d") {
+        static constexpr const char *kSmooth2dModes[] = {"off", "bicubic", "sharp", "mmpx", "scalefx"};
+        static constexpr gfx::SdlGpuSmooth2d kSmooth2dValues[] = {
+            gfx::SdlGpuSmooth2d::Off, gfx::SdlGpuSmooth2d::Bicubic, gfx::SdlGpuSmooth2d::BicubicSharp,
+            gfx::SdlGpuSmooth2d::Mmpx, gfx::SdlGpuSmooth2d::ScaleFx};
+        // "on" and any other word mean sharp, as the old on/off switch did.
+        if (!pick(first, kSmooth2dModes, kSmooth2dValues, m_settings.display.smooth2d))
+            m_settings.display.smooth2d = gfx::SdlGpuSmooth2d::BicubicSharp;
+        m_backend.setDisplayOptions(m_settings.display);
+    } else if (command == "videoenhance") {
+        m_settings.display.enhanceVideo = on;
         m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "scale") {
         requestScale(static_cast<uint32_t>(std::clamp(std::atoi(first.c_str()), 1, 8)));

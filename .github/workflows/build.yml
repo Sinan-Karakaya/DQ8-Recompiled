@@ -53,11 +53,11 @@ jobs:
           cmake -S tools/gsdump -B build/ci-gs -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug -DDQ8_GFX_ENABLE_SDLGPU=OFF
           cmake --build build/ci-gs --parallel 2 \
-            --target dq8-gs-threaded-tests dq8-gs-transfer-tests
+            --target dq8-gs-threaded-tests dq8-gs-transfer-tests dq8-gs-2d-tests
 
       - name: Run CPU graphics tests
         if: github.event.repository.private
-        run: ctest --test-dir build/ci-gs -R '^(gs-threaded|gs-transfer)$' --no-tests=error --timeout 60 --output-on-failure
+        run: ctest --test-dir build/ci-gs -R '^(gs-threaded|gs-transfer|gs-2d)$' --no-tests=error --timeout 60 --output-on-failure
 
   build:
     name: Runtime / ${{ matrix.name }}
@@ -138,7 +138,7 @@ jobs:
             -DPS2X_VU_AOT_COMPILE_JOBS=${{ matrix.aot-jobs }}
           cmake --build build/ci-runtime --target ps2_recomp dq8 dq8-fiber-native \
             dq8-kernel-tests dq8-ee-pacing-tests dq8-vu-tests dq8-vu-math-tests \
-            dq8-vu-bounds-tests dq8-memory-tests dq8-render-cadence-tests dq8-sound-tests
+            dq8-memory-tests dq8-render-cadence-tests dq8-sound-tests
           if [[ "$RUNNER_OS" == Linux ]]; then
             cmake --build build/ci-runtime --target dq8-fiber-ucontext
           fi
@@ -229,7 +229,8 @@ jobs:
             -DDQ8_GFX_ENABLE_SDLGPU=ON
           cmake --build build/ci-gpu --target dq8-gsreplay dq8-gs-trace-replay \
             dq8-gs-threaded-tests dq8-gs-transfer-tests dq8-sdlgpu-input-tests \
-            dq8-sdlgpu-raster-tests dq8-movie-upload-tests dq8-ui-tests dq8-ui-preview
+            dq8-sdlgpu-raster-tests dq8-movie-upload-tests dq8-resample-tests \
+            dq8-ui-tests dq8-ui-preview dq8-gs-2d-tests dq8-video-enhance-tests dq8-scalefx-tests
 
       - name: Run graphics tests
         run: |
@@ -270,7 +271,7 @@ jobs:
           if report.exists():
               cases = {t.attrib['name']: t for t in ET.parse(report).iter('testcase')}
               lines = []
-              for name in ('sdlgpu-input', 'sdlgpu-raster', 'movie-upload'):
+              for name in ('sdlgpu-input', 'sdlgpu-raster', 'movie-upload', 'resample', 'video-enhance', 'scalefx'):
                   case = cases.get(name)
                   if case is None:
                       status = 'not run'

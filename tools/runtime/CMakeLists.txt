@@ -42,6 +42,7 @@ if(TARGET ps2_runtime)
         "${PS2X}/ps2xTest/src/test_function_table.cpp"
         "${PS2X}/ps2xTest/src/ps2_runtime_kernel_tests.cpp"
         "${PS2X}/ps2xTest/src/ps2_runtime_io_tests.cpp"
+        "${PS2X}/ps2xTest/src/ps2_cd_drive_tests.cpp"
         "${PS2X}/ps2xTest/src/ps2_sif_rpc_tests.cpp"
         "${PS2X}/ps2xTest/src/ps2_runtime_interrupt_tests.cpp")
     target_include_directories(dq8-kernel-tests PRIVATE
@@ -81,15 +82,6 @@ if(TARGET ps2_runtime)
     add_test(NAME vu-math COMMAND dq8-vu-math-tests)
     set_tests_properties(vu-math PROPERTIES TIMEOUT 60)
 
-    add_executable(dq8-vu-bounds-tests vu_bounds_main.cpp
-        "${DQ8_ROOT}/src/runtime/vu_bounds.cpp"
-        "${PS2X}/ps2xTest/src/test_function_table.cpp")
-    target_include_directories(dq8-vu-bounds-tests PRIVATE
-        "${PS2X}/ps2xTest/include" "${DQ8_ROOT}/src/runtime")
-    target_link_libraries(dq8-vu-bounds-tests PRIVATE ps2_runtime dq8_host_simd)
-    add_test(NAME vu-bounds COMMAND dq8-vu-bounds-tests)
-    set_tests_properties(vu-bounds PROPERTIES TIMEOUT 60)
-
     add_executable(dq8-vu-replay
         vu_replay.cpp "${PS2X}/ps2xTest/src/test_function_table.cpp")
     target_link_libraries(dq8-vu-replay PRIVATE ps2_runtime dq8_host_simd)
@@ -110,4 +102,16 @@ if(TARGET ps2_runtime)
     target_link_libraries(dq8-sound-tests PRIVATE ps2_iop)
     add_test(NAME sound COMMAND dq8-sound-tests)
     set_tests_properties(sound PROPERTIES TIMEOUT 60)
+
+    if(MSVC)
+        foreach(rt_test_target IN ITEMS
+                dq8-render-cadence-tests
+                dq8-kernel-tests
+                dq8-ee-pacing-tests
+                dq8-vu-tests
+                dq8-vu-math-tests
+                dq8-memory-tests)
+            target_link_options(${rt_test_target} PRIVATE "/STACK:8388608")
+        endforeach()
+    endif()
 endif()

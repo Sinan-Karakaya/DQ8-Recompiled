@@ -7,6 +7,19 @@
 #include <cstdlib>
 #include <cstring>
 
+namespace GSMem {
+void WriteRunCT16(u8 *data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                  const u8 *src, u32 count);
+void WriteRunCT16S(u8 *data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                   const u8 *src, u32 count);
+void WriteRunP8(u8 *data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                const u8 *src, u32 count);
+void WriteRunP8H(u8 *data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                 const u8 *src, u32 count);
+void WriteRunP4(u8 *data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                const u8 *src, u32 count);
+} // namespace GSMem
+
 namespace dq8::gfx {
 
 namespace {
@@ -210,6 +223,13 @@ void GsTransferEngine::upload(const uint8_t *data, uint32_t sizeBytes) {
             m_state.totalPixels = 0u;
             return;
         }
+        if (count == 1u) {
+            if (++m_state.x >= dsax + rrw) {
+                m_state.x = dsax;
+                ++m_state.y;
+            }
+            return;
+        }
         m_state.x = dsax + (m_state.copiedPixels % rrw);
         m_state.y = dsay + (m_state.copiedPixels / rrw);
     };
@@ -237,6 +257,52 @@ void GsTransferEngine::upload(const uint8_t *data, uint32_t sizeBytes) {
                                    data + offset, available);
             }
             offset += available * 4u;
+            wrote = true;
+            advance(available);
+        }
+    } else if ((dpsm == GS_PSM_CT16 || dpsm == GS_PSM_CT16S) && m_partialPixelBytes == 0u &&
+               sizeBytes >= 2u) {
+        const uint32_t remaining = m_state.totalPixels - m_state.copiedPixels;
+        const uint32_t available = std::min<uint32_t>(sizeBytes / 2u, remaining);
+        if (available != 0u) {
+            const uint32_t rowEnd = dsax + rrw;
+            if (dpsm == GS_PSM_CT16) {
+                GSMem::WriteRunCT16(m_vram.data(), dbp, dbw, dsax, rowEnd, m_state.x, m_state.y,
+                                    data + offset, available);
+            } else {
+                GSMem::WriteRunCT16S(m_vram.data(), dbp, dbw, dsax, rowEnd, m_state.x, m_state.y,
+                                     data + offset, available);
+            }
+            offset += available * 2u;
+            wrote = true;
+            advance(available);
+        }
+    } else if ((dpsm == GS_PSM_T8 || dpsm == GS_PSM_T8H) && m_partialPixelBytes == 0u &&
+               sizeBytes >= 1u) {
+        const uint32_t remaining = m_state.totalPixels - m_state.copiedPixels;
+        const uint32_t available = std::min<uint32_t>(sizeBytes, remaining);
+        if (available != 0u) {
+            const uint32_t rowEnd = dsax + rrw;
+            if (dpsm == GS_PSM_T8) {
+                GSMem::WriteRunP8(m_vram.data(), dbp, dbw, dsax, rowEnd, m_state.x, m_state.y,
+                                  data + offset, available);
+            } else {
+                GSMem::WriteRunP8H(m_vram.data(), dbp, dbw, dsax, rowEnd, m_state.x, m_state.y,
+                                   data + offset, available);
+            }
+            offset += available;
+            wrote = true;
+            advance(available);
+        }
+    } else if (dpsm == GS_PSM_T4 && m_partialPixelBytes == 0u &&
+               (m_state.copiedPixels & 1u) == 0u && sizeBytes >= 1u) {
+        const uint32_t remaining = m_state.totalPixels - m_state.copiedPixels;
+        const uint64_t maxPixelsFromBytes = uint64_t(sizeBytes) * 2ull;
+        const uint32_t available = static_cast<uint32_t>(std::min<uint64_t>(maxPixelsFromBytes, remaining));
+        if (available != 0u) {
+            GSMem::WriteRunP4(m_vram.data(), dbp, dbw, dsax, dsax + rrw, m_state.x, m_state.y,
+                              data + offset, available);
+            offset += (available + 1u) / 2u;
             wrote = true;
             advance(available);
         }

@@ -18,8 +18,10 @@ struct Settings {
     int windowHeight = 0;
 
     // Picture
-    // The game drops the line blend; the renderer's default keeps it for the tools.
-    gfx::SdlGpuDisplayOptions display{.removeLineBlend = true};
+    // The game drops the line blend and turns supersampling on; the renderer's default
+    // keeps the blend and leaves supersampling off for the tools.
+    gfx::SdlGpuDisplayOptions display{.removeLineBlend = true, .areaDownscale = true,
+                                      .smooth2d = gfx::SdlGpuSmooth2d::BicubicSharp, .enhanceVideo = true};
     uint32_t resolutionScale = 1u;
 
     // Sound

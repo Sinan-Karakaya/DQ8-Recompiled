@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <future>
 #include <cstdlib>
 #include <cstring>
@@ -1398,7 +1399,7 @@ bool feedbackTailRowCase(Harness &harness) {
             harness.submit(copy);
             harness.gpu->Flush();
             if (harness.gpu->stats().feedbackCopies != 1 ||
-                harness.gpu->stats().colorResolves != (gpuTail ? 1u : 0u)) {
+                harness.gpu->stats().colorResolves != ((gpuTail && psm != GS_PSM_CT32) ? 1u : 0u)) {
                 std::fprintf(stderr, "FAIL: feedback tail should upload padding without reading back the source\n");
                 return false;
             }
@@ -1476,7 +1477,7 @@ bool feedbackRightColumnCase(Harness &harness) {
             harness.gpu->Flush();
             const auto stats = harness.gpu->stats();
             if (stats.feedbackCopies != (extraColumn ? 0u : 1u) ||
-                stats.colorResolves != uint32_t(gpuTail) + uint32_t(extraColumn)) {
+                stats.colorResolves != (extraColumn ? (uint32_t(gpuTail) + 1u) : 0u)) {
                 std::fprintf(stderr, "FAIL: one-column feedback must copy GPU rows and settle only its tail "
                                      "(gpuTail=%u extra=%u copies=%llu resolves=%llu)\n",
                              gpuTail, extraColumn, static_cast<unsigned long long>(stats.feedbackCopies),
@@ -1854,7 +1855,7 @@ bool paddedLiveTargetCase(Harness &harness) {
         auto stats = harness.gpu->stats();
         if (reportBackendError(harness, "padded live target") || stats.feedbackCopies != 3u ||
             stats.texturesFromLiveTargets != 3u || stats.textureFeedbackHazards != 0u ||
-            stats.colorResolves != uint32_t(gpuTail)) {
+            stats.colorResolves != 0u) {
             std::fprintf(stderr, "FAIL: padded live targets must snapshot without resolving the source\n");
             return false;
         }
@@ -1956,6 +1957,1284 @@ bool undersizedLiveTargetCase(Harness &harness) {
     return true;
 }
 
+// -----------------------------------------------------------------------
+// Smooth 2D sprites. Palette textures from local memory, drawn at 4x and
+// read back through Present (SnapshotVram is 1x). The option is set with
+// setDisplayOptions and read by the draw path as an atomic.
+// -----------------------------------------------------------------------
+
+constexpr uint32_t kSmoothTextureBlock = 200u << 5u;
+constexpr uint32_t kSmoothClutBlock = 232u << 5u;
+constexpr uint32_t kSmoothTargetPage = 96u;
+constexpr uint32_t kSmoothScale = 4u;
+constexpr uint32_t kSmoothFrameWidth = kSurfaceWidth;
+constexpr uint32_t kSmoothFrameHeight = kSurfaceHeight;
+
+// Palette index i is entry (i & 15, i >> 4) of a 16x16 CT32 block: the CSM1
+// layout with no offset, which is what the texture cache reads back.
+void writePaletteTexture(Harness &harness, const std::vector<uint32_t> &palette,
+                         uint32_t width, uint32_t height,
+                         const std::function<uint32_t(uint32_t, uint32_t)> &indexAt) {
+    dq8::gfx::GsVram writer;
+    writer.attach(harness.gpuVram.data(), kVramBytes);
+    for (uint32_t i = 0u; i < 256u; ++i)
+        writer.write(GS_PSM_CT32, kSmoothClutBlock, 1u, i & 15u, i >> 4u,
+                     i < palette.size() ? palette[i] : 0u);
+    for (uint32_t y = 0u; y < height; ++y)
+        for (uint32_t x = 0u; x < width; ++x)
+            writer.write(GS_PSM_T8, kSmoothTextureBlock, 1u, x, y, indexAt(x, y));
+}
+
+GSDrawState paletteState(uint32_t width, uint32_t height) {
+    GSDrawState state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.context.tex0.tbp0 = kSmoothTextureBlock;
+    state.context.tex0.tbw = 1u;
+    state.context.tex0.psm = GS_PSM_T8;
+    state.context.tex0.cbp = kSmoothClutBlock;
+    state.context.tex0.cpsm = GS_PSM_CT32;
+    state.context.tex0.csm = 0u;
+    state.context.tex0.tfx = 1u;
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = width;
+    state.textureHeight = height;
+    return state;
+}
+
+// A sprite from screen (x0,y0) to (x1,y1) reading texels (0,0) to (u1,v1).
+GSPrimitiveBatch texelSprite(const GSDrawState &state, float x0, float y0,
+                             float x1, float y1, float u1, float v1) {
+    GSPrimitiveBatch batch = spriteBatch(state, x0, y0, x1, y1, rgba(0x80u, 0x80u, 0x80u, 0x80u));
+    batch.vertices[0].u = 0u;
+    batch.vertices[0].v = 0u;
+    batch.vertices[1].u = static_cast<uint16_t>(u1 * 16.0f);
+    batch.vertices[1].v = static_cast<uint16_t>(v1 * 16.0f);
+    return batch;
+}
+
+// Shows the frame page through circuit 1 at its native size, read as `psm`.
+PresentationFrame presentFrame(Harness &harness, uint32_t psm = GS_PSM_CT32) {
+    GSPresentationRequest request{};
+    request.pmode = 1u;
+    request.dispfb1 = uint64_t(kFramePage) | (uint64_t(kFrameWidthBlocks) << 9u) |
+                      (uint64_t(psm) << 15u);
+    request.display1 = (uint64_t(kSmoothFrameWidth - 1u) << 32u) |
+                       (uint64_t(kSmoothFrameHeight - 1u) << 44u);
+    return harness.gpu->Present(request);
+}
+
+uint32_t hostPixel(const PresentationFrame &frame, uint32_t x, uint32_t y) {
+    const size_t pitch = frame.rowPitchBytes != 0u ? frame.rowPitchBytes : size_t(frame.width) * 4u;
+    uint32_t pixel = 0u;
+    std::memcpy(&pixel, frame.pixels.data() + size_t(y) * pitch + size_t(x) * 4u, 4u);
+    return pixel;
+}
+
+uint32_t channel(uint32_t pixel, uint32_t shift) {
+    return (pixel >> shift) & 0xffu;
+}
+
+// Runs one scene at `scale` with the 2D filter on or off, then presents it as
+// `psm`. The scene picks the framebuffer format; `psm` must match it.
+PresentationFrame renderSmoothAs(Harness &harness, dq8::gfx::SdlGpuSmooth2d mode, uint32_t scale, uint32_t psm,
+                                 const std::function<void(Harness &)> &scene) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.smooth2d = mode;
+    harness.gpu->setDisplayOptions(options);
+    harness.gpu->setResolutionScale(scale);
+    harness.begin();
+    scene(harness);
+    PresentationFrame frame = presentFrame(harness, psm);
+    harness.gpu->setResolutionScale(1u);
+    return frame;
+}
+
+PresentationFrame renderSmooth(Harness &harness, dq8::gfx::SdlGpuSmooth2d mode,
+                               const std::function<void(Harness &)> &scene) {
+    return renderSmoothAs(harness, mode, kSmoothScale, GS_PSM_CT32, scene);
+}
+
+// Sets smooth2d back to off when a case ends, whatever the case left it at.
+struct SmoothOffOnExit {
+    explicit SmoothOffOnExit(Harness &h) : harness(h) {}
+    ~SmoothOffOnExit() {
+        dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+        options.smooth2d = dq8::gfx::SdlGpuSmooth2d::Off;
+        harness.gpu->setDisplayOptions(options);
+    }
+    Harness &harness;
+};
+
+bool smoothBackendOk(Harness &harness, const char *caseName, const PresentationFrame &frame) {
+    if (reportBackendError(harness, caseName) || !frame.HasHostPixels()) {
+        std::fprintf(stderr, "FAIL: %s: no host pixels\n", caseName);
+        return false;
+    }
+    return true;
+}
+
+// A sharp edge in the texels: 22 white texels and one red, sprite 22 px wide
+// reading U 0..23. The GS never reaches the red texel, so no pixel may be red.
+bool smoothSharpEdgeCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> palette(256u, 0u);
+    palette[1] = rgba(255u, 255u, 255u, 255u);
+    palette[2] = rgba(255u, 0u, 0u, 255u);
+    palette[3] = rgba(0u, 0u, 0u, 255u);
+    const auto indexAt = [](uint32_t x, uint32_t) -> uint32_t {
+        return x < 22u ? 1u : (x == 22u ? 2u : 3u);
+    };
+    const auto scene = [&](Harness &h) {
+        writePaletteTexture(h, palette, 32u, 32u, indexAt);
+        h.gpu->Submit(texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 22.0f, 16.0f, 23.0f, 16.0f));
+    };
+    const auto reddish = [](const PresentationFrame &frame) {
+        uint32_t count = 0u;
+        for (uint32_t y = 0u; y < 16u * kSmoothScale; ++y)
+            for (uint32_t x = 0u; x < 22u * kSmoothScale; ++x) {
+                const uint32_t pixel = hostPixel(frame, x, y);
+                if (int(channel(pixel, 0)) - int(channel(pixel, 8)) > 32) ++count;
+            }
+        return count;
+    };
+    const PresentationFrame off = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Off, scene);
+    if (!smoothBackendOk(harness, "smooth sharp edge (off)", off)) return false;
+    const PresentationFrame on = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Bicubic, scene);
+    if (!smoothBackendOk(harness, "smooth sharp edge (on)", on)) return false;
+    std::printf("smooth sharp edge: reddish pixels off=%u on=%u\n", reddish(off), reddish(on));
+    if (reddish(on) != 0u) {
+        std::fprintf(stderr, "FAIL: smooth sharp edge: %u reddish pixels with the 2D filter on\n",
+                     reddish(on));
+        return false;
+    }
+    return true;
+}
+
+// A black/white border between texels 9 and 10, 1:1 sprite. Host x=39 is in
+// texel 9 and x=40 in texel 10 at 4x.
+bool smoothBorderCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> palette(256u, 0u);
+    palette[1] = rgba(0u, 0u, 0u, 255u);
+    palette[2] = rgba(255u, 255u, 255u, 255u);
+    const auto indexAt = [](uint32_t x, uint32_t) -> uint32_t { return x < 10u ? 1u : 2u; };
+    const auto scene = [&](Harness &h) {
+        writePaletteTexture(h, palette, 32u, 32u, indexAt);
+        h.gpu->Submit(texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    const uint32_t row = 34u;
+    const PresentationFrame off = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Off, scene);
+    if (!smoothBackendOk(harness, "smooth border (off)", off)) return false;
+    const PresentationFrame on = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Bicubic, scene);
+    if (!smoothBackendOk(harness, "smooth border (on)", on)) return false;
+    const uint32_t offLeft = channel(hostPixel(off, 39u, row), 0u);
+    const uint32_t offRight = channel(hostPixel(off, 40u, row), 0u);
+    const uint32_t onLeft = channel(hostPixel(on, 39u, row), 0u);
+    const uint32_t onRight = channel(hostPixel(on, 40u, row), 0u);
+    std::printf("smooth border R: off x39=%u x40=%u, on x39=%u x40=%u\n",
+                offLeft, offRight, onLeft, onRight);
+    if (offLeft != 0u || offRight != 255u) {
+        std::fprintf(stderr, "FAIL: smooth border: point sampling should give 0 and 255\n");
+        return false;
+    }
+    if (!(40u < onLeft && onLeft < 128u && 128u < onRight && onRight < 215u)) {
+        std::fprintf(stderr, "FAIL: smooth border: on gives x39=%u x40=%u\n", onLeft, onRight);
+        return false;
+    }
+    return true;
+}
+
+// A staircase of 2x2 white texel blocks along the diagonal on black, with a red
+// column at texel 16 just outside the 16 texels the sprite reads. MMPX only
+// draws texels from the sprite, so every output pixel must stay pure black or
+// white, no red may show, and the diagonal must change from point sampling.
+bool mmpxDiagonalCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> palette(256u, 0u);
+    palette[1] = rgba(255u, 255u, 255u, 255u);
+    palette[2] = rgba(255u, 0u, 0u, 255u);
+    palette[3] = rgba(0u, 0u, 0u, 255u);
+    const auto indexAt = [](uint32_t x, uint32_t y) -> uint32_t {
+        if (x >= 16u)
+            return 2u;
+        return (x / 2u == y / 2u) ? 1u : 3u;
+    };
+    const auto scene = [&](Harness &h) {
+        writePaletteTexture(h, palette, 32u, 32u, indexAt);
+        h.gpu->Submit(texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    const PresentationFrame off = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Off, scene);
+    if (!smoothBackendOk(harness, "mmpx diagonal (off)", off)) return false;
+    const PresentationFrame on = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Mmpx, scene);
+    if (!smoothBackendOk(harness, "mmpx diagonal (mmpx)", on)) return false;
+
+    const uint32_t size = 16u * kSmoothScale;
+    uint32_t changed = 0u;
+    uint32_t reddish = 0u;
+    bool paletteOnly = true;
+    for (uint32_t y = 0u; y < size; ++y)
+        for (uint32_t x = 0u; x < size; ++x) {
+            const uint32_t pixel = hostPixel(on, x, y);
+            const uint32_t r = channel(pixel, 0u);
+            const uint32_t g = channel(pixel, 8u);
+            const uint32_t b = channel(pixel, 16u);
+            if (!((r == 0u || r == 255u) && g == r && b == r)) paletteOnly = false;
+            if (int(r) - int(g) > 32) ++reddish;
+            if (pixel != hostPixel(off, x, y)) ++changed;
+        }
+    std::printf("mmpx diagonal: changed=%u reddish=%u palette-only=%d\n", changed, reddish,
+                paletteOnly ? 1 : 0);
+    if (reddish != 0u) {
+        std::fprintf(stderr, "FAIL: mmpx diagonal: %u reddish pixels outside the sprite\n", reddish);
+        return false;
+    }
+    if (!paletteOnly) {
+        std::fprintf(stderr, "FAIL: mmpx diagonal: output has colours that are not in the texels\n");
+        return false;
+    }
+    if (changed == 0u) {
+        std::fprintf(stderr, "FAIL: mmpx diagonal: MMPX output equals point sampling\n");
+        return false;
+    }
+    return true;
+}
+
+// A one-texel diagonal: texel (x,x) is white at alpha 128, every other texel is
+// white at alpha 0. Present forces the output opaque, so an alpha test (keep
+// alpha >= 64, the rest stays black) shows which texels MMPX drew. Host (20,18)
+// is the bottom-left quadrant of texel (5,4); the rule draws it from the diagonal
+// texel (5,5). Host (22,16) is the top-right quadrant, drawn from (5,4) itself,
+// which is transparent. Swapping K and L, a 180 degree quadrant turn, or ignoring
+// alpha in the comparison key each reverses one of the two.
+bool mmpxAlphaDiagonalCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    // Alpha test GEQUAL with reference 64 (the TEST register: ATE, ATST, AREF).
+    constexpr uint64_t kAlphaGEqual64 = 1ull | (5ull << 1u) | (64ull << 4u);
+    std::vector<uint32_t> palette(256u, 0u);
+    palette[1] = rgba(255u, 255u, 255u, 128u);
+    palette[2] = rgba(255u, 255u, 255u, 0u);
+    const auto indexAt = [](uint32_t x, uint32_t y) -> uint32_t { return x == y ? 1u : 2u; };
+    const auto scene = [&](Harness &h) {
+        writePaletteTexture(h, palette, 32u, 32u, indexAt);
+        GSPrimitiveBatch batch =
+            texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f);
+        batch.state.context.test = kDepthAlways | kAlphaGEqual64;
+        h.gpu->Submit(batch);
+    };
+    const PresentationFrame on = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Mmpx, scene);
+    if (!smoothBackendOk(harness, "mmpx alpha diagonal", on)) return false;
+    const uint32_t lit = channel(hostPixel(on, 20u, 18u), 0u);
+    const uint32_t dark = channel(hostPixel(on, 22u, 16u), 0u);
+    std::printf("mmpx alpha diagonal: host (20,18) r=%u, host (22,16) r=%u\n", lit, dark);
+    if (lit < 128u) {
+        std::fprintf(stderr, "FAIL: mmpx alpha diagonal: host (20,18) should be visible\n");
+        return false;
+    }
+    if (dark >= 128u) {
+        std::fprintf(stderr, "FAIL: mmpx alpha diagonal: host (22,16) should be transparent\n");
+        return false;
+    }
+    return true;
+}
+
+// The sprite reads texels 8..23 only. The texels outside that rectangle are white
+// in one frame and black in the other, the two colours the inside uses. MMPX must
+// not read them: a neighbour outside the rectangle has to be ignored, so the two
+// frames match pixel for pixel. Red and blue outside would not test this, since
+// no rule compares them with an inside colour.
+bool mmpxRectCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> palette(256u, 0u);
+    palette[1] = rgba(255u, 255u, 255u, 255u);
+    palette[3] = rgba(0u, 0u, 0u, 255u);
+    const auto renderWithFill = [&](uint32_t outside) {
+        const auto indexAt = [outside](uint32_t x, uint32_t y) -> uint32_t {
+            const bool inside = x >= 8u && x < 24u && y >= 8u && y < 24u;
+            if (!inside)
+                return outside;
+            return ((x + y) & 3u) < 2u ? 1u : 3u;
+        };
+        const auto scene = [&](Harness &h) {
+            writePaletteTexture(h, palette, 32u, 32u, indexAt);
+            GSPrimitiveBatch batch =
+                texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 16.0f, 16.0f, 24.0f, 24.0f);
+            batch.vertices[0].u = static_cast<uint16_t>(8u * 16u);
+            batch.vertices[0].v = static_cast<uint16_t>(8u * 16u);
+            h.gpu->Submit(batch);
+        };
+        return renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Mmpx, scene);
+    };
+    const PresentationFrame white = renderWithFill(1u);
+    if (!smoothBackendOk(harness, "mmpx rect (white fill)", white)) return false;
+    const PresentationFrame black = renderWithFill(3u);
+    if (!smoothBackendOk(harness, "mmpx rect (black fill)", black)) return false;
+
+    uint32_t differ = 0u;
+    for (uint32_t y = 0u; y < 16u * kSmoothScale; ++y)
+        for (uint32_t x = 0u; x < 16u * kSmoothScale; ++x)
+            if (hostPixel(white, x, y) != hostPixel(black, x, y)) ++differ;
+    std::printf("mmpx rect: pixels differing between white and black outside=%u\n", differ);
+    if (differ != 0u) {
+        std::fprintf(stderr,
+                     "FAIL: mmpx rect: %u pixels change with the texels outside the sprite\n",
+                     differ);
+        return false;
+    }
+    return true;
+}
+
+// A plain 8x8 white square on black, drawn 1:1. There is no diagonal to fill and
+// no corner MMPX rounds here, so its output must equal point sampling exactly.
+bool mmpxSquareCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> palette(256u, 0u);
+    palette[1] = rgba(255u, 255u, 255u, 255u);
+    palette[3] = rgba(0u, 0u, 0u, 255u);
+    const auto indexAt = [](uint32_t x, uint32_t y) -> uint32_t {
+        return (x >= 4u && x < 12u && y >= 4u && y < 12u) ? 1u : 3u;
+    };
+    const auto scene = [&](Harness &h) {
+        writePaletteTexture(h, palette, 32u, 32u, indexAt);
+        h.gpu->Submit(texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    const PresentationFrame off = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Off, scene);
+    if (!smoothBackendOk(harness, "mmpx square (off)", off)) return false;
+    const PresentationFrame on = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Mmpx, scene);
+    if (!smoothBackendOk(harness, "mmpx square (mmpx)", on)) return false;
+
+    uint32_t differ = 0u;
+    for (uint32_t y = 0u; y < 16u * kSmoothScale; ++y)
+        for (uint32_t x = 0u; x < 16u * kSmoothScale; ++x)
+            if (hostPixel(on, x, y) != hostPixel(off, x, y)) ++differ;
+    std::printf("mmpx square: pixels differing from off=%u\n", differ);
+    if (differ != 0u) {
+        std::fprintf(stderr, "FAIL: mmpx square: MMPX differs from off in %u pixels\n", differ);
+        return false;
+    }
+    return true;
+}
+
+// The sprite reads texels 8..23 of a striped square ringed by red texels, which
+// it never reads. Clamping the filter to that square keeps every red texel out
+// of the sprite (12 reddish pixels at 4x without the clamp). The stripes are
+// (x-y) mod 5 < 3: 45-degree edges, the only edges ScaleFX changes, so the edge
+// must differ from point sampling. The two corners of a 45-degree edge hold the
+// same colour when the period is a power of two, so a transposed decode grid
+// gave the same output; with period 5 they differ, and the pinned 6x pixels
+// catch the transposition.
+bool scaleFxDiagonalCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> palette(256u, 0u);
+    palette[1] = rgba(255u, 255u, 255u, 255u);
+    palette[2] = rgba(255u, 0u, 0u, 255u);
+    palette[3] = rgba(0u, 0u, 0u, 255u);
+    const auto indexAt = [](uint32_t x, uint32_t y) -> uint32_t {
+        const bool inside = x >= 8u && x < 24u && y >= 8u && y < 24u;
+        if (!inside)
+            return 2u;
+        return ((x + 4u * y) % 5u) < 3u ? 1u : 3u;
+    };
+    const auto scene = [&](Harness &h) {
+        writePaletteTexture(h, palette, 32u, 32u, indexAt);
+        GSPrimitiveBatch batch =
+            texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 16.0f, 16.0f, 24.0f, 24.0f);
+        batch.vertices[0].u = static_cast<uint16_t>(8u * 16u);
+        batch.vertices[0].v = static_cast<uint16_t>(8u * 16u);
+        h.gpu->Submit(batch);
+    };
+    const PresentationFrame off = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Off, scene);
+    if (!smoothBackendOk(harness, "scalefx diagonal (off)", off)) return false;
+    const PresentationFrame on = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::ScaleFx, scene);
+    if (!smoothBackendOk(harness, "scalefx diagonal (scalefx)", on)) return false;
+
+    const uint32_t size = 16u * kSmoothScale;
+    uint32_t changed = 0u;
+    uint32_t reddish = 0u;
+    for (uint32_t y = 0u; y < size; ++y)
+        for (uint32_t x = 0u; x < size; ++x) {
+            const uint32_t pixel = hostPixel(on, x, y);
+            if (int(channel(pixel, 0u)) - int(channel(pixel, 8u)) > 32) ++reddish;
+            if (pixel != hostPixel(off, x, y)) ++changed;
+        }
+    std::printf("scalefx diagonal: changed=%u reddish=%u\n", changed, reddish);
+    if (reddish != 0u) {
+        std::fprintf(stderr, "FAIL: scalefx diagonal: %u reddish pixels outside the sprite\n", reddish);
+        return false;
+    }
+    if (changed == 0u) {
+        std::fprintf(stderr, "FAIL: scalefx diagonal: ScaleFX output equals point sampling\n");
+        return false;
+    }
+
+    // Pinned 6x pixels, taken from this build: each is pure white or pure black
+    // (the palette colours), and each differs from the output of a transposed
+    // decode grid.
+    const PresentationFrame on6 = renderSmoothAs(harness, dq8::gfx::SdlGpuSmooth2d::ScaleFx, 6u,
+                                                 GS_PSM_CT32, scene);
+    struct Pin {
+        uint32_t x;
+        uint32_t y;
+        bool white;
+    };
+    const Pin pins[] = {{22u, 0u, false},  {31u, 16u, true}, {55u, 28u, false}, {85u, 40u, true},
+                        {19u, 53u, false}, {61u, 65u, false}, {47u, 76u, true}, {17u, 85u, false}};
+    for (const Pin &pin : pins) {
+        const uint32_t pixel = hostPixel(on6, pin.x, pin.y);
+        const uint32_t want = pin.white ? 255u : 0u;
+        if (channel(pixel, 0u) != want || channel(pixel, 8u) != want || channel(pixel, 16u) != want) {
+            std::fprintf(stderr,
+                         "FAIL: scalefx diagonal: 6x pixel (%u,%u) is %02x%02x%02x, expected %s\n",
+                         pin.x, pin.y, channel(pixel, 16u), channel(pixel, 8u), channel(pixel, 0u),
+                         pin.white ? "white" : "black");
+            return false;
+        }
+    }
+    return true;
+}
+
+// A white glyph on transparent texels. The filter must give partial alpha at
+// the edge, and no visible pixel may be darkened.
+// Host writes through the transfer path. That is what invalidates the texture
+// cache (the direct VRAM writes of writePaletteTexture are only seen by a build).
+void transferPalette(Harness &harness, const std::vector<uint32_t> &palette) {
+    GSTransferCommand command{};
+    command.direction = 0u;
+    command.bitbltbuf.dbp = kSmoothClutBlock;
+    command.bitbltbuf.dbw = 1u;
+    command.bitbltbuf.dpsm = GS_PSM_CT32;
+    command.trxreg.rrw = command.trxreg.rrh = 16u;
+    harness.gpu->BeginTransfer(command);
+    for (uint32_t offset = 0u; offset < 1024u;) {
+        const uint32_t count = std::min(71u, 1024u - offset);
+        harness.gpu->UploadImage(reinterpret_cast<const uint8_t *>(palette.data()) + offset, count);
+        offset += count;
+    }
+}
+
+// Writes a width x height rectangle of 8-bit indices at the texture's origin, in a
+// texture `blocksWide` 64-texel blocks across.
+void transferTexels(Harness &harness, uint32_t blocksWide, uint32_t width, uint32_t height,
+                    const std::function<uint32_t(uint32_t, uint32_t)> &indexAt) {
+    GSTransferCommand command{};
+    command.direction = 0u;
+    command.bitbltbuf.dbp = kSmoothTextureBlock;
+    command.bitbltbuf.dbw = static_cast<uint8_t>(blocksWide);
+    command.bitbltbuf.dpsm = GS_PSM_T8;
+    command.trxreg.rrw = static_cast<uint16_t>(width);
+    command.trxreg.rrh = static_cast<uint16_t>(height);
+    std::vector<uint8_t> payload(static_cast<size_t>(width) * height);
+    for (uint32_t y = 0u; y < height; ++y)
+        for (uint32_t x = 0u; x < width; ++x)
+            payload[static_cast<size_t>(y) * width + x] = static_cast<uint8_t>(indexAt(x, y));
+    harness.gpu->BeginTransfer(command);
+    for (size_t offset = 0u; offset < payload.size();) {
+        const size_t count = std::min<size_t>(71u, payload.size() - offset);
+        harness.gpu->UploadImage(payload.data() + offset, static_cast<uint32_t>(count));
+        offset += count;
+    }
+}
+
+// The ScaleFX output of one sprite must follow the texture: the palette and the
+// texels are changed by host writes after the sprite was drawn, without a
+// Reset, and the next draw has to show the change. Without the serial moving,
+// ScaleFX keeps the result of the old texels and the frame does not change.
+bool scaleFxSerialCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> paletteA(256u, 0u);
+    paletteA[1] = rgba(255u, 255u, 255u, 255u);
+    paletteA[3] = rgba(0u, 0u, 0u, 255u);
+    std::vector<uint32_t> paletteB(256u, 0u);
+    paletteB[1] = rgba(0u, 160u, 255u, 255u);
+    paletteB[3] = rgba(255u, 200u, 0u, 255u);
+    const auto stripes = [](uint32_t x, uint32_t y) -> uint32_t {
+        return ((x + 4u * y) % 5u) < 3u ? 1u : 3u;
+    };
+    const auto bars = [](uint32_t x, uint32_t) -> uint32_t { return (x & 4u) ? 1u : 3u; };
+    // 256x128 texels, four blocks across: two page cells across and two down. A
+    // write inside one cell dirties only that cell, so it is a partial update.
+    constexpr uint32_t kBlocksWide = 4u;
+    GSDrawState state = paletteState(256u, 128u);
+    state.context.tex0.tbw = kBlocksWide;
+    const auto scene = [&](Harness &h) {
+        h.gpu->Submit(texelSprite(state, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.smooth2d = dq8::gfx::SdlGpuSmooth2d::ScaleFx;
+    harness.gpu->setDisplayOptions(options);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    transferPalette(harness, paletteA);
+    transferTexels(harness, kBlocksWide, 256u, 128u, stripes);
+    scene(harness);
+    const PresentationFrame first = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (first)", first)) return false;
+
+    // Palette and texels change, then a draw in the same frame: a whole update.
+    transferPalette(harness, paletteB);
+    transferTexels(harness, kBlocksWide, 64u, 32u, bars);
+    scene(harness);
+    const PresentationFrame second = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (changed)", second)) return false;
+
+    // The next frame, with nothing written: the output stays as it was.
+    scene(harness);
+    const PresentationFrame third = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (unchanged)", third)) return false;
+
+    // Back to the first contents: the output must be the first frame again.
+    transferPalette(harness, paletteA);
+    transferTexels(harness, kBlocksWide, 64u, 32u, stripes);
+    scene(harness);
+    const PresentationFrame fourth = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (restored)", fourth)) return false;
+
+    // Eight texels at the corner change with the palette as it is: a partial
+    // update, which must still move the serial.
+    transferTexels(harness, kBlocksWide, 8u, 8u, bars);
+    scene(harness);
+    const PresentationFrame fifth = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (partial)", fifth)) return false;
+    scene(harness);
+    const PresentationFrame sixth = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (partial unchanged)", sixth)) return false;
+    transferTexels(harness, kBlocksWide, 8u, 8u, stripes);
+    scene(harness);
+    const PresentationFrame seventh = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (partial restored)", seventh)) return false;
+
+    // (b) A whole write of bars, then a partial write of stripes over 128x64. The
+    // tile hashes of the whole write must be known, or the partial write is taken
+    // for unchanged and the output keeps the bars.
+    transferTexels(harness, kBlocksWide, 256u, 128u, bars);
+    scene(harness);
+    const PresentationFrame barsWhole = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (bars whole)", barsWhole)) return false;
+    transferTexels(harness, kBlocksWide, 128u, 64u, stripes);
+    scene(harness);
+    const PresentationFrame stripesPartial = presentFrame(harness, GS_PSM_CT32);
+    if (!smoothBackendOk(harness, "scalefx serial (stripes partial)", stripesPartial)) return false;
+
+    // (c) A-B-A-B-A on the whole texture: the repeats are served by the hash cache
+    // and must show the same contents as the first pass.
+    const auto wholeStripes = [&] {
+        transferTexels(harness, kBlocksWide, 256u, 128u, stripes);
+        scene(harness);
+        return presentFrame(harness, GS_PSM_CT32);
+    };
+    const auto wholeBars = [&] {
+        transferTexels(harness, kBlocksWide, 256u, 128u, bars);
+        scene(harness);
+        return presentFrame(harness, GS_PSM_CT32);
+    };
+    const PresentationFrame cycleA1 = wholeStripes();
+    const PresentationFrame cycleB1 = wholeBars();
+    const PresentationFrame cycleA2 = wholeStripes();
+    const PresentationFrame cycleB2 = wholeBars();
+    const PresentationFrame cycleA3 = wholeStripes();
+    if (!smoothBackendOk(harness, "scalefx serial (cycle A3)", cycleA3)) return false;
+    if (!smoothBackendOk(harness, "scalefx serial (cycle B2)", cycleB2)) return false;
+
+    // (a) Alpha alone differs. Index 1 is black at alpha 0, index 2 the same black
+    // at alpha 0x80. The 2x2 write changes the alpha of texels (1,0) and (1,1) only:
+    // in the old hashBytes those two changes cancelled and the tile hash did not move.
+    std::vector<uint32_t> paletteC(256u, 0u);
+    paletteC[1] = rgba(0u, 0u, 0u, 0u);
+    paletteC[2] = rgba(0u, 0u, 0u, 0x80u);
+    const auto allOne = [](uint32_t, uint32_t) -> uint32_t { return 1u; };
+    const auto alphaCorner = [](uint32_t x, uint32_t) -> uint32_t { return x == 1u ? 2u : 1u; };
+    // Sum of the alpha of texels 0..3 square, read from the 1x snapshot of a 4x draw as
+    // smoothGlyphCase does: Present forces the frame opaque, so it cannot show alpha.
+    // No harness.begin() here: it clears the VRAM the texels were written to.
+    const auto cornerAlpha = [&]() {
+        scene(harness);
+        harness.finish();
+        harness.gpu->setResolutionScale(1u);
+        uint32_t sum = 0u;
+        for (uint32_t y = 0u; y < 4u; ++y)
+            for (uint32_t x = 0u; x < 4u; ++x)
+                sum += channel(harness.gpuPixel(x, y), 24u);
+        harness.gpu->setResolutionScale(kSmoothScale);
+        return sum;
+    };
+    transferPalette(harness, paletteC);
+    transferTexels(harness, kBlocksWide, 16u, 16u, allOne);
+    const uint32_t alphaBefore = cornerAlpha();
+    transferTexels(harness, kBlocksWide, 2u, 2u, alphaCorner);
+    const uint32_t alphaAfter = cornerAlpha();
+
+    // (d) An identical partial rewrite does not start a new ScaleFX result; a real
+    // change does.
+    const uint64_t rendersBefore = harness.gpu->stats().scaleFxRenders;
+    transferTexels(harness, kBlocksWide, 2u, 2u, alphaCorner);
+    const uint32_t alphaIdentical = cornerAlpha();
+    const uint64_t rendersAfterIdentical = harness.gpu->stats().scaleFxRenders;
+    transferTexels(harness, kBlocksWide, 2u, 2u, allOne);
+    const uint32_t alphaReverted = cornerAlpha();
+    const uint64_t rendersAfterChange = harness.gpu->stats().scaleFxRenders;
+    harness.gpu->setResolutionScale(1u);
+
+    const uint32_t size = 16u * kSmoothScale;
+    const auto differing = [&](const PresentationFrame &a, const PresentationFrame &b) {
+        uint32_t count = 0u;
+        for (uint32_t y = 0u; y < size; ++y)
+            for (uint32_t x = 0u; x < size; ++x)
+                if (hostPixel(a, x, y) != hostPixel(b, x, y)) ++count;
+        return count;
+    };
+    const uint32_t changed = differing(first, second);
+    const uint32_t stable = differing(second, third);
+    const uint32_t restored = differing(first, fourth);
+    const uint32_t partialChanged = differing(fourth, fifth);
+    const uint32_t partialStable = differing(fifth, sixth);
+    const uint32_t partialRestored = differing(fourth, seventh);
+    std::printf("scalefx serial: changed=%u stable=%u restored=%u partial=%u partial-stable=%u "
+                "partial-restored=%u\n",
+                changed, stable, restored, partialChanged, partialStable, partialRestored);
+    if (changed == 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: writes to the palette and texels did not reach the output\n");
+        return false;
+    }
+    if (stable != 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: %u pixels changed with no writes\n", stable);
+        return false;
+    }
+    if (restored != 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: %u pixels differ from the first frame after the writes were undone\n",
+                     restored);
+        return false;
+    }
+    if (partialChanged == 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: a partial texel write did not reach the output\n");
+        return false;
+    }
+    if (partialStable != 0u || partialRestored != 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: partial update: %u pixels unstable, %u not restored\n",
+                     partialStable, partialRestored);
+        return false;
+    }
+
+    const uint32_t stripesOverBars = differing(barsWhole, stripesPartial);
+    const uint32_t cycleStripes = differing(cycleA1, cycleA3);
+    const uint32_t cycleBars = differing(cycleB1, cycleB2);
+    const uint32_t cycleChanged = differing(cycleA1, cycleB1);
+    // Alpha sums of the corner: 1 when they differ from the expected sum, else 0.
+    const uint32_t alphaChanged = alphaAfter != alphaBefore ? 1u : 0u;
+    const uint32_t identicalChanged = alphaIdentical != alphaAfter ? 1u : 0u;
+    const uint32_t revertedChanged = alphaReverted != alphaBefore ? 1u : 0u;
+    const uint64_t identicalRenders = rendersAfterIdentical - rendersBefore;
+    const uint64_t changeRenders = rendersAfterChange - rendersAfterIdentical;
+    std::printf("scalefx serial: stripes-over-bars=%u cycle-changed=%u cycle-stable=%u/%u "
+                "alpha sums before=%u after=%u identical=%u reverted=%u renders identical=%llu change=%llu\n",
+                stripesOverBars, cycleChanged, cycleStripes, cycleBars, alphaBefore, alphaAfter,
+                alphaIdentical, alphaReverted, static_cast<unsigned long long>(identicalRenders),
+                static_cast<unsigned long long>(changeRenders));
+    if (stripesOverBars == 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: a partial write over a whole write did not reach the output\n");
+        return false;
+    }
+    if (cycleChanged == 0u || cycleStripes != 0u || cycleBars != 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: A-B-A-B-A cycle: changed=%u stripes=%u bars=%u\n",
+                     cycleChanged, cycleStripes, cycleBars);
+        return false;
+    }
+    if (alphaChanged == 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: an alpha-only partial write did not reach the output\n");
+        return false;
+    }
+    if (identicalChanged != 0u || revertedChanged != 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: identical rewrite changed the output (%u), or revert mismatched (%u)\n",
+                     identicalChanged, revertedChanged);
+        return false;
+    }
+    if (identicalRenders != 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: an identical partial rewrite started %llu ScaleFX results\n",
+                     static_cast<unsigned long long>(identicalRenders));
+        return false;
+    }
+    if (changeRenders == 0u) {
+        std::fprintf(stderr, "FAIL: scalefx serial: a real change started no ScaleFX result\n");
+        return false;
+    }
+    return true;
+}
+
+bool smoothGlyphCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> palette(256u, 0u);
+    palette[1] = rgba(255u, 255u, 255u, 255u);
+    const auto indexAt = [](uint32_t x, uint32_t y) -> uint32_t {
+        return (x >= 4u && x < 12u && y >= 4u && y < 12u) ? 1u : 0u;
+    };
+    const auto scene = [&](Harness &h) {
+        writePaletteTexture(h, palette, 32u, 32u, indexAt);
+        h.gpu->Submit(texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    // Present forces the output alpha opaque, so the glyph's alpha is read from
+    // the 1x VRAM snapshot taken after the 4x draw. The resolve keeps the halo
+    // the filter puts around the glyph: partial alpha with white rgb.
+    const auto snapshotCensus = [&](dq8::gfx::SdlGpuSmooth2d mode, uint32_t &partial, uint32_t &darkened) {
+        dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+        options.smooth2d = mode;
+        harness.gpu->setDisplayOptions(options);
+        harness.gpu->setResolutionScale(kSmoothScale);
+        harness.begin();
+        scene(harness);
+        harness.finish();
+        harness.gpu->setResolutionScale(1u);
+        if (reportBackendError(harness, "smooth glyph snapshot"))
+            return false;
+        partial = 0u;
+        darkened = 0u;
+        for (uint32_t y = 0u; y < 16u; ++y)
+            for (uint32_t x = 0u; x < 16u; ++x) {
+                const uint32_t pixel = harness.gpuPixel(x, y);
+                const uint32_t a = channel(pixel, 24u);
+                if (a > 0u && a < 255u) ++partial;
+                if (a > 0u && std::min({channel(pixel, 0u), channel(pixel, 8u), channel(pixel, 16u)}) < 253u)
+                    ++darkened;
+            }
+        return true;
+    };
+    uint32_t offPartial = 0u, offDarkened = 0u, onPartial = 0u, onDarkened = 0u;
+    if (!snapshotCensus(dq8::gfx::SdlGpuSmooth2d::Off, offPartial, offDarkened) ||
+        !snapshotCensus(dq8::gfx::SdlGpuSmooth2d::Bicubic, onPartial, onDarkened)) {
+        std::fprintf(stderr, "FAIL: smooth glyph: snapshot failed\n");
+        return false;
+    }
+    std::printf("smooth glyph: off partial=%u darkened=%u, on partial=%u darkened=%u\n",
+                offPartial, offDarkened, onPartial, onDarkened);
+    if (onPartial == 0u) {
+        std::fprintf(stderr, "FAIL: smooth glyph: no partial alpha with the filter on\n");
+        return false;
+    }
+    if (onDarkened != 0u) {
+        std::fprintf(stderr, "FAIL: smooth glyph: %u visible pixels darkened\n", onDarkened);
+        return false;
+    }
+    return true;
+}
+
+// With the filter off every 4x4 host block of a texel is uniform.
+bool smoothPointGridCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    std::vector<uint32_t> palette(256u, 0u);
+    for (uint32_t i = 0u; i < 16u; ++i)
+        palette[i] = rgba(static_cast<uint8_t>(i * 16u), static_cast<uint8_t>(255u - i * 16u),
+                          static_cast<uint8_t>(i * 37u), 255u);
+    const auto indexAt = [](uint32_t x, uint32_t y) -> uint32_t { return (x * 5u + y * 3u) & 15u; };
+    const auto scene = [&](Harness &h) {
+        writePaletteTexture(h, palette, 16u, 16u, indexAt);
+        h.gpu->Submit(texelSprite(paletteState(16u, 16u), 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    const auto nonUniformBlocks = [](const PresentationFrame &frame) {
+        uint32_t count = 0u;
+        for (uint32_t by = 0u; by < 16u; ++by)
+            for (uint32_t bx = 0u; bx < 16u; ++bx) {
+                const uint32_t first = hostPixel(frame, bx * 4u, by * 4u);
+                for (uint32_t y = 0u; y < 4u; ++y)
+                    for (uint32_t x = 0u; x < 4u; ++x)
+                        if (hostPixel(frame, bx * 4u + x, by * 4u + y) != first) {
+                            ++count;
+                            x = y = 4u;
+                        }
+            }
+        return count;
+    };
+    const PresentationFrame off = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Off, scene);
+    if (!smoothBackendOk(harness, "smooth point grid (off)", off)) return false;
+    const PresentationFrame on = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Bicubic, scene);
+    if (!smoothBackendOk(harness, "smooth point grid (on)", on)) return false;
+    std::printf("smooth point grid: non-uniform blocks off=%u on=%u\n",
+                nonUniformBlocks(off), nonUniformBlocks(on));
+    if (nonUniformBlocks(off) != 0u) {
+        std::fprintf(stderr, "FAIL: smooth point grid: filter off must keep 4x4 blocks uniform\n");
+        return false;
+    }
+    return true;
+}
+
+// Sprites the filter must leave alone: one reading a render target, one
+// reading a CT32 texture, and one with the linear filter. Each frame is the
+// same with the option on and off.
+bool smoothUnchangedCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    const auto renderTargetScene = [](Harness &h) {
+        GSDrawState target = baseState();
+        target.context.frame.fbp = kSmoothTargetPage;
+        for (uint32_t cy = 0u; cy < 8u; ++cy)
+            for (uint32_t cx = 0u; cx < 8u; ++cx)
+                h.gpu->Submit(spriteBatch(target, cx * 4.0f, cy * 4.0f, cx * 4.0f + 4.0f, cy * 4.0f + 4.0f,
+                                          rgba(static_cast<uint8_t>(cx * 32u), static_cast<uint8_t>(cy * 32u),
+                                               static_cast<uint8_t>((cx ^ cy) * 16u), 255u)));
+        GSDrawState reader = baseState();
+        reader.prim.tme = true;
+        reader.prim.fst = true;
+        reader.context.tex0.tbp0 = kSmoothTargetPage << 5u;
+        reader.context.tex0.tbw = 2u;
+        reader.context.tex0.psm = GS_PSM_CT32;
+        reader.context.tex0.tfx = 1u;
+        reader.context.tex0.tcc = 1u;
+        reader.textureWidth = 32u;
+        reader.textureHeight = 32u;
+        h.gpu->Submit(texelSprite(reader, 0.0f, 0.0f, 32.0f, 32.0f, 32.0f, 32.0f));
+    };
+    const auto directScene = [](Harness &h) {
+        dq8::gfx::GsVram writer;
+        writer.attach(h.gpuVram.data(), kVramBytes);
+        for (uint32_t y = 0u; y < 16u; ++y)
+            for (uint32_t x = 0u; x < 16u; ++x)
+                writer.write(GS_PSM_CT32, kSmoothTextureBlock, 1u, x, y,
+                             rgba(static_cast<uint8_t>(x * 16u), static_cast<uint8_t>(255u - y * 16u),
+                                  static_cast<uint8_t>(x * y * 3u), 255u));
+        GSDrawState direct = baseState();
+        direct.prim.tme = true;
+        direct.prim.fst = true;
+        direct.context.tex0.tbp0 = kSmoothTextureBlock;
+        direct.context.tex0.tbw = 1u;
+        direct.context.tex0.psm = GS_PSM_CT32;
+        direct.context.tex0.tfx = 1u;
+        direct.context.tex0.tcc = 1u;
+        direct.textureWidth = 16u;
+        direct.textureHeight = 16u;
+        h.gpu->Submit(texelSprite(direct, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    const auto linearScene = [](Harness &h) {
+        std::vector<uint32_t> palette(256u, 0u);
+        for (uint32_t i = 0u; i < 16u; ++i)
+            palette[i] = rgba(static_cast<uint8_t>(i * 16u), 128u, 255u - static_cast<uint8_t>(i * 16u), 255u);
+        writePaletteTexture(h, palette, 16u, 16u,
+                            [](uint32_t x, uint32_t y) -> uint32_t { return (x * 5u + y * 3u) & 15u; });
+        GSDrawState linear = paletteState(16u, 16u);
+        linear.linearFilter = true;
+        h.gpu->Submit(texelSprite(linear, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    const struct {
+        const char *name;
+        std::function<void(Harness &)> scene;
+    } scenes[] = {
+        {"render target", renderTargetScene},
+        {"CT32 texture", directScene},
+        {"linear filter", linearScene},
+    };
+    for (const auto &entry : scenes) {
+        const PresentationFrame off = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Off, entry.scene);
+        if (!smoothBackendOk(harness, entry.name, off)) return false;
+        const PresentationFrame on = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Bicubic, entry.scene);
+        if (!smoothBackendOk(harness, entry.name, on)) return false;
+        bool drawn = false;
+        for (size_t i = 0u; i < off.pixels.size() && !drawn; ++i) drawn = off.pixels[i] != 0u;
+        if (!drawn || off.pixels != on.pixels) {
+            std::fprintf(stderr, "FAIL: smooth filter changed %s (drawn=%d)\n", entry.name, int(drawn));
+            return false;
+        }
+    }
+    return true;
+}
+
+// A 32x32 texture in which every texel differs from its neighbours, so a
+// filter that touches texel edges changes the picture.
+void writeSharpTexture(Harness &harness) {
+    std::vector<uint32_t> palette(256u, 0u);
+    for (uint32_t i = 0u; i < 16u; ++i)
+        palette[i] = rgba(static_cast<uint8_t>(i * 83u), static_cast<uint8_t>(255u - i * 16u),
+                          static_cast<uint8_t>(i * 47u), 255u);
+    writePaletteTexture(harness, palette, 32u, 32u,
+                        [](uint32_t x, uint32_t y) -> uint32_t { return (x * 5u + y * 3u) & 15u; });
+}
+
+// A 22 px sprite reading U 0..23 must draw the same as U 0..22 with the filter
+// on: the GS reads one texel per pixel either way.
+bool smoothSpanCase(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    const auto sprite = [](float u1) {
+        return [u1](Harness &h) {
+            writeSharpTexture(h);
+            h.gpu->Submit(texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 22.0f, 16.0f, u1, 16.0f));
+        };
+    };
+    const PresentationFrame exact = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Bicubic, sprite(22.0f));
+    if (!smoothBackendOk(harness, "smooth span U22", exact)) return false;
+    const PresentationFrame extra = renderSmooth(harness, dq8::gfx::SdlGpuSmooth2d::Bicubic, sprite(23.0f));
+    if (!smoothBackendOk(harness, "smooth span U23", extra)) return false;
+    bool drawn = false;
+    for (size_t i = 0u; i < exact.pixels.size() && !drawn; ++i) drawn = exact.pixels[i] != 0u;
+    std::printf("smooth span 22 px: drawn=%d identical=%d\n", int(drawn),
+                int(exact.pixels == extra.pixels));
+    if (!drawn || exact.pixels != extra.pixels) {
+        std::fprintf(stderr, "FAIL: smooth span: U 0..23 differs from U 0..22 on a 22 px sprite\n");
+        return false;
+    }
+    return true;
+}
+
+// The frame with the filter on must equal the frame with it off, and the scene
+// must draw something so an empty frame cannot pass.
+bool smoothSameWithFilter(Harness &harness, const char *caseName, uint32_t scale, uint32_t psm,
+                          const std::function<void(Harness &)> &scene) {
+    const PresentationFrame off = renderSmoothAs(harness, dq8::gfx::SdlGpuSmooth2d::Off, scale, psm, scene);
+    if (!smoothBackendOk(harness, caseName, off)) return false;
+    const PresentationFrame on = renderSmoothAs(harness, dq8::gfx::SdlGpuSmooth2d::Bicubic, scale, psm, scene);
+    if (!smoothBackendOk(harness, caseName, on)) return false;
+    bool drawn = false;
+    for (size_t i = 0u; i < off.pixels.size() && !drawn; ++i) drawn = off.pixels[i] != 0u;
+    std::printf("smooth %s: drawn=%d identical=%d\n", caseName, int(drawn),
+                int(off.pixels == on.pixels));
+    if (!drawn || off.pixels != on.pixels) {
+        std::fprintf(stderr, "FAIL: smooth %s: filter on differs from off (drawn=%d)\n",
+                     caseName, int(drawn));
+        return false;
+    }
+    return true;
+}
+
+// Sprites the filter must not touch: a depth test other than ALWAYS, REGION_CLAMP
+// wrap, a 1x sprite with ratio 0.75, and a CT16 framebuffer. Each scene is a
+// sharp texture, so the filter would change the picture if it were applied.
+bool smoothSameWithFilterCases(Harness &harness) {
+    SmoothOffOnExit restoreOff(harness);
+    // Depth buffer clears to 0 and the sprite is at Z=1, so GEQUAL passes.
+    const auto depthScene = [](Harness &h) {
+        writeSharpTexture(h);
+        GSDrawState state = paletteState(32u, 32u);
+        state.context.test = kDepthGEqual;
+        h.gpu->Submit(texelSprite(state, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    // REGION_CLAMP (WMS/WMT = 2) on both axes, region covering the whole texture.
+    const auto regionScene = [](Harness &h) {
+        writeSharpTexture(h);
+        GSDrawState state = paletteState(32u, 32u);
+        state.context.clamp = 2ull | (2ull << 2u) | (31ull << 14u) | (31ull << 34u);
+        h.gpu->Submit(texelSprite(state, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    // 16 px reading 12 texels: ratio 0.75, at scale 1.
+    const auto ratioScene = [](Harness &h) {
+        writeSharpTexture(h);
+        h.gpu->Submit(texelSprite(paletteState(32u, 32u), 0.0f, 0.0f, 16.0f, 16.0f, 12.0f, 12.0f));
+    };
+    const auto ct16Scene = [](Harness &h) {
+        writeSharpTexture(h);
+        GSDrawState state = paletteState(32u, 32u);
+        state.context.frame = {kFramePage, kFrameWidthBlocks, GS_PSM_CT16, 0u};
+        h.gpu->Submit(texelSprite(state, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f, 16.0f));
+    };
+    return smoothSameWithFilter(harness, "depth GEQUAL", kSmoothScale, GS_PSM_CT32, depthScene) &&
+           smoothSameWithFilter(harness, "region clamp", kSmoothScale, GS_PSM_CT32, regionScene) &&
+           smoothSameWithFilter(harness, "ratio 0.75 at 1x", 1u, GS_PSM_CT32, ratioScene) &&
+           smoothSameWithFilter(harness, "CT16 target", kSmoothScale, GS_PSM_CT16, ct16Scene);
+}
+
+// Video: a 256x256 frame sent as 256 blocks of 16x16 CT32 at page 128, with a
+// black/white step at x = 128, drawn 1:1 by a sprite into page 64.
+constexpr uint32_t kVideoBlock = 128u << 5u;
+constexpr uint32_t kVideoPages = 4u;  // dbw in pages: 256 pixels wide
+constexpr uint32_t kVideoSize = 256u;
+constexpr uint32_t kVideoTargetPage = 64u;
+
+GSDrawState videoState() {
+    GSDrawState state = baseState();
+    state.context.frame = {kVideoTargetPage, kVideoPages, GS_PSM_CT32, 0u};
+    state.context.scissor = {0u, static_cast<uint16_t>(kVideoSize - 1u), 0u,
+                             static_cast<uint16_t>(kVideoSize - 1u)};
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.context.tex0.tbp0 = kVideoBlock;
+    state.context.tex0.tbw = kVideoPages;
+    state.context.tex0.psm = GS_PSM_CT32;
+    state.context.tex0.tfx = 1u;
+    state.context.tex0.tcc = 1u;
+    state.textureWidth = static_cast<uint16_t>(kVideoSize);
+    state.textureHeight = static_cast<uint16_t>(kVideoSize);
+    return state;
+}
+
+uint32_t videoStep(uint32_t x, uint32_t) {
+    return x < 128u ? rgba(0u, 0u, 0u, 255u) : rgba(255u, 255u, 255u, 255u);
+}
+
+// blocks: the frame as 256 transfers of 16x16 blocks, the way a movie sends it.
+// Otherwise one transfer of the whole frame.
+using VideoPixelFn = uint32_t (*)(uint32_t, uint32_t);
+
+void uploadVideo(Harness &harness, bool blocks, VideoPixelFn pixelAt = videoStep) {
+    if (!blocks) {
+        GSTransferCommand command{};
+        command.direction = 0u;
+        command.bitbltbuf.dbp = kVideoBlock;
+        command.bitbltbuf.dbw = static_cast<uint8_t>(kVideoPages);
+        command.bitbltbuf.dpsm = GS_PSM_CT32;
+        command.trxreg.rrw = static_cast<uint16_t>(kVideoSize);
+        command.trxreg.rrh = static_cast<uint16_t>(kVideoSize);
+        harness.gpu->BeginTransfer(command);
+        std::vector<uint8_t> payload(size_t(kVideoSize) * kVideoSize * 4u);
+        for (uint32_t y = 0u; y < kVideoSize; ++y)
+            for (uint32_t x = 0u; x < kVideoSize; ++x) {
+                const uint32_t pixel = pixelAt(x, y);
+                std::memcpy(payload.data() + (size_t(y) * kVideoSize + x) * 4u, &pixel, 4u);
+            }
+        harness.gpu->UploadImage(payload.data(), static_cast<uint32_t>(payload.size()));
+        return;
+    }
+    for (uint32_t by = 0u; by < kVideoSize / 16u; ++by)
+        for (uint32_t bx = 0u; bx < kVideoSize / 16u; ++bx) {
+            GSTransferCommand command{};
+            command.direction = 0u;
+            command.bitbltbuf.dbp = kVideoBlock;
+            command.bitbltbuf.dbw = static_cast<uint8_t>(kVideoPages);
+            command.bitbltbuf.dpsm = GS_PSM_CT32;
+            command.trxreg.rrw = 16u;
+            command.trxreg.rrh = 16u;
+            command.trxpos.dsax = static_cast<uint16_t>(bx * 16u);
+            command.trxpos.dsay = static_cast<uint16_t>(by * 16u);
+            harness.gpu->BeginTransfer(command);
+            std::vector<uint8_t> payload(16u * 16u * 4u);
+            for (uint32_t y = 0u; y < 16u; ++y)
+                for (uint32_t x = 0u; x < 16u; ++x) {
+                    const uint32_t pixel = pixelAt(bx * 16u + x, by * 16u + y);
+                    std::memcpy(payload.data() + (y * 16u + x) * 4u, &pixel, 4u);
+                }
+            harness.gpu->UploadImage(payload.data(), static_cast<uint32_t>(payload.size()));
+        }
+}
+
+// Runs the video scene with the video option on or off, then presents page 64.
+// linear: the sprite is drawn with bilinear filtering instead of point sampling.
+PresentationFrame renderVideo(Harness &harness, bool enhance, bool blocks,
+                              VideoPixelFn pixelAt = videoStep, bool linear = false) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.enhanceVideo = enhance;
+    harness.gpu->setDisplayOptions(options);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    uploadVideo(harness, blocks, pixelAt);
+    GSDrawState state = videoState();
+    state.linearFilter = linear;
+    harness.gpu->Submit(texelSprite(state, 0.0f, 0.0f, 256.0f, 256.0f, 256.0f, 256.0f));
+    GSPresentationRequest request{};
+    request.pmode = 1u;
+    request.dispfb1 = uint64_t(kVideoTargetPage) | (uint64_t(kVideoPages) << 9u) |
+                      (uint64_t(GS_PSM_CT32) << 15u);
+    request.display1 = (uint64_t(kVideoSize - 1u) << 32u) | (uint64_t(kVideoSize - 1u) << 44u);
+    PresentationFrame frame = harness.gpu->Present(request);
+    harness.gpu->setResolutionScale(1u);
+    return frame;
+}
+
+// Pixels strictly between black and white, and pixels that are near white.
+void countLevels(const PresentationFrame &frame, uint32_t &middle, uint32_t &white) {
+    middle = 0u;
+    white = 0u;
+    for (uint32_t y = 0u; y < frame.height; ++y)
+        for (uint32_t x = 0u; x < frame.width; ++x) {
+            const uint32_t value = channel(hostPixel(frame, x, y), 0u);
+            if (value > 16u && value < 239u) ++middle;
+            if (value >= 239u) ++white;
+        }
+}
+
+struct VideoOffOnExit {
+    explicit VideoOffOnExit(Harness &h) : harness(h) {}
+    ~VideoOffOnExit() {
+        dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+        options.enhanceVideo = false;
+        harness.gpu->setDisplayOptions(options);
+    }
+    Harness &harness;
+};
+
+// A soft step: 100 left of the edge, 110 right of it. Bilinear filtering of the
+// raw texels moves the centre of texel 127 only a little, if at all; the
+// enhancer has to change it.
+uint32_t videoSoftStep(uint32_t x, uint32_t) {
+    return x < 128u ? rgba(100u, 100u, 100u, 255u) : rgba(110u, 110u, 110u, 255u);
+}
+
+uint32_t videoFlatA(uint32_t, uint32_t) {
+    return rgba(40u, 40u, 40u, 255u);
+}
+
+uint32_t videoFlatB(uint32_t, uint32_t) {
+    return rgba(200u, 200u, 200u, 255u);
+}
+
+// Pixel at the centre of texel (x, y) of the 256x256 frame, in a presentation
+// scaled by kSmoothScale.
+uint32_t texelCentre(const PresentationFrame &frame, uint32_t x, uint32_t y) {
+    const uint32_t k = frame.width / kVideoSize;
+    if (k == 0u || frame.height < kVideoSize * k)
+        return 0u;
+    return hostPixel(frame, x * k + k / 2u, y * k + k / 2u);
+}
+
+uint32_t countDiffering(const PresentationFrame &a, const PresentationFrame &b) {
+    uint32_t count = 0u;
+    if (a.width != b.width || a.height != b.height)
+        return UINT32_MAX;
+    for (uint32_t y = 0u; y < a.height; ++y)
+        for (uint32_t x = 0u; x < a.width; ++x)
+            if (hostPixel(a, x, y) != hostPixel(b, x, y)) ++count;
+    return count;
+}
+
+// Draws over the video's own pages, then samples them again. Those pages are no
+// longer a video frame, so the option must not change what they show.
+PresentationFrame renderOverVideo(Harness &harness, bool enhance) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.enhanceVideo = enhance;
+    harness.gpu->setDisplayOptions(options);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    uploadVideo(harness, true);
+    harness.gpu->Submit(texelSprite(videoState(), 0.0f, 0.0f, 256.0f, 256.0f, 256.0f, 256.0f));
+
+    // Two solid halves written into the video's pages as a render target.
+    GSDrawState solid = baseState();
+    solid.context.frame = {kVideoBlock >> 5u, kVideoPages, GS_PSM_CT32, 0u};
+    solid.context.scissor = videoState().context.scissor;
+    harness.gpu->Submit(spriteBatch(solid, 0.0f, 0.0f, 128.0f, 256.0f, rgba(60u, 60u, 60u, 255u)));
+    harness.gpu->Submit(spriteBatch(solid, 128.0f, 0.0f, 256.0f, 256.0f, rgba(200u, 200u, 200u, 255u)));
+    // Resolves the render target, so the pages are read back from local memory
+    // and the sample below reaches the texture cache.
+    harness.finish();
+
+    harness.gpu->Submit(texelSprite(videoState(), 0.0f, 0.0f, 256.0f, 256.0f, 256.0f, 256.0f));
+    GSPresentationRequest request{};
+    request.pmode = 1u;
+    request.dispfb1 = uint64_t(kVideoTargetPage) | (uint64_t(kVideoPages) << 9u) |
+                      (uint64_t(GS_PSM_CT32) << 15u);
+    request.display1 = (uint64_t(kVideoSize - 1u) << 32u) | (uint64_t(kVideoSize - 1u) << 44u);
+    PresentationFrame frame = harness.gpu->Present(request);
+    harness.gpu->setResolutionScale(1u);
+    return frame;
+}
+
+// Frame A is drawn on the left and frame B on the right, with no Present between.
+// Each sprite must read the frame that was uploaded when it was submitted.
+PresentationFrame renderTwoFrames(Harness &harness, bool enhance) {
+    dq8::gfx::SdlGpuDisplayOptions options = harness.gpu->displayOptions();
+    options.enhanceVideo = enhance;
+    harness.gpu->setDisplayOptions(options);
+    harness.gpu->setResolutionScale(kSmoothScale);
+    harness.begin();
+    const GSDrawState state = videoState();
+    uploadVideo(harness, true, videoFlatA);
+    harness.gpu->Submit(texelSprite(state, 0.0f, 0.0f, 128.0f, 256.0f, 128.0f, 256.0f));
+    uploadVideo(harness, true, videoFlatB);
+    GSPrimitiveBatch right = texelSprite(state, 128.0f, 0.0f, 256.0f, 256.0f, 256.0f, 256.0f);
+    right.vertices[0].u = static_cast<uint16_t>(128u * 16u);
+    harness.gpu->Submit(right);
+    GSPresentationRequest request{};
+    request.pmode = 1u;
+    request.dispfb1 = uint64_t(kVideoTargetPage) | (uint64_t(kVideoPages) << 9u) |
+                      (uint64_t(GS_PSM_CT32) << 15u);
+    request.display1 = (uint64_t(kVideoSize - 1u) << 32u) | (uint64_t(kVideoSize - 1u) << 44u);
+    PresentationFrame frame = harness.gpu->Present(request);
+    harness.gpu->setResolutionScale(1u);
+    return frame;
+}
+
+// With the option on, the block-sent frame's step gains intermediate values;
+// off, it stays point sampled. The same frame sent as one transfer is not video
+// and must draw exactly as it does with the option off.
+bool videoEnhanceCase(Harness &harness) {
+    VideoOffOnExit restoreOff(harness);
+    const PresentationFrame off = renderVideo(harness, false, true);
+    if (!smoothBackendOk(harness, "video enhance (off)", off)) return false;
+    const PresentationFrame on = renderVideo(harness, true, true);
+    if (!smoothBackendOk(harness, "video enhance (on)", on)) return false;
+    const PresentationFrame single = renderVideo(harness, true, false);
+    if (!smoothBackendOk(harness, "video enhance (one upload)", single)) return false;
+
+    uint32_t offMiddle = 0u, offWhite = 0u, onMiddle = 0u, onWhite = 0u;
+    countLevels(off, offMiddle, offWhite);
+    countLevels(on, onMiddle, onWhite);
+    const bool identical = single.pixels == off.pixels;
+    std::printf("video enhance: middle pixels off=%u on=%u, white off=%u, one upload identical=%d\n",
+                offMiddle, onMiddle, offWhite, int(identical));
+    if (offWhite == 0u) {
+        std::fprintf(stderr, "FAIL: video enhance: the frame drew nothing\n");
+        return false;
+    }
+    if (offMiddle != 0u) {
+        std::fprintf(stderr, "FAIL: video enhance: %u middle pixels with the option off\n", offMiddle);
+        return false;
+    }
+    if (onMiddle == 0u) {
+        std::fprintf(stderr, "FAIL: video enhance: no smoothing of the step with the option on\n");
+        return false;
+    }
+    if (!identical) {
+        std::fprintf(stderr, "FAIL: video enhance: one upload draws differently from the option-off frame\n");
+        return false;
+    }
+
+    // (a) The soft step: the centre of texel 127 must move with the enhancer on.
+    const PresentationFrame softOff = renderVideo(harness, false, true, videoSoftStep);
+    if (!smoothBackendOk(harness, "video enhance soft step (off)", softOff)) return false;
+    const PresentationFrame softOn = renderVideo(harness, true, true, videoSoftStep);
+    if (!smoothBackendOk(harness, "video enhance soft step (on)", softOn)) return false;
+    if (softOn.width != kVideoSize * kSmoothScale || softOff.width != softOn.width) {
+        std::fprintf(stderr, "FAIL: video enhance: presented width %u, expected %u\n",
+                     softOn.width, kVideoSize * kSmoothScale);
+        return false;
+    }
+    const uint32_t centreOff = channel(texelCentre(softOff, 127u, 128u), 0u);
+    const uint32_t centreOn = channel(texelCentre(softOn, 127u, 128u), 0u);
+    std::printf("video enhance: texel 127 centre off=%u on=%u\n", centreOff, centreOn);
+    if (centreOff != 100u) {
+        std::fprintf(stderr, "FAIL: video enhance: point-sampled centre of texel 127 is %u, expected 100\n",
+                     centreOff);
+        return false;
+    }
+    if (centreOn == centreOff) {
+        std::fprintf(stderr, "FAIL: video enhance: the centre of texel 127 did not change with the enhancer\n");
+        return false;
+    }
+
+    // (b) Two frames drawn with no Present between: each half shows its own frame.
+    const PresentationFrame twoOn = renderTwoFrames(harness, true);
+    if (!smoothBackendOk(harness, "video enhance two frames (on)", twoOn)) return false;
+    const uint32_t leftLevel = channel(texelCentre(twoOn, 10u, 128u), 0u);
+    const uint32_t rightLevel = channel(texelCentre(twoOn, 240u, 128u), 0u);
+    std::printf("video enhance: two frames left=%u right=%u (expected 40 and 200)\n",
+                leftLevel, rightLevel);
+    // The sprite's modulate rounds by a level or so; a stale frame is 160 away.
+    const auto near = [](uint32_t value, uint32_t expected) {
+        return value + 2u >= expected && value <= expected + 2u;
+    };
+    if (!near(leftLevel, 40u) || !near(rightLevel, 200u)) {
+        std::fprintf(stderr, "FAIL: video enhance: two frames drawn without Present show %u and %u, expected 40 and 200\n",
+                     leftLevel, rightLevel);
+        return false;
+    }
+
+    // (c) Draws over the video's pages: the option must not change the output.
+    const PresentationFrame overOff = renderOverVideo(harness, false);
+    if (!smoothBackendOk(harness, "video enhance over video (off)", overOff)) return false;
+    const PresentationFrame overOn = renderOverVideo(harness, true);
+    if (!smoothBackendOk(harness, "video enhance over video (on)", overOn)) return false;
+    const uint32_t overDiffering = countDiffering(overOff, overOn);
+    std::printf("video enhance: pixels differing after draws over the video: %u\n", overDiffering);
+    if (overDiffering != 0u) {
+        std::fprintf(stderr, "FAIL: video enhance: %u pixels differ after draws over the video pages\n",
+                     overDiffering);
+        return false;
+    }
+
+    // (d) A linear-filtered video sprite is enhanced too.
+    const PresentationFrame linearOff = renderVideo(harness, false, true, videoStep, true);
+    if (!smoothBackendOk(harness, "video enhance linear (off)", linearOff)) return false;
+    const PresentationFrame linearOn = renderVideo(harness, true, true, videoStep, true);
+    if (!smoothBackendOk(harness, "video enhance linear (on)", linearOn)) return false;
+    const uint32_t linearDiffering = countDiffering(linearOff, linearOn);
+    std::printf("video enhance: linear sprite pixels differing with the enhancer: %u\n", linearDiffering);
+    if (linearDiffering == 0u) {
+        std::fprintf(stderr, "FAIL: video enhance: the enhancer changed no pixel of a linear-filtered sprite\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1975,6 +3254,15 @@ int main() {
         !texturedSpriteCase(harness) ||
         !resolutionScaleCase(harness) || !transferThenDrawCase(harness) ||
         !dualCircuitGpuCompositionCase(harness) ||
+        !smoothSharpEdgeCase(harness) || !smoothBorderCase(harness) ||
+        !smoothGlyphCase(harness) || !mmpxAlphaDiagonalCase(harness) ||
+        !mmpxRectCase(harness) || !mmpxSquareCase(harness) ||
+        !mmpxDiagonalCase(harness) || !scaleFxDiagonalCase(harness) ||
+        !scaleFxSerialCase(harness) ||
+        !smoothPointGridCase(harness) ||
+        !smoothUnchangedCase(harness) ||
+        !smoothSpanCase(harness) || !smoothSameWithFilterCases(harness) ||
+        !videoEnhanceCase(harness) ||
         !preparedPresentationSlotsCase(harness) ||
         !preparedPresentationCancellationCase() ||
         !drawThenTransferPresentCase(harness) || !aliasedColorTargetsCase(harness) ||

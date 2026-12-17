@@ -41,6 +41,9 @@ void settingsRoundTrip() {
     settings.display.integerScale = true;
     settings.display.presentMode = SDL_GPU_PRESENTMODE_MAILBOX;
     settings.display.removeLineBlend = false; // the game's default is on
+    settings.display.areaDownscale = false;   // the game's default is on
+    settings.display.smooth2d = gfx::SdlGpuSmooth2d::Bicubic; // the game's default is sharp
+    settings.display.enhanceVideo = false;    // the game's default is on
     settings.resolutionScale = 3u;
     settings.volume = 42;
     settings.muted = true;
@@ -78,6 +81,28 @@ void settingsRoundTrip() {
     require(parsed.pad.slots(gfx::PadInput::Cross, true)[1] == gfx::PadBinding::key(SDL_SCANCODE_EQUALS),
             "an '=' key binding keeps its value");
     require(!parsed.pad.slots(gfx::PadInput::Square, true)[1].bound(), "a cleared slot stays cleared");
+}
+
+// Every mode is written by name and read back; the older 0 and 1 still read as off and sharp.
+void smooth2dModes() {
+    const gfx::SdlGpuSmooth2d modes[] = {gfx::SdlGpuSmooth2d::Off, gfx::SdlGpuSmooth2d::Bicubic,
+                                         gfx::SdlGpuSmooth2d::BicubicSharp, gfx::SdlGpuSmooth2d::Mmpx,
+                                         gfx::SdlGpuSmooth2d::ScaleFx};
+    for (const gfx::SdlGpuSmooth2d mode : modes) {
+        ui::Settings settings;
+        settings.display.smooth2d = mode;
+        const std::string text = ui::serializeSettings(settings);
+        ui::Settings parsed;
+        ui::parseSettings(text, parsed);
+        require(parsed.display.smooth2d == mode, "smooth_2d survives a round trip: " + text);
+    }
+    ui::Settings legacy;
+    ui::parseSettings("[display]\nsmooth_2d = 0\n", legacy);
+    require(legacy.display.smooth2d == gfx::SdlGpuSmooth2d::Off, "smooth_2d = 0 reads as off");
+    ui::parseSettings("[display]\nsmooth_2d = 1\n", legacy);
+    require(legacy.display.smooth2d == gfx::SdlGpuSmooth2d::BicubicSharp, "smooth_2d = 1 reads as sharp");
+    ui::parseSettings("[display]\nsmooth_2d = mmpx\n", legacy);
+    require(legacy.display.smooth2d == gfx::SdlGpuSmooth2d::Mmpx, "smooth_2d = mmpx reads as mmpx");
 }
 
 void malformedSettings() {
@@ -199,6 +224,7 @@ void displayFits() {
 
 int main() try {
     settingsRoundTrip();
+    smooth2dModes();
     malformedSettings();
     saveOverExisting();
     defaultBindingsRoundTrip();

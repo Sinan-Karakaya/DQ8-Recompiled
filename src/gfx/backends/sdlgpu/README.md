@@ -18,3 +18,18 @@ See the [graphics guide](https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki/G
 for synchronization rules and limitations, and the
 [testing guide](https://github.com/Sinan-Karakaya/DQ8-Recompiled/wiki/Testing)
 for the standalone renderer harness.
+
+## 2D smoothing and video enhancement
+
+Both are host-only and never change guest memory.
+
+`smooth_2d` (F1 menu, "Smooth text and portraits") applies to paletted,
+point-sampled SPRITE draws from the texture cache: `off`, `bicubic`, `sharp`
+(steeper bicubic, the default), `mmpx` and `scalefx`. The first four run in
+`gs_draw.frag`. ScaleFX also needs `sdlgpu_scalefx.cpp`, which runs passes 0-3
+at texture resolution and redoes them only when the cache entry's serial
+changes; `gs_draw.frag` applies the last pass. Partial texture updates compare
+16x16 tile hashes so that identical re-uploads keep the serial.
+
+`video_enhance` deblocks and upscales (FSR1 EASU + RCAS) frames that
+`GsVideoDetector` recognises as video.

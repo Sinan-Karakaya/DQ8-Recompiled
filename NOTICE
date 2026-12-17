@@ -19,6 +19,16 @@ SIMDe: https://github.com/simd-everywhere/simde (MIT)
   License: thirdparty/simde/COPYING
 Dear ImGui: https://github.com/ocornut/imgui (MIT)
   License: thirdparty/imgui/LICENSE.txt
+AMD FidelityFX Super Resolution 1 (FSR 1), ffx_a.h and ffx_fsr1.h:
+  https://github.com/GPUOpen-Effects/FidelityFX-FSR (MIT)
+  License: thirdparty/fsr1/LICENSE.txt
+MMPX pixel-art scaler, ported to GLSL in src/gfx/backends/sdlgpu/shaders/gs_draw.frag
+  (sampleMmpx): by Morgan McGuire and Mara Gagiu, adapted for GLSL by hunterk
+  https://casual-effects.com/research/McGuire2021PixelArt/ (MIT)
+  Reference shader: mmpx.glsl, header states License: MIT
+ScaleFX pixel-art scaler, ported to GLSL in src/gfx/backends/sdlgpu/shaders/gs_scalefx.frag
+  (the four passes of scalefx-pass0..3.glsl): by Sp00kyFox, Copyright (c) 2016
+  Sp00kyFox - ScaleFX@web.de (MIT). The MIT notice is kept in the shader header.
 Roboto Medium, from Dear ImGui's misc/fonts, embedded in the in-game menu
   (Apache License 2.0; see thirdparty/imgui/docs/FONTS.md)
 

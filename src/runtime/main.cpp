@@ -9,10 +9,16 @@
 
 #if defined(DQ8_LINK_GENERATED)
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <system_error>
 
 #include "ps2_runtime.h"
 #include "ps2_recompiled_functions.h"
@@ -21,7 +27,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_threaded_backend.h"
 #include "screen_size.h"
-#include "vu_bounds.h"
+#include "fast_softfloat.h"
 #include "../../tools/runtime/render_cadence.h"
 
 #if defined(DQ8_HAS_SDLGPU)
@@ -30,6 +36,7 @@
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
+#include <SDL3/SDL_filesystem.h>
 
 #include <utility>
 
@@ -101,6 +108,22 @@ namespace
 #include "overlay/overlay_manager.h"
 #endif
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__linux__)
+#include <limits.h>
+#include <unistd.h>
+#endif
+
 namespace
 {
     // Redirect the retail no-op wrappers to the surviving guest printf.
@@ -111,57 +134,480 @@ namespace
     // The ELF header points at a scratchpad-address table at 0x00100008.
     // Start at the first executable instruction, crt0_start, instead.
     constexpr uint32_t kDefaultEntryPoint = 0x0010008Cu;
+    constexpr const char *kElfFileName = "SLUS_212.07";
+    constexpr const char *kDefaultLaunchIniName = "dq8.ini";
+
+    std::string trimWhitespace(const std::string &text)
+    {
+        const auto first = text.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos)
+            return {};
+        return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1u);
+    }
+
+    std::string stripQuotes(std::string text)
+    {
+        if (text.size() >= 2u && text.front() == '"' && text.back() == '"')
+            return text.substr(1u, text.size() - 2u);
+        return text;
+    }
+
+    std::string iniSanitize(const std::string &text)
+    {
+        std::string out;
+        out.reserve(text.size());
+        for (const char c : text)
+            if (c != '\r' && c != '\n')
+                out += c;
+        return out;
+    }
+
+    std::filesystem::path utf8Path(const std::string &path)
+    {
+        return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t *>(path.data()), path.size()));
+    }
+
+    std::string pathUtf8(const std::filesystem::path &path)
+    {
+        const std::u8string u8 = path.u8string();
+        return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+    }
+
+    std::string toLowerAscii(std::string text)
+    {
+        for (char &c : text)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return text;
+    }
+
+    void parseBoolFlag(const std::string &text, bool &out)
+    {
+        const std::string lower = toLowerAscii(text);
+        if (lower == "1" || lower == "true" || lower == "yes" || lower == "on")
+            out = true;
+        else if (lower == "0" || lower == "false" || lower == "no" || lower == "off")
+            out = false;
+    }
+
+    std::filesystem::path executableDirectory(const char *argv0)
+    {
+        std::error_code ec;
+#ifdef _WIN32
+        std::wstring buffer(32768u, L'\0');
+        const DWORD len = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (len > 0u && len < buffer.size())
+        {
+            buffer.resize(len);
+            return std::filesystem::path(buffer).parent_path();
+        }
+#elif defined(__APPLE__)
+        uint32_t size = 0u;
+        _NSGetExecutablePath(nullptr, &size);
+        if (size > 0u)
+        {
+            std::string buffer(size, '\0');
+            if (_NSGetExecutablePath(buffer.data(), &size) == 0)
+            {
+                const std::filesystem::path resolved = std::filesystem::weakly_canonical(utf8Path(buffer.c_str()), ec);
+                if (!ec && !resolved.empty())
+                    return resolved.parent_path();
+            }
+        }
+#elif defined(__linux__)
+        const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec && !exe.empty())
+            return exe.parent_path();
+#endif
+        if (argv0 && *argv0)
+        {
+            const std::filesystem::path candidate = utf8Path(argv0);
+            if (candidate.has_parent_path())
+            {
+                const std::filesystem::path resolved = std::filesystem::weakly_canonical(candidate, ec);
+                return (!ec && resolved.has_parent_path()) ? resolved.parent_path() : candidate.parent_path();
+            }
+        }
+        return {};
+    }
+
+    std::filesystem::path defaultLauncherIniPath()
+    {
+#ifdef _WIN32
+        if (const wchar_t *appData = _wgetenv(L"APPDATA"); appData && *appData)
+            return std::filesystem::path(appData) / L"DQ8Recomp" / L"Launcher" / L"launcher.ini";
+#elif defined(__APPLE__)
+        if (const char *home = std::getenv("HOME"); home && *home)
+            return utf8Path(home) / "Library" / "Application Support" / "DQ8Recomp" / "Launcher" / "launcher.ini";
+#else
+        if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg)
+            return utf8Path(xdg) / "DQ8Recomp" / "Launcher" / "launcher.ini";
+        if (const char *home = std::getenv("HOME"); home && *home)
+            return utf8Path(home) / ".local" / "share" / "DQ8Recomp" / "Launcher" / "launcher.ini";
+#endif
+#if defined(DQ8_HAS_SDLGPU)
+        if (char *folder = SDL_GetPrefPath("DQ8Recomp", "Launcher"))
+        {
+            std::filesystem::path path = utf8Path(folder) / "launcher.ini";
+            SDL_free(folder);
+            return path;
+        }
+#endif
+        return {};
+    }
+
+    struct LauncherIniData
+    {
+        std::string disc;
+        std::string workspace;
+    };
+
+    LauncherIniData loadLauncherIni()
+    {
+        LauncherIniData out;
+        const std::filesystem::path path = defaultLauncherIniPath();
+        if (path.empty())
+            return out;
+        std::ifstream file(path, std::ios::binary);
+        if (!file)
+            return out;
+        for (std::string line; std::getline(file, line);)
+        {
+            const std::string trimmed = trimWhitespace(line);
+            if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#' || trimmed[0] == '[')
+                continue;
+            const auto eq = trimmed.find('=');
+            if (eq == std::string::npos)
+                continue;
+            const std::string key = toLowerAscii(trimWhitespace(trimmed.substr(0, eq)));
+            const std::string value = stripQuotes(trimWhitespace(trimmed.substr(eq + 1u)));
+            if (key == "disc")
+                out.disc = value;
+            else if (key == "workspace")
+                out.workspace = value;
+        }
+        return out;
+    }
+
+    std::string findFirstIsoInFolder(const std::filesystem::path &folder)
+    {
+        if (folder.empty())
+            return {};
+        std::error_code ec;
+        if (!std::filesystem::is_directory(folder, ec))
+            return {};
+        std::string fallbackIso;
+        for (const auto &entry : std::filesystem::directory_iterator(folder, ec))
+        {
+            if (ec || !entry.is_regular_file(ec))
+                continue;
+            const std::string ext = toLowerAscii(pathUtf8(entry.path().extension()));
+            if (ext != ".iso")
+                continue;
+            const std::string nameLower = toLowerAscii(pathUtf8(entry.path().filename()));
+            const std::string full = pathUtf8(entry.path());
+            if (nameLower.find("dragon quest") != std::string::npos || nameLower.find("slus") != std::string::npos)
+                return full;
+            if (fallbackIso.empty())
+                fallbackIso = full;
+        }
+        return fallbackIso;
+    }
+
+    std::string discoverDefaultElf(const std::filesystem::path &exeDir, const LauncherIniData &launcher)
+    {
+        std::error_code ec;
+        auto tryCandidate = [&](const std::filesystem::path &p) -> std::string {
+            if (!p.empty() && std::filesystem::is_regular_file(p, ec))
+            {
+                const std::filesystem::path resolved = std::filesystem::weakly_canonical(p, ec);
+                return pathUtf8((!ec && !resolved.empty()) ? resolved : p);
+            }
+            return {};
+        };
+
+        if (!launcher.workspace.empty())
+        {
+            const std::filesystem::path ws = utf8Path(launcher.workspace);
+            if (auto found = tryCandidate(ws / "Extracted_Usa" / kElfFileName); !found.empty())
+                return found;
+            if (auto found = tryCandidate(ws / kElfFileName); !found.empty())
+                return found;
+        }
+        if (!exeDir.empty())
+        {
+            for (const std::filesystem::path &cand : {
+                     exeDir / kElfFileName,
+                     exeDir / "Extracted_Usa" / kElfFileName,
+                     exeDir / ".." / ".." / ".." / "Extracted_Usa" / kElfFileName,
+                     exeDir / ".." / ".." / ".." / ".." / "Extracted_Usa" / kElfFileName,
+                 })
+            {
+                if (auto found = tryCandidate(cand); !found.empty())
+                    return found;
+            }
+        }
+        return {};
+    }
+
+    std::string discoverDefaultIso(const std::filesystem::path &exeDir, const LauncherIniData &launcher)
+    {
+        std::error_code ec;
+        if (!launcher.disc.empty() && std::filesystem::is_regular_file(utf8Path(launcher.disc), ec))
+            return launcher.disc;
+        if (!launcher.workspace.empty())
+        {
+            if (auto found = findFirstIsoInFolder(utf8Path(launcher.workspace)); !found.empty())
+                return found;
+        }
+        if (!exeDir.empty())
+        {
+            if (auto found = findFirstIsoInFolder(exeDir); !found.empty())
+                return found;
+        }
+        return launcher.disc;
+    }
+
+    struct LaunchConfig
+    {
+        std::string elfPath;
+        std::string isoPath;
+        std::string cdRoot;
+        uint32_t entryPoint = kDefaultEntryPoint;
+        bool tracePrintf = false;
+        bool sound = true;
+#if defined(DQ8_HAS_SDLGPU)
+        std::string rasterBackend = "sdlgpu";
+#else
+        std::string rasterBackend = "sw";
+#endif
+        uint32_t resolutionScale = 0u; // 0: the menu's saved setting
+
+        bool hasElf = false;
+        bool hasIso = false;
+        bool hasCdRoot = false;
+        bool hasEntry = false;
+        bool hasTracePrintf = false;
+        bool hasMute = false;
+        bool hasGs = false;
+        bool hasScale = false;
+    };
+
+    std::string resolveConfigPathValue(const std::filesystem::path &exeDir, const std::string &raw)
+    {
+        if (raw.empty() || exeDir.empty())
+            return raw;
+        const std::filesystem::path p = utf8Path(raw);
+        if (p.is_absolute())
+            return raw;
+        std::error_code ec;
+        const std::filesystem::path joined = exeDir / p;
+        if (std::filesystem::exists(joined, ec))
+        {
+            const std::filesystem::path resolved = std::filesystem::weakly_canonical(joined, ec);
+            return pathUtf8((!ec && !resolved.empty()) ? resolved : joined);
+        }
+        return raw;
+    }
+
+    bool loadLaunchConfig(const std::filesystem::path &path, const std::filesystem::path &exeDir, LaunchConfig &cfg)
+    {
+        std::ifstream file(path, std::ios::binary);
+        if (!file)
+            return false;
+        std::string section;
+        for (std::string line; std::getline(file, line);)
+        {
+            const std::string trimmed = trimWhitespace(line);
+            if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#')
+                continue;
+            if (trimmed.front() == '[' && trimmed.back() == ']')
+            {
+                section = toLowerAscii(trimWhitespace(trimmed.substr(1u, trimmed.size() - 2u)));
+                continue;
+            }
+            if (!section.empty() && section != "launch")
+                continue;
+            const auto eq = trimmed.find('=');
+            if (eq == std::string::npos)
+                continue;
+            const std::string key = toLowerAscii(trimWhitespace(trimmed.substr(0, eq)));
+            const std::string value = stripQuotes(trimWhitespace(trimmed.substr(eq + 1u)));
+            if (key == "elf")
+            {
+                cfg.elfPath = resolveConfigPathValue(exeDir, value);
+                cfg.hasElf = true;
+            }
+            else if (key == "iso")
+            {
+                cfg.isoPath = resolveConfigPathValue(exeDir, value);
+                cfg.hasIso = true;
+            }
+            else if (key == "cd_root" || key == "cdroot")
+            {
+                cfg.cdRoot = resolveConfigPathValue(exeDir, value);
+                cfg.hasCdRoot = true;
+            }
+            else if (key == "gs" || key == "backend")
+            {
+                if (!value.empty())
+                {
+                    cfg.rasterBackend = toLowerAscii(value);
+                    cfg.hasGs = true;
+                }
+            }
+            else if (key == "scale")
+            {
+                char *end = nullptr;
+                const unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
+                if (end != value.c_str() && *end == '\0')
+                {
+                    cfg.resolutionScale = static_cast<uint32_t>(parsed);
+                    cfg.hasScale = true;
+                }
+            }
+            else if (key == "entry")
+            {
+                char *end = nullptr;
+                const unsigned long parsed = std::strtoul(value.c_str(), &end, 0);
+                if (end != value.c_str() && *end == '\0')
+                {
+                    cfg.entryPoint = static_cast<uint32_t>(parsed);
+                    cfg.hasEntry = true;
+                }
+            }
+            else if (key == "mute")
+            {
+                bool muted = !cfg.sound;
+                parseBoolFlag(value, muted);
+                cfg.sound = !muted;
+                cfg.hasMute = true;
+            }
+            else if (key == "trace_printf")
+            {
+                parseBoolFlag(value, cfg.tracePrintf);
+                cfg.hasTracePrintf = true;
+            }
+        }
+        return true;
+    }
+
+    bool saveLaunchConfig(const std::filesystem::path &path, const LaunchConfig &cfg)
+    {
+        std::error_code ec;
+        if (const auto parent = path.parent_path(); !parent.empty())
+            std::filesystem::create_directories(parent, ec);
+
+        std::ostringstream out;
+        char entryHex[16];
+        std::snprintf(entryHex, sizeof(entryHex), "0x%08X", cfg.entryPoint);
+        out << "; DQ8Recomp launch configuration\n"
+            << "; Loaded automatically when dq8 runs without an ELF path argument.\n"
+            << "; Command-line arguments (--iso=..., --gs=..., etc.) still override these values.\n\n"
+            << "[launch]\n"
+            << "; Path to the extracted SLUS_212.07 executable\n"
+            << "elf = " << iniSanitize(cfg.elfPath) << "\n"
+            << "; Path to the PS2 disc image (.iso) used for HD6 archives\n"
+            << "iso = " << iniSanitize(cfg.isoPath) << "\n"
+            << "; Optional cdrom0: override directory (empty = ELF directory)\n"
+            << "cd_root = " << iniSanitize(cfg.cdRoot) << "\n"
+            << "; Graphics backend: sdlgpu or sw\n"
+            << "gs = " << iniSanitize(cfg.rasterBackend) << "\n"
+            << "; Internal resolution scale for sdlgpu (0 = use in-game F1 menu setting, 1..8 = override)\n"
+            << "scale = " << cfg.resolutionScale << "\n"
+            << "; Entry point PC address\n"
+            << "entry = " << entryHex << "\n"
+            << "; Audio mute (0 = enabled, 1 = muted)\n"
+            << "mute = " << (cfg.sound ? 0 : 1) << "\n"
+            << "; Restore retail debug logging (0 = off, 1 = on)\n"
+            << "trace_printf = " << (cfg.tracePrintf ? 1 : 0) << "\n";
+
+        std::filesystem::path tmp = path;
+        tmp += ".tmp";
+        {
+            std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+            if (!file)
+                return false;
+            file << out.str();
+            if (!file.flush())
+                return false;
+        }
+        std::filesystem::rename(tmp, path, ec);
+        if (!ec)
+            return true;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
 }
 
 int main(int argc, char **argv)
 {
-    std::string elfPath;
-    std::string isoPath;
-    std::string cdRoot;
-    uint32_t entryPoint = kDefaultEntryPoint;
-    bool tracePrintf = false;
-    bool sound = true;
-    std::string rasterBackend = "sw";
-    uint32_t resolutionScale = 0u; // 0: the menu's saved setting
+#ifdef _WIN32
+    struct ScopedTimerPeriod {
+        bool active = (timeBeginPeriod(1u) == TIMERR_NOERROR);
+        ~ScopedTimerPeriod() {
+            if (active)
+                timeEndPeriod(1u);
+        }
+    } timerPeriod;
+#endif
+    LaunchConfig cli;
+    cli.rasterBackend = "sw";
+    std::string configFileArg;
+    bool hasConfigArg = false;
 
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
         if (arg.rfind("--entry=", 0) == 0)
         {
-            entryPoint = static_cast<uint32_t>(std::strtoul(arg.c_str() + 8, nullptr, 0));
+            cli.entryPoint = static_cast<uint32_t>(std::strtoul(arg.c_str() + 8, nullptr, 0));
+            cli.hasEntry = true;
         }
         else if (arg == "--trace-printf")
         {
-            tracePrintf = true;
+            cli.tracePrintf = true;
+            cli.hasTracePrintf = true;
         }
         else if (arg == "--mute")
         {
-            sound = false;
+            cli.sound = false;
+            cli.hasMute = true;
         }
         else if (arg.rfind("--gs=", 0) == 0)
         {
-            rasterBackend = arg.substr(5);
+            cli.rasterBackend = arg.substr(5);
+            cli.hasGs = true;
         }
         else if (arg.rfind("--scale=", 0) == 0)
         {
-            resolutionScale = static_cast<uint32_t>(std::strtoul(arg.c_str() + 8, nullptr, 10));
+            cli.resolutionScale = static_cast<uint32_t>(std::strtoul(arg.c_str() + 8, nullptr, 10));
+            cli.hasScale = true;
         }
         else if (arg.rfind("--iso=", 0) == 0)
         {
-            isoPath = arg.substr(6);
+            cli.isoPath = arg.substr(6);
+            cli.hasIso = true;
         }
         else if (arg.rfind("--cd-root=", 0) == 0)
         {
-            cdRoot = arg.substr(10);
+            cli.cdRoot = arg.substr(10);
+            cli.hasCdRoot = true;
+        }
+        else if (arg.rfind("--config=", 0) == 0)
+        {
+            configFileArg = arg.substr(9);
+            hasConfigArg = true;
         }
         else if (arg == "-h" || arg == "--help")
         {
-            std::printf("usage: dq8 <path-to-SLUS_212.07> [options]\n"
+            std::printf("usage: dq8 [path-to-SLUS_212.07] [options]\n"
+                        "  When no ELF path is given, dq8 loads launch parameters from dq8.ini\n"
+                        "  beside the executable (created on first run from launcher.ini defaults).\n"
+                        "  --config=PATH    launch .ini path (overrides DQ8_CONFIG_FILE and ./dq8.ini)\n"
                         "  --entry=0xADDR   override the start PC (default 0x%08X = crt0_start)\n"
                         "  --iso=PATH       disc image for sector reads, including HD6 archives\n"
                         "  --cd-root=DIR    cdrom0: directory (default: the ELF's directory)\n"
-                        "  --gs=BACKEND     raster backend: sw (default) or sdlgpu\n"
+                        "  --gs=BACKEND     raster backend: sw (default for CLI) or sdlgpu\n"
                         "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run\n"
                         "                   (default: the in-game menu's setting)\n"
                         "  --mute           run the sound driver without playing anything\n"
@@ -170,18 +616,103 @@ int main(int argc, char **argv)
                         kDefaultEntryPoint);
             return 0;
         }
-        else if (elfPath.empty())
+        else if (!cli.hasElf)
         {
-            elfPath = arg;
+            cli.elfPath = arg;
+            cli.hasElf = true;
         }
     }
+
+    LaunchConfig active = cli;
+    const std::filesystem::path exeDir = executableDirectory(argc > 0 ? argv[0] : nullptr);
+    if (!cli.hasElf || hasConfigArg)
+    {
+        const char *envConfig = std::getenv("DQ8_CONFIG_FILE");
+        std::filesystem::path configPath;
+        bool explicitConfig = false;
+        if (hasConfigArg)
+        {
+            configPath = utf8Path(configFileArg);
+            explicitConfig = true;
+        }
+        else if (envConfig && *envConfig)
+        {
+            configPath = utf8Path(envConfig);
+            explicitConfig = true;
+        }
+        else
+        {
+            configPath = exeDir.empty() ? std::filesystem::path(kDefaultLaunchIniName)
+                                        : (exeDir / kDefaultLaunchIniName);
+        }
+
+        LaunchConfig iniConfig;
+        std::error_code ec;
+        const bool exists = std::filesystem::is_regular_file(configPath, ec);
+        if (exists)
+        {
+            if (!loadLaunchConfig(configPath, exeDir, iniConfig))
+            {
+                std::fprintf(stderr, "[dq8] could not read launch config %s\n", pathUtf8(configPath).c_str());
+                return 1;
+            }
+            std::printf("[dq8] launch config = %s\n", pathUtf8(configPath).c_str());
+            if (iniConfig.elfPath.empty() && !cli.hasElf)
+            {
+                const LauncherIniData launcher = loadLauncherIni();
+                iniConfig.elfPath = discoverDefaultElf(exeDir, launcher);
+                if (!iniConfig.hasIso)
+                    iniConfig.isoPath = discoverDefaultIso(exeDir, launcher);
+            }
+            else if (!iniConfig.hasIso && !cli.hasIso)
+            {
+                const LauncherIniData launcher = loadLauncherIni();
+                iniConfig.isoPath = discoverDefaultIso(exeDir, launcher);
+            }
+        }
+        else if (explicitConfig)
+        {
+            std::fprintf(stderr, "[dq8] launch config not found: %s\n", pathUtf8(configPath).c_str());
+            return 1;
+        }
+        else
+        {
+            const LauncherIniData launcher = loadLauncherIni();
+            iniConfig.elfPath = discoverDefaultElf(exeDir, launcher);
+            iniConfig.isoPath = discoverDefaultIso(exeDir, launcher);
+            if (!iniConfig.elfPath.empty() && saveLaunchConfig(configPath, iniConfig))
+            {
+                std::printf("[dq8] created default launch config = %s\n", pathUtf8(configPath).c_str());
+            }
+        }
+
+        if (cli.hasElf) iniConfig.elfPath = cli.elfPath;
+        if (cli.hasIso) iniConfig.isoPath = cli.isoPath;
+        if (cli.hasCdRoot) iniConfig.cdRoot = cli.cdRoot;
+        if (cli.hasEntry) iniConfig.entryPoint = cli.entryPoint;
+        if (cli.hasTracePrintf) iniConfig.tracePrintf = cli.tracePrintf;
+        if (cli.hasMute) iniConfig.sound = cli.sound;
+        if (cli.hasGs) iniConfig.rasterBackend = cli.rasterBackend;
+        if (cli.hasScale) iniConfig.resolutionScale = cli.resolutionScale;
+        active = std::move(iniConfig);
+    }
+
+    const std::string &elfPath = active.elfPath;
+    const std::string &isoPath = active.isoPath;
+    const std::string &cdRoot = active.cdRoot;
+    const uint32_t entryPoint = active.entryPoint;
+    const bool tracePrintf = active.tracePrintf;
+    const bool sound = active.sound;
+    const std::string &rasterBackend = active.rasterBackend;
+    const uint32_t resolutionScale = active.resolutionScale;
 
     if (elfPath.empty())
     {
         std::fprintf(stderr,
                      "DQ8Recomp %s\n"
-                     "usage: dq8 <path-to-SLUS_212.07> [--entry=0xADDR]\n",
-                     DQ8_VERSION);
+                     "usage: dq8 [path-to-SLUS_212.07] [--entry=0xADDR]\n"
+                     "       Or create %s beside the executable (e.g. from launcher.ini).\n",
+                     DQ8_VERSION, kDefaultLaunchIniName);
         return 1;
     }
 
@@ -281,16 +812,20 @@ int main(int argc, char **argv)
                 backend = std::make_unique<GSThreadedBackend>(std::move(backend), [] {
                     const char *mib = std::getenv("DQ8_GS_QUEUE_MB");
                     const long value = mib ? std::atol(mib) : 0;
-                    return static_cast<size_t>(value > 0 ? value : 4) * 1024u * 1024u;
+                    return static_cast<size_t>(value > 0 ? value : 16) * 1024u * 1024u;
                 }());
                 std::printf("[dq8] ordered GS worker enabled\n");
             }
             if (const char *trace = std::getenv("DQ8_GS_TRACE")) {
                 const char *start = std::getenv("DQ8_GS_TRACE_START");
+                const char *framesEnv = std::getenv("DQ8_GS_TRACE_FRAMES");
                 const char *trigger = std::getenv("DQ8_GS_TRACE_TRIGGER");
+                const uint32_t traceFrames = framesEnv
+                    ? std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(framesEnv, nullptr, 10)))
+                    : 4u;
                 backend = std::make_unique<dq8::gfx::GsTraceBackend>(
                     std::move(backend), trace, start ? std::strtoul(start, nullptr, 10) : 7550u,
-                    4u, trigger ? trigger : "");
+                    traceFrames, trigger ? trigger : "");
             }
             runtime.gs().setRasterBackend(dq8::diagnostics::wrapGsFanProbe(
                 std::move(backend), runtime.memory().getRDRAM(), PS2_RAM_SIZE));
@@ -354,8 +889,8 @@ int main(int argc, char **argv)
     // scheduler starts executing.
     runtime.cpu().pc = entryPoint;
 
-    if (!std::getenv("DQ8_DISABLE_VU_BOUNDS_FIX") && !dq8::installVuBoundsComparisons(runtime))
-        std::fprintf(stderr, "[dq8] VU bounds comparison repair could not be installed\n");
+    if (!std::getenv("DQ8_DISABLE_FAST_SOFTFLOAT") && !dq8::installFastSoftFloat(runtime))
+        std::fprintf(stderr, "[dq8] fast soft-float acceleration could not be installed\n");
 
     if (tracePrintf)
     {
