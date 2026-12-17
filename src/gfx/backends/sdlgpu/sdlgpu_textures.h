@@ -123,6 +123,13 @@ public:
     // Marks entries stale; repeated tile writes coalesce until the next acquire.
     void invalidate(const GsPageSet &pages, InvalidationSource source);
 
+    // Serial of the texture the last acquire() returned. It is new whenever
+    // that texture's texels change (build, update, palette or hash-cache
+    // swap) and is never reused, so a result derived from an earlier serial
+    // can be told apart from the current one. A re-sent identical texture
+    // keeps its serial. Zero before the first acquire().
+    uint64_t lastSerial() const { return m_lastSerial; }
+
     void setDeferredUploads(bool enabled) { m_deferredUploads = enabled; }
     void setTimingEnabled(bool enabled) { m_timingEnabled = enabled; }
     bool hasPendingUploads() const { return !m_pendingUploads.empty() || !m_pendingIndex8.empty(); }
@@ -182,6 +189,14 @@ private:
         bool clutUploadPending = false;
         // Created as a colour target too, so it can be built on the GPU.
         bool renderable = false;
+        // See lastSerial(). Assigned by acquire() and update(), never reused.
+        uint64_t serial = 0u;
+        // Hash of each 16x16 tile of the converted RGBA the GPU texture holds,
+        // in tile raster order. A partial update converts only the tiles its
+        // region touches and compares them here, so the serial moves only when
+        // a tile really changes. Empty when unknown (expanded from a target, or
+        // a partial build), and then a partial update counts as a change.
+        std::vector<uint64_t> tiles;
     };
 
     bool build(const GsTextureKey &key, Entry &entry, std::string &error,
@@ -216,9 +231,16 @@ private:
                         bool computeHash = true);
     uint64_t readAndHashRawWhole(const GsTextureKey &key);
     void expandFromRawWhole(const GsTextureKey &key, uint8_t *dstPixels);
+    // The texture keeps the serial and tile hashes of the content it holds, so
+    // taking it back restores that content's identity instead of a new serial.
     void storeInHashCache(const GsTextureKey &key, uint64_t texels, uint64_t clut,
-                          SDL_GPUTexture *texture);
-    SDL_GPUTexture *takeFromHashCache(const GsTextureKey &key, uint64_t texels, uint64_t clut);
+                          SDL_GPUTexture *texture, uint64_t serial, std::vector<uint64_t> tiles);
+    SDL_GPUTexture *takeFromHashCache(const GsTextureKey &key, uint64_t texels, uint64_t clut,
+                                      uint64_t &serial, std::vector<uint64_t> &tiles);
+    // Partial update by tiles (see Entry::tiles). Sets `changed` when any tile
+    // of the tile-aligned rectangle around `region` differs from the GPU copy.
+    bool updateTiles(const GsTextureKey &key, Entry &entry, const GsRegion &region, bool &changed,
+                     std::string &error);
     bool noteSeenHash(uint64_t signature);
     void reservePendingUpload(size_t needed);
     bool uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
@@ -306,6 +328,8 @@ private:
         SDL_GPUTexture *texture = nullptr;
         size_t bytes = 0u;
         uint64_t lastUsed = 0u;
+        uint64_t serial = 0u;
+        std::vector<uint64_t> tiles;
     };
     std::unordered_map<HashCacheKey, HashCacheEntry, HashCacheKeyHash> m_hashCache;
     size_t m_hashCacheBytes = 0u;
@@ -315,6 +339,9 @@ private:
     std::function<bool(std::string &)> m_beforeStandaloneSubmit;
     std::function<SDL_GPUCommandBuffer *(std::string &)> m_activeCommandProvider;
     GsTextureCacheStats m_stats{};
+    // Kept across reset(), so a serial is never handed out twice.
+    uint64_t m_serialClock = 0u;
+    uint64_t m_lastSerial = 0u;
 };
 
 } // namespace dq8::gfx

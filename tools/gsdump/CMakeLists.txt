@@ -137,6 +137,12 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-w")
 add_test(NAME gs-transfer COMMAND dq8-gs-transfer-tests)
 
+# The 2D sprite mapping is pure arithmetic over GS batches, so it is tested
+# without a device as well.
+add_executable(dq8-gs-2d-tests gs_2d_tests.cpp)
+target_link_libraries(dq8-gs-2d-tests PRIVATE dq8_gfx_gs)
+add_test(NAME gs-2d COMMAND dq8-gs-2d-tests)
+
 if(TARGET dq8_gfx_sdlgpu)
     add_executable(dq8-sdlgpu-input-tests sdlgpu_input_tests.cpp)
     target_link_libraries(dq8-sdlgpu-input-tests PRIVATE dq8_gfx_sdlgpu)
@@ -159,10 +165,19 @@ if(TARGET dq8_gfx_sdlgpu)
     add_executable(dq8-movie-upload-tests movie_upload_tests.cpp)
     target_link_libraries(dq8-movie-upload-tests PRIVATE dq8_gfx_sdlgpu)
     add_test(NAME movie-upload COMMAND dq8-movie-upload-tests)
+    add_executable(dq8-resample-tests resample_tests.cpp)
+    target_link_libraries(dq8-resample-tests PRIVATE dq8_gfx_sdlgpu)
+    add_test(NAME resample COMMAND dq8-resample-tests)
+    add_executable(dq8-video-enhance-tests video_enhance_tests.cpp)
+    target_link_libraries(dq8-video-enhance-tests PRIVATE dq8_gfx_sdlgpu)
+    add_test(NAME video-enhance COMMAND dq8-video-enhance-tests)
+    add_executable(dq8-scalefx-tests scalefx_tests.cpp)
+    target_link_libraries(dq8-scalefx-tests PRIVATE dq8_gfx_sdlgpu)
+    add_test(NAME scalefx COMMAND dq8-scalefx-tests)
     # Headless: the backend needs no window, only a GPU device.
-    set_tests_properties(sdlgpu-raster movie-upload PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(sdlgpu-raster movie-upload resample video-enhance scalefx PROPERTIES SKIP_RETURN_CODE 77)
     if(NOT APPLE)
-        set_tests_properties(sdlgpu-raster movie-upload PROPERTIES
+        set_tests_properties(sdlgpu-raster movie-upload resample video-enhance scalefx PROPERTIES
             ENVIRONMENT "SDL_VIDEODRIVER=offscreen")
     endif()
 endif()

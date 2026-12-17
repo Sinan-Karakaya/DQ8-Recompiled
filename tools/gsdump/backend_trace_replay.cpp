@@ -4,8 +4,10 @@
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_threaded_backend.h"
+#include <algorithm>
 #include <chrono>
 #include <cfenv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -93,14 +95,125 @@ int main(int argc, char **argv) try {
             if (traceDraws) {
                 const auto &s = batch.state;
                 const auto &c = s.context;
-                std::printf("draw=%llu frame=%llu type=%u dst=%x/%u/%u mask=%08x src=%x/%u/%u %ux%u tme=%u abe=%u alpha=%llx test=%llx linear=%u clamp=%llx zbuf=%x/%u/%u tex1=%llx\n",
+                // Texture minification metrics for textured triangles only; -1 when not applicable.
+                // area      = whole triangle, in native GS pixels.
+                // clip_area = the part inside the context scissor (0 when fully outside). SCISSOR
+                //             is in window pixels with inclusive ends, hence x1 + 1 and y1 + 1.
+                // rho_max, rho_min = largest and smallest singular value of d(u,v)/d(x,y), in texels
+                //             per native pixel: extremes over the corners of the clipped polygon.
+                // mid_max, mid_min = the same pair at the centroid of the clipped polygon. Weight
+                //             these two by clip_area when aggregating over draws.
+                double nativeArea = -1.0, clipArea = -1.0;
+                double rhoMax = -1.0, rhoMin = -1.0, midMax = -1.0, midMin = -1.0;
+                const bool texturedTriangle = (s.prim.type == GS_PRIM_TRIANGLE || s.prim.type == GS_PRIM_TRISTRIP ||
+                                               s.prim.type == GS_PRIM_TRIFAN) && s.prim.tme && batch.vertexCount == 3u;
+                if (texturedTriangle) {
+                    const double offX = c.xyoffset.ofx / 16.0, offY = c.xyoffset.ofy / 16.0;
+                    double x[3], y[3];
+                    for (int i = 0; i < 3; ++i) {
+                        x[i] = batch.vertices[i].x - offX;
+                        y[i] = batch.vertices[i].y - offY;
+                    }
+                    const double det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+                    if (det != 0.0) {
+                        nativeArea = std::fabs(det) / 2.0;
+
+                        // Sutherland-Hodgman against the scissor rectangle, one side at a time.
+                        std::vector<std::array<double, 2>> polygon = {{x[0], y[0]}, {x[1], y[1]}, {x[2], y[2]}};
+                        const auto clipSide = [&polygon](int axis, double limit, double sign) {
+                            std::vector<std::array<double, 2>> kept;
+                            for (size_t i = 0; i < polygon.size(); ++i) {
+                                const auto &from = polygon[i];
+                                const auto &to = polygon[(i + 1) % polygon.size()];
+                                const double fromSide = sign * (from[axis] - limit);
+                                const double toSide = sign * (to[axis] - limit);
+                                if (fromSide >= 0.0) kept.push_back(from);
+                                if ((fromSide < 0.0) != (toSide < 0.0)) {
+                                    const double k = fromSide / (fromSide - toSide);
+                                    kept.push_back({from[0] + (to[0] - from[0]) * k,
+                                                    from[1] + (to[1] - from[1]) * k});
+                                }
+                            }
+                            polygon.swap(kept);
+                        };
+                        clipSide(0, c.scissor.x0, 1.0);
+                        clipSide(0, c.scissor.x1 + 1.0, -1.0);
+                        clipSide(1, c.scissor.y0, 1.0);
+                        clipSide(1, c.scissor.y1 + 1.0, -1.0);
+
+                        // Area and centroid of the clipped polygon, as a fan around its first corner.
+                        double twiceArea = 0.0, sumX = 0.0, sumY = 0.0;
+                        for (size_t i = 1; i + 1 < polygon.size(); ++i) {
+                            const double ax = polygon[i][0] - polygon[0][0], ay = polygon[i][1] - polygon[0][1];
+                            const double bx = polygon[i + 1][0] - polygon[0][0], by = polygon[i + 1][1] - polygon[0][1];
+                            const double cross = ax * by - bx * ay;
+                            twiceArea += cross;
+                            sumX += cross * (ax + bx);
+                            sumY += cross * (ay + by);
+                        }
+                        clipArea = std::fabs(twiceArea) / 2.0;
+
+                        // u = U/Q and v = V/Q, with U, V and Q affine in screen space. FST is Q = 1.
+                        double nu[3], nv[3], nq[3];
+                        for (int i = 0; i < 3; ++i) {
+                            const auto &v = batch.vertices[i];
+                            nu[i] = s.prim.fst ? v.u / 16.0 : double(v.s) * s.textureWidth;
+                            nv[i] = s.prim.fst ? v.v / 16.0 : double(v.t) * s.textureHeight;
+                            nq[i] = s.prim.fst ? 1.0 : double(v.q);
+                        }
+                        const auto gradient = [&](const double *f) -> std::array<double, 2> {
+                            return {((f[1] - f[0]) * (y[2] - y[0]) - (f[2] - f[0]) * (y[1] - y[0])) / det,
+                                    ((f[2] - f[0]) * (x[1] - x[0]) - (f[1] - f[0]) * (x[2] - x[0])) / det};
+                        };
+                        const auto gu = gradient(nu), gv = gradient(nv), gq = gradient(nq);
+                        const auto qAt = [&](double px, double py) {
+                            return nq[0] + gq[0] * (px - x[0]) + gq[1] * (py - y[0]);
+                        };
+                        const auto singularValues = [&](double px, double py) -> std::array<double, 2> {
+                            const double q = qAt(px, py);
+                            const double tu = (nu[0] + gu[0] * (px - x[0]) + gu[1] * (py - y[0])) / q;
+                            const double tv = (nv[0] + gv[0] * (px - x[0]) + gv[1] * (py - y[0])) / q;
+                            const double dudx = (gu[0] - tu * gq[0]) / q, dudy = (gu[1] - tu * gq[1]) / q;
+                            const double dvdx = (gv[0] - tv * gq[0]) / q, dvdy = (gv[1] - tv * gq[1]) / q;
+                            const double hi = (std::hypot(dudx + dvdy, dvdx - dudy) +
+                                               std::hypot(dudx - dvdy, dvdx + dudy)) / 2.0;
+                            const double lo = hi > 0.0 ? std::fabs(dudx * dvdy - dudy * dvdx) / hi : 0.0;
+                            return {hi, lo};
+                        };
+
+                        // Slivers below 1e-6 px are rounding residue of the clip. Q must keep one
+                        // sign, away from zero (same threshold as the backends), over the polygon.
+                        bool measurable = clipArea > 1e-6;
+                        for (const auto &p : polygon) {
+                            const double q = qAt(p[0], p[1]);
+                            if (!(std::fabs(q) > 1e-8) || (q > 0.0) != (qAt(polygon[0][0], polygon[0][1]) > 0.0))
+                                measurable = false;
+                        }
+                        if (measurable) {
+                            rhoMax = 0.0;
+                            rhoMin = std::numeric_limits<double>::max();
+                            for (const auto &p : polygon) {
+                                const auto sv = singularValues(p[0], p[1]);
+                                rhoMax = std::max(rhoMax, sv[0]);
+                                rhoMin = std::min(rhoMin, sv[1]);
+                            }
+                            const auto mid = singularValues(polygon[0][0] + sumX / (3.0 * twiceArea),
+                                                            polygon[0][1] + sumY / (3.0 * twiceArea));
+                            midMax = mid[0];
+                            midMin = mid[1];
+                        }
+                    }
+                }
+                std::printf("draw=%llu frame=%llu type=%u dst=%x/%u/%u mask=%08x src=%x/%u/%u %ux%u tme=%u abe=%u alpha=%llx test=%llx linear=%u clamp=%llx zbuf=%x/%u/%u tex1=%llx miptbp1=%llx miptbp2=%llx fst=%u area=%.3f clip_area=%.3f rho_max=%.3f rho_min=%.3f mid_max=%.3f mid_min=%.3f\n",
                     static_cast<unsigned long long>(draws), static_cast<unsigned long long>(frames),
                     s.prim.type, c.frame.fbp * 32u, c.frame.fbw, c.frame.psm, c.frame.fbmsk,
                     c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, s.textureWidth, s.textureHeight,
                     s.prim.tme, s.prim.abe, static_cast<unsigned long long>(c.alpha),
                     static_cast<unsigned long long>(c.test), s.linearFilter,
                     static_cast<unsigned long long>(c.clamp), c.zbuf.zbp * 32u,
-                    c.zbuf.psm, c.zbuf.zmask, static_cast<unsigned long long>(c.tex1));
+                    c.zbuf.psm, c.zbuf.zmask, static_cast<unsigned long long>(c.tex1),
+                    static_cast<unsigned long long>(c.miptbp1), static_cast<unsigned long long>(c.miptbp2),
+                    static_cast<unsigned>(s.prim.fst), nativeArea, clipArea, rhoMax, rhoMin, midMax, midMin);
                 for (unsigned i = 0; i < batch.vertexCount; ++i) {
                     const auto &v = batch.vertices[i];
                     std::printf("  xy=%.4f,%.4f z=%.0f uv=%u,%u stq=%.5g,%.5g,%.5g rgba=%u,%u,%u,%u\n",

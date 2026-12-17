@@ -55,6 +55,8 @@ struct SdlGpuStats {
     uint64_t disabledColorClamps = 0u;
     uint64_t texturedPrimitives = 0u;
     uint64_t untranslatedTextures = 0u;
+    // ScaleFX results rewritten (their passes recorded), not cache hits.
+    uint64_t scaleFxRenders = 0u;
     uint64_t secondaryDisplayCircuits = 0u;
     // Alpha-only replays of a strict depth test, widened to pass at equal depth:
     // an equal-depth fragment that failed the colour pass can still write alpha.

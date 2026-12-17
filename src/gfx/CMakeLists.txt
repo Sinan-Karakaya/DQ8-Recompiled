@@ -20,6 +20,8 @@ set(DQ8_GFX_GS_SOURCES
     gs/gs_vram.cpp
     gs/gs_transfer.cpp
     gs/gs_state.cpp
+    gs/gs_sprite_map.cpp
+    gs/gs_video_detect.cpp
 )
 # GsVram's pixel accessors are backed by ps2xRuntime's swizzle tables. In the
 # standalone dump-harness build nothing else compiles them, so they come in
@@ -79,8 +81,10 @@ if(DQ8_GFX_SDL_TARGET)
         backends/sdlgpu/sdlgpu_device.cpp
         backends/sdlgpu/sdlgpu_display.cpp
         backends/sdlgpu/sdlgpu_input.cpp
+        backends/sdlgpu/sdlgpu_scalefx.cpp
         backends/sdlgpu/sdlgpu_targets.cpp
         backends/sdlgpu/sdlgpu_textures.cpp
+        backends/sdlgpu/sdlgpu_video.cpp
         backends/sdlgpu/sdlgpu_window_icon.cpp
     )
     target_link_libraries(dq8_gfx_sdlgpu PUBLIC dq8_gfx_gs ${DQ8_GFX_SDL_TARGET})
@@ -107,6 +111,12 @@ if(DQ8_GFX_SDL_TARGET)
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_display.frag"
         STAGE frag SYMBOL kGsDisplayFragSpirv)
     dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_resample.frag"
+        STAGE frag SYMBOL kGsResampleFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_video.frag"
+        STAGE frag SYMBOL kGsVideoFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_index8.frag"
         STAGE frag SYMBOL kGsIndex8FragSpirv)
     dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
@@ -115,6 +125,9 @@ if(DQ8_GFX_SDL_TARGET)
     dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_feedback_blur.frag"
         STAGE frag SYMBOL kGsFeedbackBlurFragSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_scalefx.frag"
+        STAGE frag SYMBOL kGsScaleFxFragSpirv)
     if(APPLE)
         dq8_add_shader(dq8_gfx_sdlgpu FRAMEBUFFER_FETCH
             SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_draw.frag"

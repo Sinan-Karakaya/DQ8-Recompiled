@@ -24,6 +24,15 @@ enum class SdlGpuFilter : uint8_t {
     Nearest, // nearest neighbour
 };
 
+// The filter for 2D sprites (text, portraits) drawn at 2x or more.
+enum class SdlGpuSmooth2d : uint8_t {
+    Off,          // point sampling, as the PS2
+    Bicubic,      // Catmull-Rom over the texels
+    BicubicSharp, // Catmull-Rom with a narrower edge
+    Mmpx,         // MMPX pixel-art scaler
+    ScaleFx,      // ScaleFX edge scaler
+};
+
 struct SdlGpuDisplayOptions {
     SdlGpuAspect aspect = SdlGpuAspect::Auto;
     SdlGpuFilter filter = SdlGpuFilter::Sharp;
@@ -33,6 +42,11 @@ struct SdlGpuDisplayOptions {
     // Shows both display circuits at one origin, which leaves DQ8's one-line
     // deflicker blend a no-op. Off is the PS2's own picture.
     bool removeLineBlend = false;
+    // Averages source pixels when shrinking the picture, instead of point sampling.
+    bool areaDownscale = false;
+    // Smooths 2D text and portraits (sprites read point-sampled), and enhances the videos.
+    SdlGpuSmooth2d smooth2d = SdlGpuSmooth2d::Off;
+    bool enhanceVideo = false;
     bool operator==(const SdlGpuDisplayOptions &) const = default;
 };
 

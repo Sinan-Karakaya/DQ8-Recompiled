@@ -267,6 +267,34 @@ void Overlay::drawDisplayPage() {
             m_backend.setDisplayOptions(m_settings.display);
             markDirty();
         }
+
+        settingRow("Supersampling", "Averages every rendered pixel when the internal resolution is above the screen's. No effect with the Nearest filter.");
+        if (toggle("supersample", &m_settings.display.areaDownscale)) {
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+
+        static constexpr const char *kSmooth2dHelp[] = {
+            "Point sampling, as the PS2: sharp, pixelated text and portraits.",
+            "Smooth curves over the text and portraits, at 2x or more.",
+            "Smooth text and portraits with a crisper edge, at 2x or more.",
+            "Pixel-art scaler for the 2D art: crisp diagonals, at 2x or more.",
+            "Edge-aware scaler for the 2D art: smooth diagonals, at 2x or more."};
+        settingRow("Smooth text and portraits", kSmooth2dHelp[static_cast<int>(m_settings.display.smooth2d)]);
+        static constexpr const char *kSmooth2dModes[] = {"Off", "Bicubic", "Sharp", "MMPX", "ScaleFX"};
+        static constexpr bool kSmooth2dUsable[] = {true, true, true, true, true};
+        int smooth2d = static_cast<int>(m_settings.display.smooth2d);
+        if (segmented("smooth2d", &smooth2d, kSmooth2dModes, 5, kSmooth2dUsable)) {
+            m_settings.display.smooth2d = static_cast<gfx::SdlGpuSmooth2d>(smooth2d);
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
+
+        settingRow("Enhanced videos", "Deblocks and sharpens the videos when the internal resolution is 2x or more.");
+        if (toggle("videoenhance", &m_settings.display.enhanceVideo)) {
+            m_backend.setDisplayOptions(m_settings.display);
+            markDirty();
+        }
         endSettings();
     }
 }

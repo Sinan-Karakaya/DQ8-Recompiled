@@ -270,6 +270,55 @@ void expandIndexedRow4x(const uint8_t *raw, uint32_t count, const uint32_t *clut
     for (; x < count; ++x)
         dst[x] = clut[raw[x]];
 }
+
+// Tile hashes (GsTextureCache::Entry::tiles). A tile is kTileSize texels square
+// on the texture's own grid, clipped at the right and bottom edges.
+constexpr uint32_t kTileSize = 16u;
+
+uint32_t tilesAcross(uint32_t width) { return (width + kTileSize - 1u) / kTileSize; }
+
+// hashBytes, with each word folded back into the low bits after the multiply.
+// A multiply by an odd constant never moves bit 63 of its input anywhere lower,
+// so a change in one texel's alpha (bit 63 of its word) cancelled against the
+// same change in another row and left the tile hash equal: a stale GPU copy.
+// hashBytes itself stays as it is; it hashes whole textures for identity.
+uint64_t hashTileBytes(uint64_t hash, const uint8_t *data, size_t size) {
+    size_t i = 0;
+    for (; i + 8u <= size; i += 8u) {
+        uint64_t word;
+        std::memcpy(&word, data + i, sizeof(word));
+        hash = (hash ^ word) * 1099511628211ull;
+        hash ^= hash >> 32u;
+    }
+    for (; i < size; ++i)
+        hash = (hash ^ data[i]) * 1099511628211ull;
+    return hash;
+}
+
+// Hash of the tile whose top-left texel is (tx, ty), read from `rgba`, which holds
+// `rect` (tile-aligned) row by row. The tile must lie inside `rect`.
+uint64_t hashTile(const uint8_t *rgba, const GsRegion &rect, uint32_t tx, uint32_t ty) {
+    const uint32_t endX = std::min(tx + kTileSize, rect.x1);
+    const uint32_t endY = std::min(ty + kTileSize, rect.y1);
+    const size_t rowBytes = static_cast<size_t>(endX - tx) * 4u;
+    uint64_t hash = kHashSeed;
+    for (uint32_t y = ty; y < endY; ++y)
+        hash = hashTileBytes(hash, rgba + (static_cast<size_t>(y - rect.y0) * rect.width() + (tx - rect.x0)) * 4u,
+                             rowBytes);
+    return hash;
+}
+
+// Replaces `tiles` with the hashes of a whole texture of `width` x `height`
+// held in `rgba`, one row of width texels after another.
+void hashWholeTiles(uint32_t width, uint32_t height, const uint8_t *rgba, std::vector<uint64_t> &tiles) {
+    const GsRegion whole{0u, 0u, width, height};
+    const uint32_t across = tilesAcross(width);
+    tiles.assign(static_cast<size_t>(across) * tilesAcross(height), 0u);
+    for (uint32_t ty = 0u; ty < height; ty += kTileSize)
+        for (uint32_t tx = 0u; tx < width; tx += kTileSize)
+            tiles[static_cast<size_t>(ty / kTileSize) * across + tx / kTileSize] =
+                hashTile(rgba, whole, tx, ty);
+}
 } // namespace
 
 GsTextureCache::GsTextureCache(SdlGpuDevice &device, GsVram &vram, GsTargetCache &targets)
@@ -333,7 +382,8 @@ bool GsTextureCache::noteSeenHash(uint64_t sig) {
 }
 
 void GsTextureCache::storeInHashCache(const GsTextureKey &key, uint64_t texels, uint64_t clut,
-                                      SDL_GPUTexture *texture) {
+                                      SDL_GPUTexture *texture, uint64_t serial,
+                                      std::vector<uint64_t> tiles) {
     if (!texture || texels == 0u || !m_device.valid())
         return;
     constexpr size_t kMaxHashCacheEntries = 256u;
@@ -346,6 +396,8 @@ void GsTextureCache::storeInHashCache(const GsTextureKey &key, uint64_t texels, 
             SDL_ReleaseGPUTexture(m_device.handle(), existing->second.texture);
         existing->second.texture = texture;
         existing->second.lastUsed = ++m_hashCacheClock;
+        existing->second.serial = serial;
+        existing->second.tiles = std::move(tiles);
         return;
     }
     while ((m_hashCache.size() >= kMaxHashCacheEntries || m_hashCacheBytes + bytes > kMaxHashCacheBytes) &&
@@ -360,12 +412,14 @@ void GsTextureCache::storeInHashCache(const GsTextureKey &key, uint64_t texels, 
         m_hashCacheBytes -= oldest->second.bytes;
         m_hashCache.erase(oldest);
     }
-    m_hashCache.emplace(hkey, HashCacheEntry{texture, bytes, ++m_hashCacheClock});
+    m_hashCache.emplace(hkey, HashCacheEntry{texture, bytes, ++m_hashCacheClock, serial,
+                                             std::move(tiles)});
     m_hashCacheBytes += bytes;
 }
 
 SDL_GPUTexture *GsTextureCache::takeFromHashCache(const GsTextureKey &key, uint64_t texels,
-                                                  uint64_t clut) {
+                                                  uint64_t clut, uint64_t &serial,
+                                                  std::vector<uint64_t> &tiles) {
     if (texels == 0u || m_hashCache.empty())
         return nullptr;
     const uint64_t effectiveClut = gsIsIndexedPsm(key.psm) ? clut : 0u;
@@ -374,6 +428,8 @@ SDL_GPUTexture *GsTextureCache::takeFromHashCache(const GsTextureKey &key, uint6
     if (it == m_hashCache.end())
         return nullptr;
     SDL_GPUTexture *texture = it->second.texture;
+    serial = it->second.serial;
+    tiles = std::move(it->second.tiles);
     m_hashCacheBytes -= it->second.bytes;
     m_hashCache.erase(it);
     ++m_stats.hashCacheHits;
@@ -555,6 +611,7 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
         }
         if (outDeferredDirty)
             *outDeferredDirty = found->second.dirty;
+        m_lastSerial = found->second.serial;
         return found->second.texture;
     }
 
@@ -571,6 +628,10 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
     markSourcePages(key, entry.pages);
     markTexelPages(key, entry.texelPages);
     markClutPages(key, entry.clutPages);
+    // build() keeps the serial of a texture taken back from the hash cache.
+    if (entry.serial == 0u)
+        entry.serial = ++m_serialClock;
+    m_lastSerial = entry.serial;
     SDL_GPUTexture *texture = entry.texture;
     auto [inserted, ok] = m_entries.emplace(key, std::move(entry));
     if (ok) {
@@ -1378,6 +1439,9 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
     if (!expandFromTarget(key, entry, fullDirty, expanded, error))
         return false;
     if (expanded) {
+        // The GPU copy came from a target, so its tiles are unknown.
+        entry.tiles.clear();
+        entry.serial = ++m_serialClock;
         entry.identity.texels = 0u;
         entry.clutUploadPending = false;
         entry.dirty.clear();
@@ -1390,12 +1454,29 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
     GsRegion remainingDirty{};
     splitCpuReadyPrefix(key, fullDirty, sampledRegion, region, remainingDirty);
 
+    const bool wholeTexture = region.x0 == 0u && region.y0 == 0u &&
+                              region.x1 >= key.width && region.y1 >= key.height;
+    if (!wholeTexture && !entry.tiles.empty()) {
+        // Partial update of a texture whose tiles are known: only the tiles the
+        // region touches are converted, and the serial moves only if one differs.
+        bool changed = false;
+        if (!updateTiles(key, entry, region, changed, error))
+            return false;
+        if (changed) {
+            entry.serial = ++m_serialClock;
+            // The whole-texture hash no longer describes the texture.
+            entry.identity.texels = 0u;
+        }
+        entry.dirty = remainingDirty;
+        ++m_stats.partialUpdates;
+        m_stats.texelsUpdated += static_cast<uint64_t>(region.width()) * region.height();
+        return true;
+    }
+
     if (!resolveSource(key, region, error)) {
         return false;
     }
 
-    const bool wholeTexture = region.x0 == 0u && region.y0 == 0u &&
-                              region.x1 >= key.width && region.y1 >= key.height;
     uint64_t texelHash = 0u;
     bool unchanged = false;
     if (m_deferredUploads) {
@@ -1409,9 +1490,16 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
                                           !hasPendingCpuFor(entry.texture) &&
                                           !hasPendingIndex8For(entry.texture);
                 if (useHashCache) {
-                    if (SDL_GPUTexture *cached = takeFromHashCache(key, texelHash, entry.identity.clut)) {
-                        storeInHashCache(key, prevTexels, prevClut, entry.texture);
+                    uint64_t cachedSerial = 0u;
+                    std::vector<uint64_t> cachedTiles;
+                    if (SDL_GPUTexture *cached = takeFromHashCache(key, texelHash, entry.identity.clut,
+                                                                   cachedSerial, cachedTiles)) {
+                        // Content seen before: it keeps the serial it was built with.
+                        storeInHashCache(key, prevTexels, prevClut, entry.texture, entry.serial,
+                                         std::move(entry.tiles));
                         entry.texture = cached;
+                        entry.serial = cachedSerial;
+                        entry.tiles = std::move(cachedTiles);
                         entry.identity.texels = texelHash;
                         entry.uploadedClut = gsIsIndexedPsm(key.psm) ? entry.identity.clut : 0u;
                         entry.clutUploadPending = false;
@@ -1436,8 +1524,10 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
                         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
                         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
                         if (SDL_GPUTexture *replacement = SDL_CreateGPUTexture(m_device.handle(), &info)) {
-                            storeInHashCache(key, prevTexels, prevClut, entry.texture);
+                            storeInHashCache(key, prevTexels, prevClut, entry.texture, entry.serial,
+                                             std::move(entry.tiles));
                             entry.texture = replacement;
+                            entry.tiles.clear();
                         }
                     }
                 }
@@ -1452,6 +1542,8 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
                 const size_t alignedOffset = (m_pendingUploadSize + 255u) & ~size_t(255u);
                 reservePendingUpload(alignedOffset + bytes);
                 expandFromRawWhole(key, m_pendingUploadBytes.data() + alignedOffset);
+                hashWholeTiles(key.width, key.height, m_pendingUploadBytes.data() + alignedOffset,
+                               entry.tiles);
                 if (bytes != 0u) {
                     m_pendingUploadSize = alignedOffset + bytes;
                     m_pendingUploads.push_back({entry.texture, region, static_cast<uint32_t>(alignedOffset)});
@@ -1472,6 +1564,9 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
             texelHash = expandInto(key, region, m_pendingUploadBytes.data() + alignedOffset, wholeTexture);
             unchanged = wholeTexture && !entry.clutUploadPending &&
                         texelHash == entry.identity.texels;
+            if (!unchanged && wholeTexture)
+                hashWholeTiles(key.width, key.height, m_pendingUploadBytes.data() + alignedOffset,
+                               entry.tiles);
             if (!unchanged && bytes != 0u) {
                 m_pendingUploadSize = alignedOffset + bytes;
                 m_pendingUploads.push_back({entry.texture, region, static_cast<uint32_t>(alignedOffset)});
@@ -1484,6 +1579,8 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
         // UI: the GPU texture is already right, so skip the transfer entirely.
         unchanged = wholeTexture && !entry.clutUploadPending &&
                     texelHash == entry.identity.texels;
+        if (!unchanged && wholeTexture)
+            hashWholeTiles(key.width, key.height, m_staging.data(), entry.tiles);
         if (!unchanged) {
             if (!queueOrUploadRegion(entry.texture, region, error))
                 return false;
@@ -1502,6 +1599,9 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
     } else {
         entry.identity.texels = 0u;
     }
+    // A partial update is taken as a change: its texels are not compared.
+    if (!unchanged)
+        entry.serial = ++m_serialClock;
     entry.dirty = remainingDirty;
     ++m_stats.partialUpdates;
     m_stats.texelsUpdated += static_cast<uint64_t>(region.width()) * region.height();
@@ -1513,6 +1613,40 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
     default: ++m_stats.updatePsmOther; break;
     }
     return true;
+}
+
+bool GsTextureCache::updateTiles(const GsTextureKey &key, Entry &entry, const GsRegion &region,
+                                 bool &changed, std::string &error) {
+    changed = false;
+    // The tile-aligned rectangle around the region, clipped to the texture. Every
+    // tile in it lies wholly inside, so each one is compared in full.
+    GsRegion tiles{};
+    tiles.x0 = region.x0 / kTileSize * kTileSize;
+    tiles.y0 = region.y0 / kTileSize * kTileSize;
+    tiles.x1 = std::min(key.width, (region.x1 + kTileSize - 1u) / kTileSize * kTileSize);
+    tiles.y1 = std::min(key.height, (region.y1 + kTileSize - 1u) / kTileSize * kTileSize);
+
+    if (hasPendingIndex8For(entry.texture) && !flushUploads(error))
+        return false;
+    if (!resolveSource(key, tiles, error))
+        return false;
+    expand(key, tiles, false);
+
+    const uint32_t across = tilesAcross(key.width);
+    for (uint32_t ty = tiles.y0; ty < tiles.y1; ty += kTileSize) {
+        for (uint32_t tx = tiles.x0; tx < tiles.x1; tx += kTileSize) {
+            uint64_t &slot = entry.tiles[static_cast<size_t>(ty / kTileSize) * across + tx / kTileSize];
+            const uint64_t hash = hashTile(m_staging.data(), tiles, tx, ty);
+            if (hash != slot) {
+                slot = hash;
+                changed = true;
+            }
+        }
+    }
+    if (!changed)
+        return true;
+    // Uploads the whole rectangle: the tiles that matched carry the same texels.
+    return queueOrUploadRegion(entry.texture, tiles, error);
 }
 
 bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &error,
@@ -1614,8 +1748,11 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
     if (m_deferredUploads && !dumpEnabled) {
         if (hashCacheEnabled() && supportsRawWholeHash(key.psm)) {
             entry.identity.texels = readAndHashRawWhole(key);
-            if (SDL_GPUTexture *cached = takeFromHashCache(key, entry.identity.texels, entry.identity.clut)) {
+            uint64_t cachedSerial = 0u;
+            if (SDL_GPUTexture *cached = takeFromHashCache(key, entry.identity.texels, entry.identity.clut,
+                                                           cachedSerial, entry.tiles)) {
                 entry.texture = cached;
+                entry.serial = cachedSerial;
                 entry.uploadedClut = indexed ? entry.identity.clut : 0u;
                 ++m_stats.builds;
                 return true;
@@ -1629,6 +1766,7 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
             const size_t alignedOffset = (m_pendingUploadSize + 255u) & ~size_t(255u);
             reservePendingUpload(alignedOffset + bytes);
             expandFromRawWhole(key, m_pendingUploadBytes.data() + alignedOffset);
+            hashWholeTiles(width, height, m_pendingUploadBytes.data() + alignedOffset, entry.tiles);
 
             SDL_GPUTextureCreateInfo info{};
             info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -1659,6 +1797,7 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
             reservePendingUpload(alignedOffset + bytes);
             entry.identity.texels = expandInto(
                 key, {0u, 0u, width, height}, m_pendingUploadBytes.data() + alignedOffset);
+            hashWholeTiles(width, height, m_pendingUploadBytes.data() + alignedOffset, entry.tiles);
 
             SDL_GPUTextureCreateInfo info{};
             info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -1682,6 +1821,7 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
     } else {
         m_staging.resize(static_cast<size_t>(width) * height * 4u);
         entry.identity.texels = expand(key, {0u, 0u, width, height});
+        hashWholeTiles(width, height, m_staging.data(), entry.tiles);
         dumpTexture(key, entry.identity, m_staging, m_stats.builds);
 
         SDL_GPUTextureCreateInfo info{};

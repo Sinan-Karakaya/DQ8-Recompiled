@@ -289,6 +289,9 @@ void SdlGpuDevice::destroy() {
     if (m_displayPipeline)
         SDL_ReleaseGPUGraphicsPipeline(m_device, m_displayPipeline);
     m_displayPipeline = nullptr;
+    if (m_resamplePipeline)
+        SDL_ReleaseGPUGraphicsPipeline(m_device, m_resamplePipeline);
+    m_resamplePipeline = nullptr;
     releaseIndex8();
     releaseLocalCopy();
     releaseFeedbackBlur();
@@ -1094,7 +1097,8 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
         {1u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(GsGpuVertex, z)},
         {2u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(GsGpuVertex, s)},
         {3u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GsGpuVertex, r)},
-        {4u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, offsetof(GsGpuVertex, fog)},
+        // fog, texelMin, texelMax: contiguous in GsGpuVertex.
+        {4u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GsGpuVertex, fog)},
     }};
     const SDL_GPUVertexBufferDescription bufferDescription{
         0u, sizeof(GsGpuVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0u};

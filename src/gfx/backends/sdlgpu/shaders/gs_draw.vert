@@ -10,7 +10,8 @@ layout(location = 0) in vec2 inPosition;  // GS window pixels
 layout(location = 1) in vec2 inDepthQ;    // normalised depth, Q
 layout(location = 2) in vec2 inTexCoord;  // S/T, or U/V in texels when FST
 layout(location = 3) in vec4 inColor;
-layout(location = 4) in float inFog;
+// x: fog. yz: packed texel rectangle of a smooth 2D sprite (u + v * 1024).
+layout(location = 4) in vec3 inFogRect;
 
 layout(set = 1, binding = 0) uniform VertexParams {
     // xy: render target size in GS pixels. zw: its reciprocal.
@@ -25,6 +26,8 @@ layout(location = 0) noperspective out vec2 vTexCoord;
 layout(location = 1) noperspective out float vQ;
 layout(location = 2) noperspective out vec4 vColor;
 layout(location = 3) noperspective out float vFog;
+// Constant across a triangle: the sprite's rectangle, not interpolated.
+layout(location = 4) flat out vec2 vTexelRect;
 
 void main() {
     vec2 normalised = (inPosition + params.adjust.xy) * params.targetSize.zw;
@@ -38,5 +41,6 @@ void main() {
     vTexCoord = inTexCoord;
     vQ = inDepthQ.y;
     vColor = inColor;
-    vFog = inFog;
+    vFog = inFogRect.x;
+    vTexelRect = inFogRect.yz;
 }

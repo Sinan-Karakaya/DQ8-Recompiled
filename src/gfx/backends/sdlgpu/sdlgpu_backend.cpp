@@ -2,10 +2,14 @@
 
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
+#include "gfx/backends/sdlgpu/sdlgpu_scalefx.h"
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
 #include "gfx/backends/sdlgpu/sdlgpu_textures.h"
+#include "gfx/backends/sdlgpu/sdlgpu_video.h"
+#include "gfx/gs/gs_sprite_map.h"
 #include "gfx/gs/gs_state.h"
 #include "gfx/gs/gs_transfer.h"
+#include "gfx/gs/gs_video_detect.h"
 #include "gfx/gs/gs_vram.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -502,6 +506,18 @@ bool fusedBlurDisabled() {
     return disabled;
 }
 
+// The kernel goes to bits 8-9 of control[0], which gs_draw.frag reads as
+// 0 bicubic, 1 sharp, 2 MMPX or 3 ScaleFX. A ScaleFX draw that cannot get its
+// result falls back to sharp (see scaleFxTexture).
+uint32_t smooth2dKernel(SdlGpuSmooth2d mode) {
+    switch (mode) {
+    case SdlGpuSmooth2d::Bicubic: return 0u;
+    case SdlGpuSmooth2d::Mmpx: return 2u;
+    case SdlGpuSmooth2d::ScaleFx: return 3u;
+    default: return 1u;
+    }
+}
+
 inline bool sameDrawState(const GSDrawState &a, const GSDrawState &b) noexcept {
     const GSContext &ca = a.context;
     const GSContext &cb = b.context;
@@ -680,6 +696,83 @@ struct SdlGpuBackend::Impl {
     std::unique_ptr<GsTargetCache> targets;
     std::unique_ptr<GsTextureCache> textures;
 
+    // Video: the detector finds the frame in the block uploads, and the
+    // enhancer filters it. The enhancer is created on first use, after the device.
+    GsVideoDetector videoDetector;
+    std::unique_ptr<SdlGpuVideoEnhancer> videoEnhancer;
+    // The source and generation the enhancer last ran on. A change means its
+    // output is about to be rewritten, so queued draws must be recorded first.
+    SDL_GPUTexture *videoSource = nullptr;
+    uint64_t videoGeneration = 0u;
+    bool videoFailureReported = false;
+
+    // ScaleFX results for the smooth 2D palette textures. Created on first use,
+    // after the device; released on Reset, Initialize, cancel and destruction.
+    std::unique_ptr<SdlGpuScaleFx> scaleFx;
+    bool scaleFxFailureReported = false;
+
+    // Runs the video enhancer on a detected frame. Returns false on an error
+    // (lastError is set). On success `out` is the enhanced texture, or nullptr
+    // to draw the source unfiltered.
+    bool enhanceVideoFrame(SDL_GPUTexture *source, uint32_t texW, uint32_t texH, uint32_t frameW,
+                           uint32_t frameH, uint64_t generation, SDL_GPUTexture *&out) {
+        out = nullptr;
+        if (!videoEnhancer)
+            videoEnhancer = std::make_unique<SdlGpuVideoEnhancer>(device);
+        const bool changed = source != videoSource || generation != videoGeneration ||
+                             videoEnhancer->wouldRecreate(texW, texH, frameW, frameH);
+        if (changed) {
+            videoSource = source;
+            videoGeneration = generation;
+            if (!batches.empty() && !flushDraws())
+                return false;
+        }
+        std::string error;
+        SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+        if (!commands)
+            return setError(std::move(error));
+        if (!textures->flushUploads(error))
+            return setError(std::move(error));
+        out = videoEnhancer->enhance(commands, source, texW, texH, frameW, frameH, generation, error);
+        if (!out && !videoFailureReported) {
+            videoFailureReported = true;
+            std::fprintf(stderr, "[gfx] video enhancement unavailable: %s\n", error.c_str());
+        }
+        return true;
+    }
+
+    // ScaleFX for a palette texture drawn by a smooth 2D sprite. `out` is the
+    // texture to sample, or nullptr to draw Sharp when the result cannot be
+    // made (reported once). Returns false on an error (lastError is set).
+    // A rewritten result may still be sampled by queued draws, so those are
+    // recorded first; the texels the result is built from must be uploaded.
+    bool scaleFxTexture(SDL_GPUTexture *source, uint32_t texW, uint32_t texH, uint64_t serial,
+                        bool useAlpha, SDL_GPUTexture *&out) {
+        out = nullptr;
+        if (!scaleFx)
+            scaleFx = std::make_unique<SdlGpuScaleFx>(device);
+        const bool render = scaleFx->needsRender(source, serial, useAlpha);
+        if (render && !batches.empty() && !flushDraws())
+            return false;
+        std::string error;
+        SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
+        if (!commands)
+            return setError(std::move(error));
+        if (render && !textures->flushUploads(error))
+            return setError(std::move(error));
+        out = scaleFx->prepare(commands, source, texW, texH, serial, useAlpha, error);
+        if (!out) {
+            if (!scaleFxFailureReported) {
+                scaleFxFailureReported = true;
+                std::fprintf(stderr, "[gfx] ScaleFX unavailable, drawing Sharp: %s\n", error.c_str());
+            }
+            return true;
+        }
+        if (render)
+            ++stats.scaleFxRenders;
+        return true;
+    }
+
     std::vector<GsGpuVertex> vertices;
     std::vector<DrawBatch> batches;
     // The pages the queued batches write, in total and per target: every
@@ -740,6 +833,10 @@ struct SdlGpuBackend::Impl {
     uint32_t feedbackUploadCursor = 0u;
 
     void resetStagedState() {
+        // Cancelling staged commands can drop ScaleFX passes the cache counts as
+        // done, so its results are released with them.
+        if (stagedCommands && scaleFx)
+            scaleFx->release();
         stagedCommands.reset();
         stagedHasTargetUpload = false;
         stagedHasLocalCopy = false;
@@ -872,6 +969,8 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
     };
     ScratchTexture sharpTexture, compositeTexture, captureTexture;
+    ScratchTexture resampleTexture;
+    bool resampleFailureReported = false;
     SDL_GPUTexture *ct16TailCt32 = nullptr;
     uint32_t ct16TailCt32W = 0u, ct16TailCt32H = 0u;
     SDL_GPUTexture *ct16TailCt16 = nullptr;
@@ -887,6 +986,9 @@ struct SdlGpuBackend::Impl {
     // Removes the PS2's one-line display blend; read by the composing thread.
     // DQ8_GFX_REMOVE_LINE_BLEND sets it for the trace replay, which has no menu.
     std::atomic<bool> removeLineBlend{std::getenv("DQ8_GFX_REMOVE_LINE_BLEND") != nullptr};
+    // Menu options for the 2D filter and the video enhancer.
+    std::atomic<SdlGpuSmooth2d> smooth2d{SdlGpuSmooth2d::Off};
+    std::atomic<bool> enhanceVideo{false};
     uint64_t previousPresentDraws = 0u;
     uint64_t previousPresentTransfers = 0u;
     uint64_t titlePresents = 0u;
@@ -1229,7 +1331,8 @@ struct SdlGpuBackend::Impl {
     void appendPrimitive(const GSPrimitiveBatch &batch,
                          float offsetX,
                          float offsetY,
-                         float depthScale) {
+                         float depthScale,
+                         const GsSpriteMap *spriteMap = nullptr) {
         const GSDrawState &state = batch.state;
         auto convert = [&](const GSVertex &vertex) {
             return makeVertex(vertex, state, offsetX, offsetY, depthScale);
@@ -1297,11 +1400,26 @@ struct SdlGpuBackend::Impl {
             vertices.push_back(convert(batch.vertices[2]));
             break;
         case GS_PRIM_SPRITE: {
-            const GsGpuVertex v0 = convert(batch.vertices[0]);
-            const GsGpuVertex v1 = convert(batch.vertices[1]);
+            GsGpuVertex v0 = convert(batch.vertices[0]);
+            GsGpuVertex v1 = convert(batch.vertices[1]);
+            // s and t are texels here (fst: UV / 16). The map's offsets move
+            // each corner onto the texel the GS reads, before the corners are
+            // reordered below.
+            const bool mapped = spriteMap != nullptr && spriteMap->valid;
+            if (mapped) {
+                v0.s += spriteMap->deltaU0;
+                v0.t += spriteMap->deltaV0;
+                v1.s += spriteMap->deltaU1;
+                v1.t += spriteMap->deltaV1;
+            }
             // A sprite takes its colour, depth and fog from the second vertex;
             // only position and texture coordinates come from both.
             GsGpuVertex corner = v1;
+            if (mapped) {
+                // Written before the copies below, so all four vertices carry it.
+                corner.texelMin = static_cast<float>(spriteMap->minU + spriteMap->minV * 1024u);
+                corner.texelMax = static_cast<float>(spriteMap->maxU + spriteMap->maxV * 1024u);
+            }
             const float x0 = std::min(v0.x, v1.x);
             const float x1 = std::max(v0.x, v1.x);
             const float y0 = std::min(v0.y, v1.y);
@@ -2076,6 +2194,17 @@ struct SdlGpuBackend::Impl {
         draw.overwritten = opaqueSpriteBounds(batch, *color, test);
         gsMarkPages(draw.writtenPages, color->base, color->bufferWidth, color->psm,
                     written.width(), written.height(), written.x0, written.y0);
+        // A draw that writes local memory ends any video detected over it. Only
+        // what it writes counts: a fully masked colour write (FBMSK all ones)
+        // or a depth write with ZMSK set leaves the pages alone.
+        if (context.frame.fbmsk != 0xffffffffu)
+            videoDetector.invalidatePages(draw.writtenPages);
+        if (depth && !context.zbuf.zmask) {
+            GsPageSet depthPages;
+            gsMarkPages(depthPages, depth->base, depth->bufferWidth, depth->psm,
+                        written.width(), written.height(), written.x0, written.y0);
+            videoDetector.invalidatePages(depthPages);
+        }
 
         GsAlphaState alpha = gsDecodeAlpha(context.alpha);
         const bool framebufferFetch = device.framebufferFetch();
@@ -2192,6 +2321,15 @@ struct SdlGpuBackend::Impl {
         float textureWidth = 1.0f;
         float textureHeight = 1.0f;
         bool usedCopyFeedback = false;
+        // The texture was built from local memory by textures->acquire: no live
+        // target, snapshot or copy stood in for it.
+        bool fromCache = false;
+        // Video: decided before the texture is acquired, so the cache is
+        // told to read the whole frame (see the acquire call below).
+        bool isVideo = false;
+        uint32_t frameWidth = 0u, frameHeight = 0u;
+        uint64_t frameGeneration = 0u;
+        GsSpriteMap spriteMap;
         bool eagerSelfFeedback = false;
         GsClampState clampState{};
         draw.texture = dummyTexture;
@@ -2391,19 +2529,58 @@ struct SdlGpuBackend::Impl {
                         return;
                 }
 
+                // Video: a frame the game uploaded as 16x16 CT32 blocks and draws
+                // with point-sampled sprites. It is enhanced when the option is on,
+                // and never gets the 2D filter. Not when the texture owes anything
+                // to a render target: that is not a frame from local memory.
+                isVideo = false;
+                if (sampled == nullptr && state.prim.type == GS_PRIM_SPRITE && state.prim.fst) {
+                    const uint32_t texW = std::max<uint32_t>(state.textureWidth, 1u);
+                    const uint32_t texH = std::max<uint32_t>(state.textureHeight, 1u);
+                    isVideo = videoDetector.match(context.tex0.tbp0, context.tex0.tbw, context.tex0.psm,
+                                                  frameWidth, frameHeight, frameGeneration) &&
+                              frameWidth <= texW && frameHeight <= texH &&
+                              !targets->ownsAny(sourcePages);
+                }
+
                 std::string textureError;
                 {
                     ScopedTimer texAcqTimer(texAcquireNanos);
                     GsRegion sampledBounds;
                     const bool hasSampledBounds = sampledTextureBounds(batch, sampledBounds);
+                    // A video is read whole. A partial region would let the cache
+                    // skip a re-upload, and the enhancer would then work on the old
+                    // frame under the new generation.
                     texture = textures->acquire(state, textureError,
-                                                hasSampledBounds ? &sampledBounds : nullptr,
+                                                !isVideo && hasSampledBounds ? &sampledBounds : nullptr,
                                                 &deferredTexDirty);
                 }
                 if (!texture && !textureError.empty())
                     setError(std::move(textureError));
-                if (texture)
+                if (texture) {
                     readPages = sourcePages;
+                    fromCache = sampled == nullptr;
+                }
+            }
+
+            // Video: the detection above. It is enhanced when the option is on,
+            // and never gets the 2D filter.
+            SDL_GPUTexture *videoTexture = nullptr;
+            if (texture && fromCache && isVideo && color->scale >= 2u &&
+                enhanceVideo.load(std::memory_order_relaxed)) {
+                // A video sprite that is not point sampled (linear) is enhanced
+                // too, but without the texel mapping: there is none to undo. Only
+                // a point-sampled sprite takes the mapping, for its draw.
+                const uint32_t texW = std::max<uint32_t>(state.textureWidth, 1u);
+                const uint32_t texH = std::max<uint32_t>(state.textureHeight, 1u);
+                const GsSpriteMap videoMap = gsSpriteMap(batch, color->scale);
+                if (state.linearFilter || videoMap.valid) {
+                    if (!enhanceVideoFrame(texture, texW, texH, frameWidth, frameHeight,
+                                           frameGeneration, videoTexture))
+                        return;
+                    if (videoTexture && !state.linearFilter && videoMap.valid)
+                        spriteMap = videoMap;
+                }
             }
 
             if (texture) {
@@ -2422,13 +2599,53 @@ struct SdlGpuBackend::Impl {
                 // copies of reinterpreted pixels. Filtering between native
                 // pixels would blend neighbouring halfwords, so they sample
                 // on the native grid too, bilinear or not.
-                if (state.prim.fst && color->scale > 1u &&
-                    (!state.linearFilter || color->psm == GS_PSM_CT16 || color->psm == GS_PSM_CT16S))
+                // Smooth 2D: a sprite of a palette texture built from local
+                // memory, drawn into a 32-bit frame at 2x or more. The shader
+                // filters over the texels the sprite reads, so the native grid
+                // and the scale bits stay off. Wrap REGION_* is left out.
+                const GsClampState wrap = gsDecodeClamp(context.clamp);
+                const SdlGpuSmooth2d smooth2dMode = smooth2d.load(std::memory_order_relaxed);
+                const bool smoothCandidate =
+                    fromCache && !isVideo && smooth2dMode != SdlGpuSmooth2d::Off &&
+                    state.prim.type == GS_PRIM_SPRITE && state.prim.fst && !state.linearFilter &&
+                    gsIsIndexedPsm(context.tex0.psm) &&
+                    (color->psm == GS_PSM_CT32 || color->psm == GS_PSM_CT24) &&
+                    (!test.depthTestEnabled || test.depthTest == kDepthAlways) &&
+                    (wrap.wrapU == kWrapRepeat || wrap.wrapU == kWrapClamp) &&
+                    (wrap.wrapV == kWrapRepeat || wrap.wrapV == kWrapClamp) &&
+                    color->scale >= 2u;
+                if (smoothCandidate)
+                    spriteMap = gsSpriteMap(batch, color->scale);
+                if (videoTexture) {
+                    // Bilinear across the 2x texels of the enhanced frame. The
+                    // native grid and the scale bits stay off: they would undo it.
+                    texture = videoTexture;
+                    textureScale = 2.0f;
+                    control |= kFragFlagLinear;
+                } else if (spriteMap.valid) {
+                    uint32_t kernel = smooth2dKernel(smooth2dMode);
+                    if (smooth2dMode == SdlGpuSmooth2d::ScaleFx) {
+                        // The draw samples the ScaleFX result of this texture
+                        // (same texel size; the labels sit under the texels).
+                        SDL_GPUTexture *scaled = nullptr;
+                        if (!scaleFxTexture(texture, std::max<uint32_t>(state.textureWidth, 1u),
+                                            std::max<uint32_t>(state.textureHeight, 1u),
+                                            textures->lastSerial(), context.tex0.tcc != 0u, scaled))
+                            return;
+                        if (scaled)
+                            texture = scaled;
+                        else
+                            kernel = 1u; // Sharp
+                    }
+                    control |= kFragFlagSmooth2d | (kernel << 8u);
+                } else if (state.prim.fst && color->scale > 1u &&
+                    (!state.linearFilter || color->psm == GS_PSM_CT16 || color->psm == GS_PSM_CT16S)) {
                     control |= kFragFlagNativeGrid |
                                (std::min<uint32_t>(color->scale, 15u) << kFragTargetScaleShift);
+                }
                 textureWidth = static_cast<float>(std::max<uint16_t>(state.textureWidth, 1u));
                 textureHeight = static_cast<float>(std::max<uint16_t>(state.textureHeight, 1u));
-                clampState = gsDecodeClamp(context.clamp);
+                clampState = wrap;
                 draw.texture = texture;
             } else {
                 // A texture that cannot be built leaves the primitive drawing
@@ -2471,7 +2688,8 @@ struct SdlGpuBackend::Impl {
             1.0f / static_cast<float>(depthMaximumForPsm(context.zbuf.psm));
 
         const uint32_t firstVertex = static_cast<uint32_t>(vertices.size());
-        appendPrimitive(batch, offsetX, offsetY, depthScale);
+        appendPrimitive(batch, offsetX, offsetY, depthScale,
+                        spriteMap.valid ? &spriteMap : nullptr);
         const uint32_t addedVertices = static_cast<uint32_t>(vertices.size()) - firstVertex;
         if (addedVertices == 0u)
             return;
@@ -3424,6 +3642,13 @@ struct SdlGpuBackend::Impl {
         const uint64_t dCulledZero = delta(culledZeroPrimitives, previousCulledZero);
         const uint64_t frontendCulledZero = g_gsFrontendCulledZero.load(std::memory_order_relaxed);
         const uint64_t dFrontendCulledZero = delta(frontendCulledZero, previousFrontendCulledZero);
+        // ScaleFX results rewritten in this window: a cache hit costs nothing,
+        // so a steady screen should show none.
+        static uint64_t previousScaleFxRenders = 0u;
+        const uint64_t dScaleFxRenders = stats.scaleFxRenders - previousScaleFxRenders;
+        previousScaleFxRenders = stats.scaleFxRenders;
+        if (dScaleFxRenders != 0u)
+            std::fprintf(stderr, "[scalefx] %llu renders\n", static_cast<unsigned long long>(dScaleFxRenders));
         previousFlushCalls = flushCalls;
         previousFlushNanos = flushNanos;
         previousGpuSubmits = gpuSubmits;
@@ -3870,6 +4095,22 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTexture *source = slot.texture;
         uint32_t width = slot.width;
         uint32_t height = slot.height;
+        if (displayOptions.areaDownscale && displayOptions.filter != SdlGpuFilter::Nearest &&
+            rect.width != 0u && rect.height != 0u && (width > rect.width || height > rect.height)) {
+            std::string error;
+            if (ensureScratch(resampleTexture, rect.width, rect.height, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM) &&
+                device.resampleArea(commands, source, width, height, resampleTexture.texture,
+                                    rect.width, rect.height, error)) {
+                blitRegion(commands, resampleTexture.texture, {0u, 0u, rect.width, rect.height}, target,
+                           rect, SDL_GPU_FILTER_NEAREST, SDL_GPU_LOADOP_CLEAR);
+                return;
+            }
+            // Falls back to the plain blit below; reported once.
+            if (!resampleFailureReported) {
+                resampleFailureReported = true;
+                std::fprintf(stderr, "[gfx] supersampling unavailable: %s\n", error.c_str());
+            }
+        }
         SDL_GPUFilter filter = SDL_GPU_FILTER_LINEAR;
         if (displayOptions.filter == SdlGpuFilter::Nearest) {
             filter = SDL_GPU_FILTER_NEAREST;
@@ -4563,6 +4804,11 @@ SdlGpuBackend::~SdlGpuBackend() {
     CancelPreparedPresentations();
     if (m_impl->device.valid()) {
         m_impl->resetStagedState();
+        // Frees the enhancer's GPU objects while the device still exists.
+        if (m_impl->videoEnhancer)
+            m_impl->videoEnhancer->release();
+        if (m_impl->scaleFx)
+            m_impl->scaleFx->release();
         for (auto &slot : m_impl->presentationPool->slots) {
             for (auto *fence : {slot.prepared, slot.displayed}) {
                 if (!fence) continue;
@@ -4587,7 +4833,7 @@ SdlGpuBackend::~SdlGpuBackend() {
             SDL_ReleaseGPUTexture(m_impl->device.handle(), feedback.texture);
         if (m_impl->presentUpload)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->presentUpload);
-        for (auto *scratch : {&m_impl->sharpTexture, &m_impl->compositeTexture, &m_impl->captureTexture})
+        for (auto *scratch : {&m_impl->sharpTexture, &m_impl->resampleTexture, &m_impl->compositeTexture, &m_impl->captureTexture})
             m_impl->releaseScratch(*scratch);
         if (m_impl->ct16TailCt32)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->ct16TailCt32);
@@ -4604,6 +4850,8 @@ SdlGpuBackend::~SdlGpuBackend() {
 
 void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     std::lock_guard lock(m_impl->mutex);
+    if (m_impl->scaleFx)
+        m_impl->scaleFx->release();
     m_impl->vram.attach(vram, vramSize);
     m_impl->transferCommand = {};
     m_impl->patchingHostWrite = false;
@@ -4611,6 +4859,7 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     m_impl->indexedPatchTransferOpen = false;
     m_impl->indexedPatchCompletedBands = 0u;
     m_impl->transfer = std::make_unique<GsTransferEngine>(m_impl->vram);
+    m_impl->videoDetector.reset();
     m_impl->transfer->setResolveHook([impl = m_impl.get()](const GsPageSet &pages) {
         impl->settleFor(pages);
     });
@@ -4663,6 +4912,12 @@ void SdlGpuBackend::Reset() {
     m_impl->coveredTransferOpen = false;
     m_impl->indexedPatchTransferOpen = false;
     m_impl->indexedPatchCompletedBands = 0u;
+    // The staged passes of the enhancer may have just been cancelled.
+    m_impl->videoDetector.reset();
+    if (m_impl->videoEnhancer)
+        m_impl->videoEnhancer->release();
+    if (m_impl->scaleFx)
+        m_impl->scaleFx->release();
     if (m_impl->transfer)
         m_impl->transfer->reset();
     if (m_impl->textures)
@@ -4692,6 +4947,7 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
     Impl::ScopedTimer timer(m_impl->backendNanos);
     Impl::ScopedTimer xferTimer(m_impl->transferNanos);
     ++m_impl->stats.transfersBegun;
+    m_impl->videoDetector.noteTransfer(command);
     m_impl->noteTransferInterrupted();
     m_impl->transferPagesValid = false;
     m_impl->transferCoveredValid = false;
@@ -5043,6 +5299,8 @@ void SdlGpuBackend::setOverlay(SdlGpuOverlay *overlay) {
 void SdlGpuBackend::setDisplayOptions(const SdlGpuDisplayOptions &options) {
     m_impl->displayOptions = options;
     m_impl->removeLineBlend.store(options.removeLineBlend, std::memory_order_relaxed);
+    m_impl->smooth2d.store(options.smooth2d, std::memory_order_relaxed);
+    m_impl->enhanceVideo.store(options.enhanceVideo, std::memory_order_relaxed);
 }
 
 const SdlGpuDisplayOptions &SdlGpuBackend::displayOptions() const {
