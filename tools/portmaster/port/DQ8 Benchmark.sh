@@ -153,13 +153,14 @@ SUMMARY=""
 # "nice=N" for its priority (PS2X_GAME_NICE) and "audio" to record what the
 # game played (audio.raw, 48 kHz stereo s16), "nocache" to answer the music
 # stream's status polls from the IOP every time instead of from the cache
-# (PS2X_IOP_QUERY_RPC empty). The same entry can be listed
+# (PS2X_IOP_QUERY_RPC empty), "nodraw" to draw nothing at all, which
+# measures how fast the game logic alone can go. The same entry can be listed
 # more than once to repeat a run; each gets its own folder.
 RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; INGAME=""; GPU=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; INGAME=""; GPU=""; NODRAW=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -173,14 +174,15 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       nocache) NOCACHE=1 ;;
       ingame) INGAME=1 ;;
       gpu) GPU=1 ;;
+      nodraw) NODRAW=1 ;;
       *) SKIP="$OPT" ;;
     esac
   done
   RUNSCENE="$SCENE"
   [ -n "$INGAME" ] && [ "$SCENE" = prologue ] && RUNSCENE=ingame
-  LABEL="$RUNSCENE, ${GPU:+GPU renderer, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}"
+  LABEL="$RUNSCENE, ${GPU:+GPU renderer, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${NODRAW:+, nothing drawn}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${INGAME:+-ingame}${GPU:+-gpu}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${INGAME:+-ingame}${GPU:+-gpu}${NODRAW:+-nodraw}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
@@ -208,6 +210,8 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   # The wall-clock cap only matters on a device too slow to finish in 15 minutes.
   export DQ8_EXIT_AFTER=900
   export DQ8_GFX_SCREENSHOT_DIR="$RUN/shots" DQ8_GFX_SCREENSHOT_EVERY=300
+  # "nodraw": no draw ever reaches the renderer (the screen stays black).
+  [ -n "$NODRAW" ] && export DQ8_GS_DRAW_FROM_VSYNC=100000000
   # Every run starts from the same copy of the memory card.
   rm -rf "$GAMEDIR/bench/mc0"
   mkdir -p "$GAMEDIR/bench/mc0"
