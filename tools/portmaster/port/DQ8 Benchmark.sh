@@ -2,7 +2,9 @@
 # Dragon Quest VIII speed test. Plays a fixed stretch of the game by itself,
 # measures it and quits on its own after a few minutes:
 #   - with an adventure log on the memory card: loads it and measures the
-#     prologue in Trodain castle, the real-time 3D engine (scene "prologue")
+#     prologue in Trodain castle, the real-time 3D engine (scene "prologue");
+#     a "2:ingame" entry in bench/env.sh measures the mouse in the forest
+#     after it instead (scene "ingame", heavy 3D)
 #   - without one: measures the opening movie on the title screen ("movie")
 # Results go to ports/dq8/bench/<date-time>/:
 #   perf.log     speed every 10 s; the RESULT line is the score
@@ -101,7 +103,8 @@ if [ -n "$CARD" ] && ls "$CARD"/*dq8* >/dev/null 2>&1; then
   # Skip the logos and the movie, Start at the title, Continue, card slot 1,
   # first adventure log. Nothing is drawn until just before the measured
   # stretch, so the menus go by at the speed of the game logic alone.
-  export DQ8_PAD_SCRIPT="320 CROSS 6; 400 CROSS 6; 480 CROSS 6; 560 CROSS 6; 640 CROSS 6; 720 CROSS 6; 800 CROSS 6; 1000 START 6; 1100 CROSS 6; 1200 CROSS 6; 1300 CROSS 6; 1400 CROSS 6; 1500 CROSS 6; 1580 CROSS 6"
+  PROLOGUE_PRESSES="320 CROSS 6; 400 CROSS 6; 480 CROSS 6; 560 CROSS 6; 640 CROSS 6; 720 CROSS 6; 800 CROSS 6; 1000 START 6; 1100 CROSS 6; 1200 CROSS 6; 1300 CROSS 6; 1400 CROSS 6; 1500 CROSS 6; 1580 CROSS 6"
+  export DQ8_PAD_SCRIPT="$PROLOGUE_PRESSES"
   export DQ8_GS_DRAW_FROM_VSYNC=2150 DQ8_MEASURE_FROM_VSYNC=2200 DQ8_EXIT_AT_VSYNC=3400
 else
   SCENE=movie
@@ -118,10 +121,11 @@ export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export PS2X_FULLSCREEN=1
 export DQ8_SKIP_MOVIES=1
-# Draw on 3 threads next to the game's own (4 cores). bench/env.sh, when
-# present, can change these settings; DQ8_BENCH_THREADS="3 2" runs the scene
-# once per raster thread count, each into its own subfolder.
-export DQ8_GS_THREADS=3
+# Draw on 2 threads next to the game's own (measured faster than 3 on the
+# Smart Pro). bench/env.sh, when present, can change these settings;
+# DQ8_BENCH_THREADS="3 2" runs the scene once per raster thread count, each
+# into its own subfolder.
+export DQ8_GS_THREADS=2
 # Frame rate and speed in the top-left corner while it runs.
 export DQ8_SHOW_FPS=1
 DQ8_BENCH_THREADS=""
@@ -133,7 +137,8 @@ $GPTOKEYB "dq8" &
 pm_platform_helper "$GAMEDIR/dq8"
 SUMMARY=""
 # Each DQ8_BENCH_THREADS entry is a raster thread count, optionally followed
-# by settings after colons: a frame skip ("2:auto", "2:1", "2:skip=auto"),
+# by settings after colons: "ingame" for the in-game scene (the mouse in the
+# forest, after the prologue; needs the prologue card), a frame skip ("2:auto", "2:1", "2:skip=auto"),
 # "pin=N" to give the game thread CPU N to itself (PS2X_GAME_CPU) and
 # "nice=N" for its priority (PS2X_GAME_NICE) and "audio" to record what the
 # game played (audio.raw, 48 kHz stereo s16), "nocache" to answer the music
@@ -144,7 +149,7 @@ RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; INGAME=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -156,12 +161,15 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       skip=*) SKIP="${OPT#skip=}" ;;
       audio) AUDIO=1 ;;
       nocache) NOCACHE=1 ;;
+      ingame) INGAME=1 ;;
       *) SKIP="$OPT" ;;
     esac
   done
-  LABEL="$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}"
+  RUNSCENE="$SCENE"
+  [ -n "$INGAME" ] && [ "$SCENE" = prologue ] && RUNSCENE=ingame
+  LABEL="$RUNSCENE, $THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${INGAME:+-ingame}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
@@ -170,6 +178,20 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   # "audio": keep what the game played as raw 48 kHz stereo s16 (audio.raw).
   if [ -n "$AUDIO" ]; then export PS2X_AUDIO_DUMP="$RUN/audio.raw"; else unset PS2X_AUDIO_DUMP; fi
   if [ -n "$NOCACHE" ]; then export PS2X_IOP_QUERY_RPC=""; else unset PS2X_IOP_QUERY_RPC; fi
+  if [ "$RUNSCENE" = ingame ]; then
+    # "ingame": the same log, then CROSS every 100 frames through the rest of
+    # the prologue until the mouse in the forest, the first heavy 3D scene.
+    # Nothing is drawn until just before it, so the way there only costs
+    # the game logic; 200 frames are measured (slow devices take minutes).
+    PRESSES=""
+    F=3500
+    while [ "$F" -le 6000 ]; do PRESSES="$PRESSES; $F CROSS 6"; F=$((F + 100)); done
+    export DQ8_PAD_SCRIPT="$PROLOGUE_PRESSES$PRESSES"
+    export DQ8_GS_DRAW_FROM_VSYNC=5700 DQ8_MEASURE_FROM_VSYNC=5800 DQ8_EXIT_AT_VSYNC=6000
+  elif [ "$SCENE" = prologue ]; then
+    export DQ8_PAD_SCRIPT="$PROLOGUE_PRESSES"
+    export DQ8_GS_DRAW_FROM_VSYNC=2150 DQ8_MEASURE_FROM_VSYNC=2200 DQ8_EXIT_AT_VSYNC=3400
+  fi
   export DQ8_PERF_LOG="$RUN/perf.log" DQ8_PERF_INTERVAL=10
   export DQ8_PROFILE="$RUN/profile.txt"
   # The wall-clock cap only matters on a device too slow to finish in 15 minutes.
