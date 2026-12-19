@@ -26,7 +26,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <future>
+#include <iterator>
+#include <utility>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -1958,7 +1961,7 @@ bool undersizedLiveTargetCase(Harness &harness) {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     std::string error;
     std::unique_ptr<dq8::gfx::SdlGpuBackend> backend = dq8::gfx::createSdlGpuBackend(error);
     if (!backend) {
@@ -1968,32 +1971,68 @@ int main() {
     const std::string driver = backend->driverName();
 
     Harness harness(std::move(backend));
-    if (!orientationCase(harness) || !colorRoundTripCase(harness) ||
-        !depthOrderCase(harness) || !submissionOrderCase(harness) ||
-        !scissorCase(harness) || !xyOffsetCase(harness) ||
-        !softwareComparisonCase(harness) || !blendMatrixCase(harness) ||
-        !texturedSpriteCase(harness) ||
-        !resolutionScaleCase(harness) || !transferThenDrawCase(harness) ||
-        !dualCircuitGpuCompositionCase(harness) ||
-        !preparedPresentationSlotsCase(harness) ||
-        !preparedPresentationCancellationCase() ||
-        !drawThenTransferPresentCase(harness) || !aliasedColorTargetsCase(harness) ||
-        !bilinearTexelCenterCase(harness) || !smallDrawReadbackCase(harness) ||
-        !feedbackSnapshotCase(harness) || !liveTargetTexaCase(harness) ||
-        !blendAlphaStorageCase(harness) || !feedbackEdgeSamplesCase(harness) ||
-        !programmableBlendCase(harness) || !disabledDepthWriteCase(harness) ||
-        !inactiveDepthAttachmentCase(harness) ||
-        !undersizedLiveTargetCase(harness) || !feedbackTailRowCase(harness) ||
-        !feedbackRightColumnCase(harness) ||
-        !reinterpretedColorTargetsCase(harness) ||
-        !hostPatchOwnershipCase(harness) ||
-        !gpuPageOwnershipCase(harness) ||
-        !hostPaletteOwnershipCase(harness) ||
-        !disjointHostInvalidationCase(harness) ||
-        !paddedLiveTargetCase(harness) ||
-        !partialTargetRefreshCase(harness) || !independentTargetResolveCase(harness) ||
-        !opaqueSpriteRefreshCase(harness))
+    // --keep-going runs every case and names each result, for a device where
+    // more than one thing may be wrong (the PowerVR diagnosis); by default the
+    // first failure stops the run, as the build tests expect.
+    const bool keepGoing = argc > 1 && std::strcmp(argv[1], "--keep-going") == 0;
+    std::printf("driver %s\n", driver.c_str());
+    std::fflush(stdout);
+    const std::pair<const char *, std::function<bool()>> cases[] = {
+        {"orientationCase", [&] { return orientationCase(harness); }},
+        {"colorRoundTripCase", [&] { return colorRoundTripCase(harness); }},
+        {"depthOrderCase", [&] { return depthOrderCase(harness); }},
+        {"submissionOrderCase", [&] { return submissionOrderCase(harness); }},
+        {"scissorCase", [&] { return scissorCase(harness); }},
+        {"xyOffsetCase", [&] { return xyOffsetCase(harness); }},
+        {"softwareComparisonCase", [&] { return softwareComparisonCase(harness); }},
+        {"blendMatrixCase", [&] { return blendMatrixCase(harness); }},
+        {"texturedSpriteCase", [&] { return texturedSpriteCase(harness); }},
+        {"resolutionScaleCase", [&] { return resolutionScaleCase(harness); }},
+        {"transferThenDrawCase", [&] { return transferThenDrawCase(harness); }},
+        {"dualCircuitGpuCompositionCase", [&] { return dualCircuitGpuCompositionCase(harness); }},
+        {"preparedPresentationSlotsCase", [&] { return preparedPresentationSlotsCase(harness); }},
+        {"preparedPresentationCancellationCase", [] { return preparedPresentationCancellationCase(); }},
+        {"drawThenTransferPresentCase", [&] { return drawThenTransferPresentCase(harness); }},
+        {"aliasedColorTargetsCase", [&] { return aliasedColorTargetsCase(harness); }},
+        {"bilinearTexelCenterCase", [&] { return bilinearTexelCenterCase(harness); }},
+        {"smallDrawReadbackCase", [&] { return smallDrawReadbackCase(harness); }},
+        {"feedbackSnapshotCase", [&] { return feedbackSnapshotCase(harness); }},
+        {"liveTargetTexaCase", [&] { return liveTargetTexaCase(harness); }},
+        {"blendAlphaStorageCase", [&] { return blendAlphaStorageCase(harness); }},
+        {"feedbackEdgeSamplesCase", [&] { return feedbackEdgeSamplesCase(harness); }},
+        {"programmableBlendCase", [&] { return programmableBlendCase(harness); }},
+        {"disabledDepthWriteCase", [&] { return disabledDepthWriteCase(harness); }},
+        {"inactiveDepthAttachmentCase", [&] { return inactiveDepthAttachmentCase(harness); }},
+        {"undersizedLiveTargetCase", [&] { return undersizedLiveTargetCase(harness); }},
+        {"feedbackTailRowCase", [&] { return feedbackTailRowCase(harness); }},
+        {"feedbackRightColumnCase", [&] { return feedbackRightColumnCase(harness); }},
+        {"reinterpretedColorTargetsCase", [&] { return reinterpretedColorTargetsCase(harness); }},
+        {"hostPatchOwnershipCase", [&] { return hostPatchOwnershipCase(harness); }},
+        {"gpuPageOwnershipCase", [&] { return gpuPageOwnershipCase(harness); }},
+        {"hostPaletteOwnershipCase", [&] { return hostPaletteOwnershipCase(harness); }},
+        {"disjointHostInvalidationCase", [&] { return disjointHostInvalidationCase(harness); }},
+        {"paddedLiveTargetCase", [&] { return paddedLiveTargetCase(harness); }},
+        {"partialTargetRefreshCase", [&] { return partialTargetRefreshCase(harness); }},
+        {"independentTargetResolveCase", [&] { return independentTargetResolveCase(harness); }},
+        {"opaqueSpriteRefreshCase", [&] { return opaqueSpriteRefreshCase(harness); }},
+    };
+    int failed = 0;
+    for (const auto &[name, run] : cases) {
+        const bool ok = run();
+        if (keepGoing) {
+            std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+            std::fflush(stdout);
+        }
+        if (!ok) {
+            ++failed;
+            if (!keepGoing)
+                return 1;
+        }
+    }
+    if (failed) {
+        std::printf("FAILED: %d of %zu cases\n", failed, std::size(cases));
         return 1;
+    }
 
     const dq8::gfx::SdlGpuStats stats = harness.gpu->stats();
     std::printf("PASS: SDL GPU raster (%s): batches=%llu draws=%llu "

@@ -67,6 +67,19 @@ int main(void)
     for (uint32_t i = 0; i < extCount; ++i)
         printf("  %s\n", exts[i].extensionName);
 
+    LOAD(NULL, vkEnumerateInstanceLayerProperties);
+    uint32_t layerCount = 0;
+    if (vkEnumerateInstanceLayerProperties)
+        vkEnumerateInstanceLayerProperties(&layerCount, NULL);
+    VkLayerProperties *layers = calloc(layerCount ? layerCount : 1, sizeof(*layers));
+    if (layerCount)
+        vkEnumerateInstanceLayerProperties(&layerCount, layers);
+    printf("instance layers (%u):\n", layerCount);
+    for (uint32_t i = 0; i < layerCount; ++i)
+        printf("  %s %u.%u.%u\n", layers[i].layerName, VK_VERSION_MAJOR(layers[i].specVersion),
+               VK_VERSION_MINOR(layers[i].specVersion), VK_VERSION_PATCH(layers[i].specVersion));
+    free(layers);
+
     const char *wanted[] = {"VK_KHR_surface", "VK_KHR_display", "VK_KHR_get_physical_device_properties2"};
     const char *enabled[3];
     uint32_t enabledCount = 0;
@@ -146,6 +159,39 @@ int main(void)
         for (uint32_t i = 0; i < m.memoryHeapCount; ++i)
             printf("  memory heap %u: %llu MB, flags 0x%x\n", i,
                    (unsigned long long)(m.memoryHeaps[i].size >> 20), m.memoryHeaps[i].flags);
+
+        // What the GS renderer needs from each format it uses (SDL GPU picks
+        // D32, then D24, then D16 for depth; the local-copy mapping is RGBA32UI).
+        LOAD(instance, vkGetPhysicalDeviceFormatProperties);
+        static const struct { VkFormat format; const char *name; } formats[] = {
+            {VK_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM"},
+            {VK_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8_UNORM"},
+            {VK_FORMAT_R32G32B32A32_UINT, "R32G32B32A32_UINT"},
+            {VK_FORMAT_R32_UINT, "R32_UINT"},
+            {VK_FORMAT_R8_UNORM, "R8_UNORM"},
+            {VK_FORMAT_D16_UNORM, "D16_UNORM"},
+            {VK_FORMAT_X8_D24_UNORM_PACK32, "X8_D24_UNORM_PACK32"},
+            {VK_FORMAT_D24_UNORM_S8_UINT, "D24_UNORM_S8_UINT"},
+            {VK_FORMAT_D32_SFLOAT, "D32_SFLOAT"},
+            {VK_FORMAT_D32_SFLOAT_S8_UINT, "D32_SFLOAT_S8_UINT"},
+        };
+        printf("  format features (optimal tiling): sampled S, linear filter L, colour target C, blend B, "
+               "depth target D, storage T, copy from F, copy to O\n");
+        for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i)
+        {
+            VkFormatProperties fp;
+            vkGetPhysicalDeviceFormatProperties(devs[d], formats[i].format, &fp);
+            const VkFormatFeatureFlags o = fp.optimalTilingFeatures;
+            printf("    %-20s 0x%08x %c%c%c%c%c%c%c%c\n", formats[i].name, o,
+                   (o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ? 'S' : '-',
+                   (o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 'L' : '-',
+                   (o & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) ? 'C' : '-',
+                   (o & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) ? 'B' : '-',
+                   (o & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? 'D' : '-',
+                   (o & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ? 'T' : '-',
+                   (o & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) ? 'F' : '-',
+                   (o & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) ? 'O' : '-');
+        }
 
         if (haveDisplay)
         {
