@@ -3369,6 +3369,10 @@ bool SdlGpuBackend::openWindow(const char *title, uint32_t width, uint32_t heigh
         return false;
     }
     setWindowIcon(m_impl->window);
+    // Handhelds (PS2X_FULLSCREEN=1, as the software window uses): the whole
+    // screen from the start.
+    if (const char *full = std::getenv("PS2X_FULLSCREEN"); full && full[0] == '1')
+        SDL_SetWindowFullscreen(m_impl->window, true);
     if (!SDL_ClaimWindowForGPUDevice(m_impl->device.handle(), m_impl->window)) {
         error = std::string("SDL_ClaimWindowForGPUDevice: ") + SDL_GetError();
         SDL_DestroyWindow(m_impl->window);

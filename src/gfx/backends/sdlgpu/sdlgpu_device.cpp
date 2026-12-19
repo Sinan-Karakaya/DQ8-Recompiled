@@ -1,5 +1,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 
+#include <cstdio>
+
 #include "gs_draw.frag.spv.h"
 #include "gs_draw.vert.spv.h"
 #include "gs_index8.frag.spv.h"
@@ -176,8 +178,27 @@ bool SdlGpuDevice::create(std::string &error) {
 #endif
     m_device = SDL_CreateGPUDevice(formats, false, nullptr);
     if (!m_device) {
-        error = std::string("SDL_CreateGPUDevice: ") + SDL_GetError();
-        return false;
+        // Small mobile GPUs (the PowerVR in the TrimUI Smart Pro) may lack
+        // the optional features SDL asks for by default; the GS draws need
+        // none of them, so try once more without.
+        const std::string firstError = SDL_GetError();
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+#ifdef DQ8_GFX_HAS_MSL
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
+#endif
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+        m_device = SDL_CreateGPUDeviceWithProperties(props);
+        SDL_DestroyProperties(props);
+        if (!m_device) {
+            error = std::string("SDL_CreateGPUDevice: ") + firstError +
+                    "; without optional features: " + SDL_GetError();
+            return false;
+        }
+        std::fprintf(stderr, "[gfx] GPU device created without the optional features (%s)\n",
+                     firstError.c_str());
     }
 
     for (SDL_GPUTextureFormat candidate : {SDL_GPU_TEXTUREFORMAT_D32_FLOAT,

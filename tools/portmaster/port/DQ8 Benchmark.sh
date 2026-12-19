@@ -133,11 +133,21 @@ DQ8_BENCH_THREADS=""
 echo "== settings" >> "$OUT/device.txt"
 env | grep -E "^DQ8_GS|^DQ8_BENCH|^PS2X" | sort >> "$OUT/device.txt"
 
+# What the device's Vulkan offers, with its stock loader setup and with our
+# manifest for the PowerVR driver (vkprobe.txt).
+if [ -x ./vkprobe ]; then
+  {
+    echo "== stock"; ./vkprobe 2>&1
+    echo "== with $GAMEDIR/vk/img_icd.json"; VK_ICD_FILENAMES="$GAMEDIR/vk/img_icd.json" ./vkprobe 2>&1
+  } > "$OUT/vkprobe.txt"
+fi
+
 $GPTOKEYB "dq8" &
 pm_platform_helper "$GAMEDIR/dq8"
 SUMMARY=""
 # Each DQ8_BENCH_THREADS entry is a raster thread count, optionally followed
-# by settings after colons: "ingame" for the in-game scene (the mouse in the
+# by settings after colons: "gpu" to draw with the GPU renderer (dq8-gpu,
+# Vulkan), "ingame" for the in-game scene (the mouse in the
 # forest, after the prologue; needs the prologue card), a frame skip ("2:auto", "2:1", "2:skip=auto"),
 # "pin=N" to give the game thread CPU N to itself (PS2X_GAME_CPU) and
 # "nice=N" for its priority (PS2X_GAME_NICE) and "audio" to record what the
@@ -149,7 +159,7 @@ RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; INGAME=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; INGAME=""; GPU=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -162,14 +172,15 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       audio) AUDIO=1 ;;
       nocache) NOCACHE=1 ;;
       ingame) INGAME=1 ;;
+      gpu) GPU=1 ;;
       *) SKIP="$OPT" ;;
     esac
   done
   RUNSCENE="$SCENE"
   [ -n "$INGAME" ] && [ "$SCENE" = prologue ] && RUNSCENE=ingame
-  LABEL="$RUNSCENE, $THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}"
+  LABEL="$RUNSCENE, ${GPU:+GPU renderer, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${INGAME:+-ingame}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${INGAME:+-ingame}${GPU:+-gpu}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
@@ -203,8 +214,26 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   [ -n "$CARD" ] && cp -r "$CARD/." "$GAMEDIR/bench/mc0/"
 
   echo "Benchmark ($SCENE, $LABEL) running; it quits by itself. Results: $RUN"
-  ./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en &
+  # "gpu": the build with the GPU renderer (SDL3 GPU on Vulkan), pointed at
+  # the PowerVR driver through our own loader manifest.
+  BIN=./dq8
+  GSARG=""
+  if [ -n "$GPU" ] && [ -x ./dq8-gpu ]; then
+    BIN=./dq8-gpu
+    GSARG="--gs=sdlgpu"
+    [ -f "$GAMEDIR/vk/img_icd.json" ] && export VK_ICD_FILENAMES="$GAMEDIR/vk/img_icd.json"
+    # The usual screenshots make the GPU renderer compose every frame on the
+    # CPU as well; take a picture of what was shown every 20 s instead.
+    unset DQ8_GFX_SCREENSHOT_DIR
+    export DQ8_GFX_NATIVE_CAPTURE="$RUN/shots/shown" DQ8_GFX_NATIVE_CAPTURE_SERIES=1
+  else
+    unset VK_ICD_FILENAMES DQ8_GFX_NATIVE_CAPTURE DQ8_GFX_NATIVE_CAPTURE_SERIES
+  fi
+  $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en $GSARG &
   DQ8_PID=$!
+  if [ -n "$DQ8_GFX_NATIVE_CAPTURE" ]; then
+    ( while kill -0 "$DQ8_PID" 2>/dev/null; do sleep 20; touch "$DQ8_GFX_NATIVE_CAPTURE.trigger"; done ) &
+  fi
   # Every 30 s, per thread: CPU time, time spent waiting for a CPU, and how
   # often it slept by itself or was pushed off (sched.txt).
   (
