@@ -212,6 +212,8 @@ private:
         size_t bytes = 0u;
     };
     std::vector<UploadBuffer> m_uploadPool;
+    // Next slot to wait for once the pool is full (oldest first).
+    size_t m_uploadNext = 0u;
     GsTextureCacheStats m_stats{};
 };
 

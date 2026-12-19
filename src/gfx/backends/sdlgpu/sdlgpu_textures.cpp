@@ -536,12 +536,43 @@ SDL_GPUTransferBuffer *GsTextureCache::takeUploadBuffer(size_t bytes) {
             return slot.buffer;
     }
 
+    // Sizes rounded up to a power of two (64 KiB at least), so a buffer
+    // left by one texture fits the next ones.
+    size_t rounded = 64u * 1024u;
+    while (rounded < bytes)
+        rounded *= 2u;
+
+    // A bounded pool. Each transfer buffer is its own device allocation (one
+    // mapping or more in the driver), and when the GPU runs behind, a pool
+    // that grows for every busy slot reaches tens of thousands of them in a
+    // heavy scene (DQ8's forest: the process ran out of mappings and the
+    // driver crashed). At the cap, wait for the oldest upload instead.
+    constexpr size_t kMaxUploadBuffers = 64u;
+    if (m_uploadPool.size() >= kMaxUploadBuffers) {
+        UploadBuffer &oldest = m_uploadPool[m_uploadNext % m_uploadPool.size()];
+        m_uploadNext = (m_uploadNext + 1u) % m_uploadPool.size();
+        if (oldest.fence != nullptr) {
+            SDL_WaitForGPUFences(device, true, &oldest.fence, 1u);
+            SDL_ReleaseGPUFence(device, oldest.fence);
+            oldest.fence = nullptr;
+        }
+        if (oldest.bytes >= bytes)
+            return oldest.buffer;
+        SDL_ReleaseGPUTransferBuffer(device, oldest.buffer);
+        SDL_GPUTransferBufferCreateInfo transferInfo{};
+        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        transferInfo.size = static_cast<uint32_t>(rounded);
+        oldest.buffer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
+        oldest.bytes = oldest.buffer ? rounded : 0u;
+        return oldest.buffer;
+    }
+
     SDL_GPUTransferBufferCreateInfo transferInfo{};
     transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = static_cast<uint32_t>(bytes);
+    transferInfo.size = static_cast<uint32_t>(rounded);
     SDL_GPUTransferBuffer *buffer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
     if (buffer)
-        m_uploadPool.push_back(UploadBuffer{buffer, nullptr, bytes});
+        m_uploadPool.push_back(UploadBuffer{buffer, nullptr, rounded});
     return buffer;
 }
 
