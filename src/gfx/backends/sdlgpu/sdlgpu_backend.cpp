@@ -2564,7 +2564,7 @@ struct SdlGpuBackend::Impl {
         };
         // Mirror readCircuit's valid texture view without changing ownership or
         // importing CPU pixels. Pending transfers and aliases use its fallback.
-        if (!valid(surface1) || !valid(surface2))
+        if (!valid(surface1) || !valid(surface2) || !device.ensureDisplayComposition())
             return false;
         const uint32_t width = std::max(circuit1.width, circuit2.width) * factor;
         const uint32_t height = std::max(circuit1.height, circuit2.height) * factor;
@@ -2587,6 +2587,10 @@ struct SdlGpuBackend::Impl {
         uniforms.format[1] = circuit2.psm;
         uniforms.format[2] = pmode.fixedAlpha;
         uniforms.format[3] = static_cast<uint32_t>(request.bgcolor);
+        uniforms.sizes[0] = surface1->width * surface1->scale;
+        uniforms.sizes[1] = surface1->height * surface1->scale;
+        uniforms.sizes[2] = surface2->width * surface2->scale;
+        uniforms.sizes[3] = surface2->height * surface2->scale;
         std::string error;
         if (!device.composeDisplay(surface1->texture, surface2->texture, presentSource,
                                    width, height, uniforms, preparingSlot->prepared, error)) {

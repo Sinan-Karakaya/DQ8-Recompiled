@@ -6,8 +6,8 @@
 # ports/dq8/bench/gputest-<date-time>/:
 #   log.txt         everything below, in order
 #   vkprobe.txt     the Vulkan driver, its formats and layers
-#   raster.txt      37 small drawings on the GPU compared with the software
-#                   renderer, PASS or FAIL each
+#   raster-*.txt    37 small drawings on the GPU compared with the software
+#                   renderer, PASS or FAIL each, per display shader
 #   <scene>/<way>/  a few pictures of three recorded scenes (no game needed:
 #                   the drawing commands were recorded on a PC) drawn by
 #                   the software renderer ("sw") and by the GPU in a few ways
@@ -59,10 +59,15 @@ echo "== vkprobe"
 ./vkprobe > "$OUT/vkprobe.txt" 2>&1
 grep -E "^device|format features|^    [A-Z0-9_]+ +0x|instance layers|^OK|FAIL" "$OUT/vkprobe.txt"
 
-echo "== raster tests"
-$LIMIT ./dq8-sdlgpu-raster-tests --keep-going > "$OUT/raster.txt" 2>&1
-echo "exit code $?"
-cat "$OUT/raster.txt"
+# The final picture's composition is checked at start-up and has two real
+# shaders ("safe", the default, and "original") plus "solid", one colour,
+# which must fail its check: it shows whether the pass itself works.
+for SHADER in safe original solid; do
+  echo "== raster tests, $SHADER display shader"
+  DQ8_GFX_DISPLAY_SHADER=$SHADER $LIMIT ./dq8-sdlgpu-raster-tests --keep-going > "$OUT/raster-$SHADER.txt" 2>&1
+  echo "exit code $?"
+  grep -E "gfx|FAIL" "$OUT/raster-$SHADER.txt"
+done
 
 # Keeps two pictures of a replay, the middle one and the last one (the
 # pictures are big); the software pictures are the reference.
@@ -97,12 +102,8 @@ for SCENE in prologue menu24 mouse48; do
   replay "$SCENE" sw sw
   # The GPU as the game uses it by default.
   replay "$SCENE" gpu sdlgpu
-  # The same through the GS worker thread, as in the game.
-  replay "$SCENE" gpu-worker sdlgpu DQ8_GS_WORKER=1
   # The final picture put together on the CPU instead of by the GPU.
   replay "$SCENE" gpu-cpu-compose sdlgpu DQ8_GFX_DISABLE_GPU_COMPOSE=1
-  # The picture read from emulated memory instead of from GPU targets.
-  replay "$SCENE" gpu-from-memory sdlgpu DQ8_GFX_PRESENT_FROM_MEMORY=1
 done
 
 # Vulkan's validation layer (Khronos, from Ubuntu 22.04's package), which

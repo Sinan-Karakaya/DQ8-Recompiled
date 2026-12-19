@@ -81,6 +81,7 @@ struct GsDisplayUniforms {
     uint32_t circuit1[4]{}; // native origin x/y, scaled output width/height
     uint32_t circuit2[4]{};
     uint32_t format[4]{}; // PSM1, PSM2, ALP, BGCOLOR
+    uint32_t sizes[4]{}; // circuit 1 texture width/height, circuit 2 texture width/height
 };
 
 // Feature bits in GsFragmentUniforms::control[0]; must match gs_draw.frag.
@@ -163,6 +164,11 @@ public:
                         SDL_GPUTexture *destination, uint32_t width, uint32_t height,
                         const GsDisplayUniforms &uniforms, SDL_GPUFence *&completed, std::string &error);
 
+    // Creates the composition pipeline and checks it once against the CPU
+    // result on a small test picture (some drivers compose nothing). False:
+    // the caller composes on the CPU.
+    bool ensureDisplayComposition();
+
     bool downloadTexture(SDL_GPUTexture *texture, uint32_t width, uint32_t height,
                          std::vector<uint8_t> &pixels, std::string &error) const;
 
@@ -187,6 +193,12 @@ private:
     SDL_GPUGraphicsPipeline *m_reinterpretPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_localCopyPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_displayPipeline = nullptr;
+    bool m_displayCompositionChecked = false;
+    bool createDisplayPipeline(int shader, std::string &error);
+    bool drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2, SDL_GPUTexture *destination,
+                     uint32_t width, uint32_t height, const GsDisplayUniforms &uniforms,
+                     SDL_GPUFence *&completed, std::string &error);
+    bool testDisplayComposition(std::string &detail);
     SDL_GPUGraphicsPipeline *m_index8Pipeline = nullptr;
     SDL_GPUTexture *m_index8Palette = nullptr;
     SDL_GPUTexture *m_index8Placement = nullptr;

@@ -299,6 +299,7 @@ void SdlGpuDevice::destroy() {
     if (m_displayPipeline)
         SDL_ReleaseGPUGraphicsPipeline(m_device, m_displayPipeline);
     m_displayPipeline = nullptr;
+    m_displayCompositionChecked = false;
     releaseIndex8();
     releaseLocalCopy();
     if (m_sampler)
