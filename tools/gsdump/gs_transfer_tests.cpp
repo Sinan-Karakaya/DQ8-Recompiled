@@ -169,6 +169,34 @@ bool hostToLocalChunkedCase() {
     return true;
 }
 
+// Odd row widths and origins for the 8- and 4-bit formats: a 4-bit byte then
+// straddles two rows (its high nibble starts the next one), which the CPU
+// backend's row-at-a-time unpacking has to carry over. Chunks stay whole bytes.
+bool hostToLocalOddWidthCase() {
+    uint32_t salt = 0x71u;
+    for (const FormatCase &format : kFormats) {
+        if (format.bitsPerPixel > 8u)
+            continue;
+        for (uint32_t width : {15u, 7u, 1u, 130u}) {
+            for (size_t chunk : {size_t{1u}, size_t{3u}, size_t{64u}, size_t{4096u}}) {
+                Harness harness(salt++);
+                const uint32_t height = 6u;
+                const size_t payloadBytes =
+                    (static_cast<size_t>(width) * height * format.bitsPerPixel) / 8u;
+                harness.begin(makeTransfer(0u, (88u << 5u) + 3u, 3u, format.psm, 61u, 29u,
+                                           width, height));
+                harness.upload(makePayload(payloadBytes, format.psm), chunk);
+                const std::string name = std::string("host->local odd ") + format.name +
+                                         " w=" + std::to_string(width) +
+                                         " chunk=" + std::to_string(chunk);
+                if (!harness.compare(name.c_str()))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 // GIF IMAGE data is one continuous byte stream, so a payload boundary can fall
 // anywhere -- including inside a packed pixel. Splitting a transfer must not
 // change what lands in local memory.
@@ -426,7 +454,7 @@ bool offsetPageMarkingCase() {
 } // namespace
 
 int main() {
-    if (!hostToLocalCase() || !hostToLocalChunkedCase() || !payloadCarryCase() ||
+    if (!hostToLocalCase() || !hostToLocalChunkedCase() || !hostToLocalOddWidthCase() || !payloadCarryCase() ||
         !ct24CarryCase() || !localToLocalCase() || !localToHostCase() ||
         !pageMarkingCase() || !offsetPageMarkingCase())
         return 1;
