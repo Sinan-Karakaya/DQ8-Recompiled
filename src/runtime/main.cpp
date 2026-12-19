@@ -277,7 +277,9 @@ int main(int argc, char **argv)
 
 #if defined(DQ8_GAME_PAL)
     // The PAL disc renders 512x512 for a TV to stretch to 4:3; show it that way
-    // unless the caller chose another aspect.
+    // unless the caller chose another aspect. Without one, the software window
+    // follows the game's Screen Size option instead (16:9 for Wide Screen).
+    const bool fixedDisplayAspect = std::getenv("PS2X_DISPLAY_ASPECT") != nullptr;
     setenv("PS2X_DISPLAY_ASPECT", "1.3333", 0);
     // SLES-53974 is the PAL release: 50 Hz vblank, so the game, its 25 fps
     // movies and CD streams run at their own pace. PS2X_VIDEO_MODE=NTSC
@@ -554,6 +556,13 @@ int main(int argc, char **argv)
         sdlWindowBackend->setGameWidescreenQuery(&dq8::gameScreenSize);
 #else
     const bool hasMenu = false;
+#endif
+#if defined(DQ8_GAME_PAL)
+    // The built-in (software) window: show the frame at 16:9 when the game is
+    // set to Wide Screen, which squeezes its 3D for a TV to stretch back out.
+    // The NTSC-U disc keeps square pixels unless PS2X_DISPLAY_ASPECT says so.
+    if (!fixedDisplayAspect && !runtime.hasExternalPresenter() && dq8::installScreenSizeProbe(runtime))
+        runtime.setDisplayAspectQuery([] { return dq8::gameScreenSize() == 1 ? 16.0f / 9.0f : 0.0f; });
 #endif
     [[maybe_unused]] const bool renderCounterReady =
         dq8::diagnostics::configureRenderCadenceProbe(runtime, hasMenu);
