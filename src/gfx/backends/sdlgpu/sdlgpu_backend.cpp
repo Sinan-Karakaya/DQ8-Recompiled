@@ -156,6 +156,9 @@ struct DrawBatch {
     // batch before it.
     bool feedback = false;
     bool snapshot = false;
+    // With `snapshot`: the GS pixels this batch and the ones sharing its
+    // snapshot sample, so the flush copies only that part of the target.
+    GsRegion snapshotRegion;
 
     // Everything except the vertex range; two consecutive primitives with the
     // same answer here can share one draw call. One that needs a snapshot of
@@ -946,7 +949,8 @@ struct SdlGpuBackend::Impl {
 
     // Copies a surface into its snapshot texture as part of a flush, after
     // the batches recorded before it.
-    SDL_GPUTexture *recordSnapshot(SDL_GPUCommandBuffer *commands, const GsSurface &surface) {
+    SDL_GPUTexture *recordSnapshot(SDL_GPUCommandBuffer *commands, const GsSurface &surface,
+                                   const GsRegion &region) {
         const uint32_t width = surface.width * surface.scale, height = surface.height * surface.scale;
         std::string error;
         SDL_GPUTexture *snapshot = feedbackTextureFor(width, height, error);
@@ -962,14 +966,35 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTextureLocation source{}, destination{};
         source.texture = surface.texture;
         destination.texture = snapshot;
-        SDL_CopyGPUTextureToTexture(copy, &source, &destination, width, height, 1u, true);
+        // Only the texels the sharing draws sample (DQ8's blur strips read a
+        // band of the frame, and the whole target was copied for each pass:
+        // ~25 MB of copies per frame in the forest). The rest of the snapshot
+        // is never read. DQ8_GFX_FEEDBACK_WHOLE=1 copies the whole target.
+        static const bool whole = std::getenv("DQ8_GFX_FEEDBACK_WHOLE") != nullptr;
+        const uint32_t scale = std::max(surface.scale, 1u);
+        uint32_t x0 = 0u, y0 = 0u, x1 = width, y1 = height;
+        if (!whole && !region.empty()) {
+            x0 = std::min(region.x0 * scale, width);
+            y0 = std::min(region.y0 * scale, height);
+            x1 = std::min(region.x1 * scale, width);
+            y1 = std::min(region.y1 * scale, height);
+        }
+        if (x0 >= x1 || y0 >= y1) {
+            x0 = y0 = 0u;
+            x1 = width;
+            y1 = height;
+        }
+        source.x = destination.x = x0;
+        source.y = destination.y = y0;
+        SDL_CopyGPUTextureToTexture(copy, &source, &destination, x1 - x0, y1 - y0, 1u, true);
         SDL_EndGPUCopyPass(copy);
         ++stats.feedbackCopies;
         return snapshot;
     }
 
     SDL_GPUTexture *snapshotFeedback(GsSurface &surface, std::string &error,
-                                     const FeedbackPadding &padding, CommandBuffer &ownedCommands) {
+                                     const FeedbackPadding &padding, CommandBuffer &ownedCommands,
+                                     const GsRegion &reads) {
         if (!flushDraws() || !targets->refresh(surface, error))
             return nullptr;
         // Padding regions are in GS pixels; an upscaled snapshot holds each
@@ -1049,8 +1074,27 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTextureLocation source{}, destination{};
         source.texture = surface.texture;
         destination.texture = feedbackTexture;
-        // Cycle the complete snapshot so submitted draws retain their version.
-        SDL_CopyGPUTextureToTexture(copy, &source, &destination, sourceWidth, sourceHeight, 1u, true);
+        // Cycle the snapshot so submitted draws retain their version. Only
+        // the texels this draw samples are copied (the padding below covers
+        // what lies past the target); DQ8_GFX_FEEDBACK_WHOLE=1 copies it all.
+        static const bool whole = std::getenv("DQ8_GFX_FEEDBACK_WHOLE") != nullptr;
+        uint32_t x0 = 0u, y0 = 0u, x1 = sourceWidth, y1 = sourceHeight;
+        if (!whole && !reads.empty()) {
+            x0 = std::min(reads.x0 * scale, sourceWidth);
+            y0 = std::min(reads.y0 * scale, sourceHeight);
+            x1 = std::min(reads.x1 * scale, sourceWidth);
+            y1 = std::min(reads.y1 * scale, sourceHeight);
+            if (x0 >= x1 || y0 >= y1) {
+                x0 = y0 = 0u;
+                x1 = sourceWidth;
+                y1 = sourceHeight;
+            }
+        }
+        source.x = destination.x = x0;
+        source.y = destination.y = y0;
+        SDL_CopyGPUTextureToTexture(copy, &source, &destination, x1 - x0, y1 - y0, 1u, true);
+        source.x = destination.x = 0u;
+        source.y = destination.y = 0u;
         if (padding.rightColumn && sourceHeight > 32u * scale) {
             source.y = 32u * scale;
             destination.x = sourceWidth;
@@ -1304,8 +1348,21 @@ struct SdlGpuBackend::Impl {
                 // pixels no earlier strip of the pass has drawn, so they can
                 // share one snapshot, and then one draw call.
                 draw.feedback = true;
+                const GsRegion reads = sampledTexels(batch, *color);
                 draw.snapshot = batches.empty() || !batches.back().feedback || batches.back().color != color ||
-                                sampledTexels(batch, *color).intersects(feedbackWritten);
+                                reads.intersects(feedbackWritten);
+                if (draw.snapshot) {
+                    draw.snapshotRegion = reads;
+                } else {
+                    // The batch that takes the shared snapshot copies these
+                    // texels too.
+                    for (size_t index = batches.size(); index-- > 0u;) {
+                        if (batches[index].snapshot) {
+                            batches[index].snapshotRegion.merge(reads);
+                            break;
+                        }
+                    }
+                }
                 textureScale = static_cast<float>(color->scale);
                 liveTargetTexa();
             } else if (directSample) {
@@ -1319,7 +1376,8 @@ struct SdlGpuBackend::Impl {
                     ++stats.textureFeedbackHazards;
                 else
                     ++stats.texturesFromLiveTargets;
-                texture = snapshotFeedback(*sampled, error, feedbackPadding, feedbackCommands);
+                texture = snapshotFeedback(*sampled, error, feedbackPadding, feedbackCommands,
+                                           sampledTexels(batch, *sampled));
                 if (!texture) {
                     if (!error.empty())
                         setError(std::move(error));
@@ -1594,7 +1652,7 @@ struct SdlGpuBackend::Impl {
             SDL_GPUTexture *sampledTexture = batch.source ? batch.source->texture : batch.texture;
             if (batch.snapshot) {
                 endPass();
-                sampledTexture = recordSnapshot(commands, *batch.color);
+                sampledTexture = recordSnapshot(commands, *batch.color, batch.snapshotRegion);
                 if (!sampledTexture)
                     return false;
             }

@@ -77,9 +77,22 @@ if(DQ8_GFX_SDL_TARGET)
         backends/sdlgpu/sdlgpu_input.cpp
         backends/sdlgpu/sdlgpu_targets.cpp
         backends/sdlgpu/sdlgpu_textures.cpp
+        backends/sdlgpu/sdlgpu_timing.cpp
         backends/sdlgpu/sdlgpu_window_icon.cpp
     )
     target_link_libraries(dq8_gfx_sdlgpu PUBLIC dq8_gfx_gs ${DQ8_GFX_SDL_TARGET})
+    # DQ8_GFX_TIMING=1 times every SDL GPU call the renderer makes
+    # (sdlgpu_timing.cpp); the calls are redirected at link time.
+    set(DQ8_GFX_TIMED_CALLS AcquireGPUCommandBuffer SubmitGPUCommandBuffer
+        SubmitGPUCommandBufferAndAcquireFence WaitForGPUFences BeginGPURenderPass EndGPURenderPass
+        BeginGPUCopyPass EndGPUCopyPass MapGPUTransferBuffer UnmapGPUTransferBuffer
+        CreateGPUTransferBuffer ReleaseGPUTransferBuffer CreateGPUTexture ReleaseGPUTexture
+        CreateGPUGraphicsPipeline UploadToGPUTexture DownloadFromGPUTexture CopyGPUTextureToTexture
+        DrawGPUPrimitives DrawGPUIndexedPrimitives BlitGPUTexture WaitAndAcquireGPUSwapchainTexture
+        UploadToGPUBuffer CreateGPUBuffer)
+    foreach(call IN LISTS DQ8_GFX_TIMED_CALLS)
+        target_link_options(dq8_gfx_sdlgpu INTERFACE "LINKER:--wrap=SDL_${call}")
+    endforeach()
     include("${DQ8_GFX_ROOT}/cmake/Dq8Icon.cmake")
     dq8_embed_window_icon(dq8_gfx_sdlgpu)
 

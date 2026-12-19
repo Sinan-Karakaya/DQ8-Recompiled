@@ -6,13 +6,12 @@
 # ports/dq8/bench/gputest-<date-time>/:
 #   log.txt         everything below, in order
 #   vkprobe.txt     the Vulkan driver, its formats and layers
-#   raster-*.txt    37 small drawings on the GPU compared with the software
-#                   renderer, PASS or FAIL each, per display shader
-#   <scene>/<way>/  a few pictures of three recorded scenes (no game needed:
+#   raster.txt      37 small drawings on the GPU compared with the software
+#                   renderer, PASS or FAIL each
+#   <scene>/<way>/  a few pictures of two recorded scenes (the prologue and
+#                   the forest) (no game needed:
 #                   the drawing commands were recorded on a PC) drawn by
 #                   the software renderer ("sw") and by the GPU in a few ways
-#   validation-*.txt  the same with Vulkan's validation layer, which names
-#                   any call this driver should not get
 # Needs ports/dq8/gputest/ from the diagnosis package.
 
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -59,15 +58,10 @@ echo "== vkprobe"
 ./vkprobe > "$OUT/vkprobe.txt" 2>&1
 grep -E "^device|format features|^    [A-Z0-9_]+ +0x|instance layers|^OK|FAIL" "$OUT/vkprobe.txt"
 
-# The final picture's composition is checked at start-up and has two real
-# shaders ("safe", the default, and "original") plus "solid", one colour,
-# which must fail its check: it shows whether the pass itself works.
-for SHADER in safe original solid; do
-  echo "== raster tests, $SHADER display shader"
-  DQ8_GFX_DISPLAY_SHADER=$SHADER $LIMIT ./dq8-sdlgpu-raster-tests --keep-going > "$OUT/raster-$SHADER.txt" 2>&1
-  echo "exit code $?"
-  grep -E "gfx|FAIL" "$OUT/raster-$SHADER.txt"
-done
+echo "== raster tests"
+$LIMIT ./dq8-sdlgpu-raster-tests --keep-going > "$OUT/raster.txt" 2>&1
+echo "exit code $?"
+grep -E "gfx|FAIL" "$OUT/raster.txt"
 
 # Keeps two pictures of a replay, the middle one and the last one (the
 # pictures are big); the software pictures are the reference.
@@ -97,30 +91,18 @@ replay() {
   keep_some "$dir"
 }
 
-for SCENE in prologue menu24 mouse48; do
+# DQ8_GFX_TIMING: how long each call into the GPU driver took, so the
+# report says where the GPU renderer's CPU time goes on this device.
+export DQ8_GFX_TIMING=1 DQ8_GFX_TIMING_EVERY=100000
+for SCENE in prologue forest8; do
   echo "== scene $SCENE"
   replay "$SCENE" sw sw
-  # The GPU as the game uses it by default.
   replay "$SCENE" gpu sdlgpu
-  # The final picture put together on the CPU instead of by the GPU.
-  replay "$SCENE" gpu-cpu-compose sdlgpu DQ8_GFX_DISABLE_GPU_COMPOSE=1
+  grep "gfx-timing" "$OUT/$SCENE/gpu/replay.txt"
 done
-
-# Vulkan's validation layer (Khronos, from Ubuntu 22.04's package), which
-# reports calls that break the Vulkan rules. Slow, so only the small tests.
-echo "== validation layer"
-export VK_LAYER_PATH="$TEST/layers"
-export LD_LIBRARY_PATH="$TEST/layers:$LD_LIBRARY_PATH"
-export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
-export VK_LOADER_DEBUG=warn
-$LIMIT ./vkprobe 2>&1 | grep -iE "layer|error|warn" | head -n 20
-$LIMIT ./dq8-sdlgpu-raster-tests --keep-going 2>&1 | head -n 4000 > "$OUT/validation-raster.txt"
-echo "raster with validation: $(grep -c 'Validation' "$OUT/validation-raster.txt") messages"
-mkdir -p "$OUT/validation-prologue"
-$LIMIT ./dq8-gs-trace-replay traces/prologue.trace sdlgpu "$OUT/validation-prologue/f" 2>&1 | head -n 4000 > "$OUT/validation-prologue.txt"
-keep_some "$OUT/validation-prologue"
-echo "prologue with validation: $(grep -c 'Validation' "$OUT/validation-prologue.txt") messages"
-grep -m 5 "Validation" "$OUT/validation-raster.txt" "$OUT/validation-prologue.txt"
+# The forest again with the old whole-picture copies, to compare.
+replay forest8 gpu-whole-copies sdlgpu DQ8_GFX_FEEDBACK_WHOLE=1
+grep "gfx-timing" "$OUT/forest8/gpu-whole-copies/replay.txt"
 
 sync
 echo "Done. Send the folder $OUT"

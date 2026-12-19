@@ -1,6 +1,55 @@
---- a/src/video/offscreen/SDL_offscreenvulkan.c	2026-12-19 18:57:17.178499521 +0000
-+++ b/src/video/offscreen/SDL_offscreenvulkan.c	2026-12-19 18:57:17.179651481 +0000
-@@ -56,6 +56,14 @@
+diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
+index f4da635..921fe37 100644
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -10861,6 +10861,20 @@ static bool VULKAN_Submit(
+         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
+     }
+ 
++    /* DQ8 port patch: SDL_VULKAN_WAIT_BEFORE_PRESENT=1 waits for the frame's
++       commands to finish before presenting. The TrimUI Smart Pro's PowerVR
++       display swapchain (VK_KHR_display) showed frames half drawn, in tile
++       steps, as if it did not wait for renderFinishedSemaphore. */
++    if (vulkanCommandBuffer->presentDataCount > 0 &&
++        SDL_GetHintBoolean("SDL_VULKAN_WAIT_BEFORE_PRESENT", false)) {
++        renderer->vkWaitForFences(
++            renderer->logicalDevice,
++            1,
++            &vulkanCommandBuffer->inFlightFence->fence,
++            VK_TRUE,
++            UINT64_MAX);
++    }
++
+     // Present, if applicable
+     for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
+         presentData = &vulkanCommandBuffer->presentDatas[j];
+diff --git a/src/video/offscreen/SDL_offscreenvideo.c b/src/video/offscreen/SDL_offscreenvideo.c
+index 0ff648f..0428304 100644
+--- a/src/video/offscreen/SDL_offscreenvideo.c
++++ b/src/video/offscreen/SDL_offscreenvideo.c
+@@ -129,6 +129,17 @@ static bool OFFSCREEN_VideoInit(SDL_VideoDevice *_this)
+     mode.format = SDL_PIXELFORMAT_XRGB8888;
+     mode.w = 1024;
+     mode.h = 768;
++    /* DQ8 port patch: SDL_OFFSCREEN_DISPLAY_MODE=WxH sets the desktop size, so a
++       fullscreen window (and with SDL_OFFSCREEN_VULKAN_DISPLAY its swapchain)
++       matches the real screen the Vulkan display plane covers. */
++    {
++        const char *size = SDL_GetHint("SDL_OFFSCREEN_DISPLAY_MODE");
++        int w = 0, h = 0;
++        if (size && SDL_sscanf(size, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
++            mode.w = w;
++            mode.h = h;
++        }
++    }
+     if (SDL_AddBasicVideoDisplay(&mode) == 0) {
+         return false;
+     }
+diff --git a/src/video/offscreen/SDL_offscreenvulkan.c b/src/video/offscreen/SDL_offscreenvulkan.c
+index 79c6f6d..f485486 100644
+--- a/src/video/offscreen/SDL_offscreenvulkan.c
++++ b/src/video/offscreen/SDL_offscreenvulkan.c
+@@ -56,6 +56,14 @@ SDL_ELF_NOTE_DLOPEN(
  #define DEFAULT_HANDLE RTLD_DEFAULT
  #endif
  
@@ -15,7 +64,7 @@
  /*Should the whole driver fail if it can't create a surface? Rendering to an offscreen buffer is still possible without a surface.
      At the time of writing. I need the driver to minimally work even if the surface extension isn't present.
      And account for the inability to create a surface on the consumer side.
-@@ -187,6 +195,15 @@
+@@ -187,6 +195,15 @@ char const *const *OFFSCREEN_Vulkan_GetInstanceExtensions(SDL_VideoDevice *_this
  #endif
  
      static const char *const returnExtensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME };
@@ -31,7 +80,7 @@
      if (count) {
  #       if (HEADLESS_SURFACE_EXTENSION_REQUIRED_TO_LOAD == 0)
          {
-@@ -234,6 +251,9 @@
+@@ -234,6 +251,9 @@ bool OFFSCREEN_Vulkan_CreateSurface(SDL_VideoDevice *_this,
      }
  
      PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)_this->vulkan_config.vkGetInstanceProcAddr;

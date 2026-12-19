@@ -18,9 +18,14 @@ mkdir -p "$WORK"
 # there. This patch lets the offscreen driver put its Vulkan surfaces on the
 # screen through VK_KHR_display (SDL_VIDEO_DRIVER=offscreen with
 # SDL_OFFSCREEN_VULKAN_DISPLAY=1).
-if ! grep -q SDL_OFFSCREEN_VULKAN_DISPLAY "$WORK/src/src/video/offscreen/SDL_offscreenvulkan.c"; then
-  patch -d "$WORK/src" -p1 < "$ROOT/tools/portmaster/sdl3-offscreen-vulkan-display.patch"
-fi
+# The same patch also sets the offscreen desktop size from
+# SDL_OFFSCREEN_DISPLAY_MODE=WxH (the swapchain follows the window size) and,
+# with SDL_VULKAN_WAIT_BEFORE_PRESENT=1, waits for a frame before presenting
+# it (the PowerVR's display swapchain showed half-drawn frames).
+# Applied to clean copies of the files it touches, so a newer version of the
+# patch replaces an older one.
+git -C "$WORK/src" checkout -- src/video/offscreen src/gpu/vulkan
+patch -d "$WORK/src" -p1 < "$ROOT/tools/portmaster/sdl3-offscreen-vulkan-display.patch"
 cmake -S "$WORK/src" -B "$WORK/arm" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/toolchains/linux-aarch64-clang.cmake" -DDQ8_SYSROOT="$DQ8_SYSROOT" \
   -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \

@@ -227,13 +227,19 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
     # screen through VK_KHR_display.
     if ! ls /usr/lib/libgbm.so* /usr/lib/*/libgbm.so* >/dev/null 2>&1; then
       export SDL_VIDEO_DRIVER=offscreen SDL_OFFSCREEN_VULKAN_DISPLAY=1
+      # The swapchain takes the window's size: make the (fullscreen) window
+      # the screen's size, and wait for each frame before it goes to the
+      # screen (the PowerVR showed frames half drawn).
+      export SDL_OFFSCREEN_DISPLAY_MODE="${DISPLAY_WIDTH:-1280}x${DISPLAY_HEIGHT:-720}"
+      export SDL_VULKAN_WAIT_BEFORE_PRESENT=1
     fi
     # The usual screenshots make the GPU renderer compose every frame on the
     # CPU as well; take a picture of what was shown every 20 s instead.
     unset DQ8_GFX_SCREENSHOT_DIR
     export DQ8_GFX_NATIVE_CAPTURE="$RUN/shots/shown" DQ8_GFX_NATIVE_CAPTURE_SERIES=1
   else
-    unset VK_ICD_FILENAMES DQ8_GFX_NATIVE_CAPTURE DQ8_GFX_NATIVE_CAPTURE_SERIES SDL_VIDEO_DRIVER SDL_OFFSCREEN_VULKAN_DISPLAY
+    unset VK_ICD_FILENAMES DQ8_GFX_NATIVE_CAPTURE DQ8_GFX_NATIVE_CAPTURE_SERIES SDL_VIDEO_DRIVER SDL_OFFSCREEN_VULKAN_DISPLAY \
+      SDL_OFFSCREEN_DISPLAY_MODE SDL_VULKAN_WAIT_BEFORE_PRESENT
   fi
   $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en $GSARG &
   DQ8_PID=$!
