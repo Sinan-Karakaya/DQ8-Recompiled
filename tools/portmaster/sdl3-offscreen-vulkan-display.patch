@@ -1,0 +1,43 @@
+--- a/src/video/offscreen/SDL_offscreenvulkan.c	2026-12-19 18:57:17.178499521 +0000
++++ b/src/video/offscreen/SDL_offscreenvulkan.c	2026-12-19 18:57:17.179651481 +0000
+@@ -56,6 +56,14 @@
+ #define DEFAULT_HANDLE RTLD_DEFAULT
+ #endif
+ 
++/* SDL_OFFSCREEN_VULKAN_DISPLAY=1: Vulkan surfaces are VK_KHR_display planes
++   (the real screen) instead of headless ones. DQ8 port patch, for handhelds
++   with a Vulkan driver but no libgbm (so no KMSDRM video driver). */
++static bool OFFSCREEN_Vulkan_UseDisplay(void)
++{
++    return SDL_GetHintBoolean("SDL_OFFSCREEN_VULKAN_DISPLAY", false);
++}
++
+ /*Should the whole driver fail if it can't create a surface? Rendering to an offscreen buffer is still possible without a surface.
+     At the time of writing. I need the driver to minimally work even if the surface extension isn't present.
+     And account for the inability to create a surface on the consumer side.
+@@ -187,6 +195,15 @@
+ #endif
+ 
+     static const char *const returnExtensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME };
++    if (OFFSCREEN_Vulkan_UseDisplay()) {
++        // Present on a VK_KHR_display plane, as KMSDRM would, for devices
++        // whose drm stack has no libgbm.
++        static const char *const displayExtensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME };
++        if (count) {
++            *count = SDL_arraysize(displayExtensions);
++        }
++        return displayExtensions;
++    }
+     if (count) {
+ #       if (HEADLESS_SURFACE_EXTENSION_REQUIRED_TO_LOAD == 0)
+         {
+@@ -234,6 +251,9 @@
+     }
+ 
+     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)_this->vulkan_config.vkGetInstanceProcAddr;
++    if (OFFSCREEN_Vulkan_UseDisplay()) {
++        return SDL_Vulkan_Display_CreateSurface(_this->vulkan_config.vkGetInstanceProcAddr, instance, allocator, surface);
++    }
+     PFN_vkCreateHeadlessSurfaceEXT vkCreateHeadlessSurfaceEXT =
+         (PFN_vkCreateHeadlessSurfaceEXT)vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT");
+     VkHeadlessSurfaceCreateInfoEXT createInfo;

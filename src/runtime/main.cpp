@@ -312,6 +312,12 @@ int main(int argc, char **argv)
     if (rasterBackend == "sdlgpu")
     {
         sdlBackend = dq8::gfx::createSdlGpuBackend(backendError);
+        if (!sdlBackend)
+        {
+            // Said now as well: if the software fallback cannot open a
+            // window either, the process ends before the later message.
+            std::fprintf(stderr, "[dq8] --gs=sdlgpu: %s\n", backendError.c_str());
+        }
         if (sdlBackend)
         {
             dq8::ui::Settings settings;

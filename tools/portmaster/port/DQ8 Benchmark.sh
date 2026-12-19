@@ -222,12 +222,18 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
     BIN=./dq8-gpu
     GSARG="--gs=sdlgpu"
     [ -f "$GAMEDIR/vk/img_icd.json" ] && export VK_ICD_FILENAMES="$GAMEDIR/vk/img_icd.json"
+    # Knulli has no libgbm, so SDL's KMSDRM driver cannot start: use the
+    # offscreen driver, whose Vulkan surface our SDL3 patch puts on the
+    # screen through VK_KHR_display.
+    if ! ls /usr/lib/libgbm.so* /usr/lib/*/libgbm.so* >/dev/null 2>&1; then
+      export SDL_VIDEO_DRIVER=offscreen SDL_OFFSCREEN_VULKAN_DISPLAY=1
+    fi
     # The usual screenshots make the GPU renderer compose every frame on the
     # CPU as well; take a picture of what was shown every 20 s instead.
     unset DQ8_GFX_SCREENSHOT_DIR
     export DQ8_GFX_NATIVE_CAPTURE="$RUN/shots/shown" DQ8_GFX_NATIVE_CAPTURE_SERIES=1
   else
-    unset VK_ICD_FILENAMES DQ8_GFX_NATIVE_CAPTURE DQ8_GFX_NATIVE_CAPTURE_SERIES
+    unset VK_ICD_FILENAMES DQ8_GFX_NATIVE_CAPTURE DQ8_GFX_NATIVE_CAPTURE_SERIES SDL_VIDEO_DRIVER SDL_OFFSCREEN_VULKAN_DISPLAY
   fi
   $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en $GSARG &
   DQ8_PID=$!

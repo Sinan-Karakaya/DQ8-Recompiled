@@ -5,7 +5,7 @@
 # Then configure with
 #   cmake --preset linux-arm64-portmaster -B build/arm64-gpu \
 #     -DSDL2_DIR=$PWD/cmake/sdl3-as-sdl2 -DSDL3_DIR=$DQ8_SYSROOT/usr/local/lib/cmake/SDL3 ...
-# Only libc and libm stay dynamic: SDL3 opens libdrm, libgbm, libvulkan,
+# Only libc and libm stay dynamic: SDL3 opens libdrm, libgbm (if any), libvulkan,
 # EGL and the sound libraries itself at run time, from the device.
 set -e
 : "${DQ8_SYSROOT:?set DQ8_SYSROOT to the aarch64 sysroot}"
@@ -14,6 +14,13 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${SDL3_WORK:-/tmp/sdl3-build}
 mkdir -p "$WORK"
 [ -d "$WORK/src" ] || git clone --depth 1 -b "$TAG" https://github.com/libsdl-org/SDL.git "$WORK/src"
+# The TrimUI's Knulli has no libgbm, so SDL's KMSDRM driver cannot start
+# there. This patch lets the offscreen driver put its Vulkan surfaces on the
+# screen through VK_KHR_display (SDL_VIDEO_DRIVER=offscreen with
+# SDL_OFFSCREEN_VULKAN_DISPLAY=1).
+if ! grep -q SDL_OFFSCREEN_VULKAN_DISPLAY "$WORK/src/src/video/offscreen/SDL_offscreenvulkan.c"; then
+  patch -d "$WORK/src" -p1 < "$ROOT/tools/portmaster/sdl3-offscreen-vulkan-display.patch"
+fi
 cmake -S "$WORK/src" -B "$WORK/arm" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/toolchains/linux-aarch64-clang.cmake" -DDQ8_SYSROOT="$DQ8_SYSROOT" \
   -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
