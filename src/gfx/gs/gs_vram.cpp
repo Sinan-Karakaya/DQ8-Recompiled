@@ -2,6 +2,7 @@
 
 #include "runtime/gs/gs_types.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/ps2_gs_psmct32.h"
 
 #include <algorithm>
 #include <mutex>
@@ -104,6 +105,58 @@ void gsMarkPages(GsPageSet &pages,
     const uint32_t lastColumn = (x + width - 1u) / extent.width;
     const uint32_t lastRow = (y + height - 1u) / extent.height;
     const uint32_t basePage = baseBlock >> 5u;
+    const uint32_t baseBlockOffset = baseBlock & 31u;
+    const uint32_t p = psm & 0x3fu;
+    const bool usesCt32Blocks =
+        p == GS_PSM_CT32 || p == GS_PSM_CT24 || p == GS_PSM_T8H ||
+        p == GS_PSM_T4HL || p == GS_PSM_T4HH;
+
+    if (baseBlockOffset == 0u) {
+        for (uint32_t row = y / extent.height; row <= lastRow; ++row) {
+            for (uint32_t column = x / extent.width; column <= lastColumn; ++column) {
+                const uint32_t page = basePage + row * pagesPerRow + column;
+                pages.set(page % kGsPageCount);
+            }
+        }
+        return;
+    }
+
+    if (usesCt32Blocks) {
+        const uint32_t endX = x + width;
+        const uint32_t endY = y + height;
+        for (uint32_t row = y / extent.height; row <= lastRow; ++row) {
+            const uint32_t py0 = std::max(y, row * extent.height);
+            const uint32_t py1 = std::min(endY, (row + 1u) * extent.height);
+            const uint32_t by0 = (py0 & 31u) >> 3u;
+            const uint32_t by1 = ((py1 - 1u) & 31u) >> 3u;
+            for (uint32_t column = x / extent.width; column <= lastColumn; ++column) {
+                const uint32_t px0 = std::max(x, column * extent.width);
+                const uint32_t px1 = std::min(endX, (column + 1u) * extent.width);
+                const uint32_t bx0 = (px0 & 63u) >> 3u;
+                const uint32_t bx1 = ((px1 - 1u) & 63u) >> 3u;
+                const uint32_t page = basePage + row * pagesPerRow + column;
+                bool touchedBase = false;
+                bool touchedNext = false;
+                for (uint32_t by = by0; by <= by1; ++by) {
+                    for (uint32_t bx = bx0; bx <= bx1; ++bx) {
+                        const uint32_t blockId =
+                            baseBlockOffset + GSPSMCT32::blockTable32[by][bx];
+                        if (blockId >= 32u)
+                            touchedNext = true;
+                        else
+                            touchedBase = true;
+                    }
+                    if (touchedBase && touchedNext)
+                        break;
+                }
+                if (touchedBase)
+                    pages.set(page % kGsPageCount);
+                if (touchedNext)
+                    pages.set((page + 1u) % kGsPageCount);
+            }
+        }
+        return;
+    }
 
     for (uint32_t row = y / extent.height; row <= lastRow; ++row) {
         for (uint32_t column = x / extent.width; column <= lastColumn; ++column) {
@@ -111,8 +164,7 @@ void gsMarkPages(GsPageSet &pages,
             pages.set(page % kGsPageCount);
             // A block base inside a page pushes the tail of the rectangle into
             // the next one.
-            if ((baseBlock & 31u) != 0u)
-                pages.set((page + 1u) % kGsPageCount);
+            pages.set((page + 1u) % kGsPageCount);
         }
     }
 }

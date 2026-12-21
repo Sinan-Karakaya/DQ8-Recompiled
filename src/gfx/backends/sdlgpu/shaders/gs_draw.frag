@@ -99,7 +99,7 @@ int wrapAxis(int texel, uint mode, int size, int regionMin, int regionMax) {
 // plane separate. Negative when unused.
 vec2 g_plane = vec2(-1.0);
 
-vec4 fetchTexelAt(ivec2 texel, vec2 subTexel) {
+vec4 fetchTexelAt(ivec2 texel, vec2 subTexel, ivec2 texDim) {
     const ivec2 size = ivec2(params.textureSize.xy);
     const uint wrapU = params.control.w & 3u;
     const uint wrapV = (params.control.w >> 2u) & 3u;
@@ -116,7 +116,7 @@ vec4 fetchTexelAt(ivec2 texel, vec2 subTexel) {
     // Within the bound texture too: an upscaled target's sub-pixels past the
     // GS's last sample may reach a texel beyond the target, which the CPU
     // side does not pad when the GS itself never reads it.
-    const ivec2 bound = min(size * scale, textureSize(gsTexture, 0)) - 1;
+    const ivec2 bound = min(size * scale, texDim) - 1;
     vec4 color = texelFetch(gsTexture, clamp(physical, ivec2(0), bound), 0);
     const uint format = uint(params.misc.z);
     if (format != 0u) {
@@ -133,9 +133,9 @@ vec4 fetchTexelAt(ivec2 texel, vec2 subTexel) {
     return color;
 }
 
-vec4 fetchTexel(ivec2 texel) {
+vec4 fetchTexel(ivec2 texel, ivec2 texDim) {
     // Centre of the GS texel: the right point for a corner of a bilinear tap.
-    return fetchTexelAt(texel, vec2(0.5));
+    return fetchTexelAt(texel, vec2(0.5), texDim);
 }
 
 // The GS interpolates texture coordinates in fixed point, so a 1:1 copy lands
@@ -146,6 +146,7 @@ vec4 fetchTexel(ivec2 texel) {
 // precision, so no coordinate the GS could produce rounds differently.
 const float POINT_SAMPLE_BIAS = 1.0 / 256.0;
 
+#ifdef DQ8_ENABLE_SMOOTH_2D
 // Catmull-Rom weights for the taps at -1, 0, 1, 2 around the fraction f in
 // [0,1). They sum to 1 for every f.
 vec4 catmullRomWeights(float f) {
@@ -155,6 +156,15 @@ vec4 catmullRomWeights(float f) {
                 1.5 * f3 - 2.5 * f2 + 1.0,
                 -1.5 * f3 + 2.0 * f2 + 0.5 * f,
                 0.5 * f3 - 0.5 * f2);
+}
+
+// Fast fetch for FLAG_SMOOTH_2D sprites: smoothCandidate guarantees a cached
+// texture (misc.y == 1, misc.z == 0, REPEAT/CLAMP wrap) and gsSpriteMap
+// guarantees rectMin..rectMax is strictly inside [0, textureSize - 1].
+// Callers already clamp to [rectMin, rectMax], so no wrap/scale/format checks
+// are needed here.
+vec4 fetchSmoothTexel(ivec2 texel) {
+    return texelFetch(gsTexture, texel, 0);
 }
 
 // Smooth 2D sprite sample: a 4x4 Catmull-Rom over GS texels, where every tap
@@ -175,6 +185,10 @@ vec4 sampleSmooth2d(vec2 texel, float steepness) {
         f = clamp((f - 0.5) * steepness + 0.5, 0.0, 1.0);
     const vec4 wx = catmullRomWeights(f.x);
     const vec4 wy = catmullRomWeights(f.y);
+    const bool tcc = (params.control.x & FLAG_TCC) != 0u;
+
+    const ivec4 xs = clamp(corner.x + ivec4(-1, 0, 1, 2), rectMin.x, rectMax.x);
+    const ivec4 ys = clamp(corner.y + ivec4(-1, 0, 1, 2), rectMin.y, rectMax.y);
 
     vec3 rgbSum = vec3(0.0);
     vec3 rgbPremultiplied = vec3(0.0);
@@ -183,28 +197,36 @@ vec4 sampleSmooth2d(vec2 texel, float steepness) {
     vec3 rgbHigh = vec3(0.0);
     float alphaLow = 1.0;
     float alphaHigh = 0.0;
+
     for (int j = 0; j < 4; ++j) {
-        for (int i = 0; i < 4; ++i) {
-            const vec4 tap = fetchTexel(clamp(corner + ivec2(i - 1, j - 1), rectMin, rectMax));
-            const float w = wx[i] * wy[j];
-            rgbSum += w * tap.rgb;
-            rgbPremultiplied += w * tap.rgb * tap.a;
-            alphaSum += w * tap.a;
-            if (i >= 1 && i <= 2 && j >= 1 && j <= 2) {
-                rgbLow = min(rgbLow, tap.rgb);
-                rgbHigh = max(rgbHigh, tap.rgb);
-                alphaLow = min(alphaLow, tap.a);
-                alphaHigh = max(alphaHigh, tap.a);
-            }
+        const int y = ys[j];
+        const float wj = wy[j];
+        const vec4 t0 = fetchSmoothTexel(ivec2(xs.x, y));
+        const vec4 t1 = fetchSmoothTexel(ivec2(xs.y, y));
+        const vec4 t2 = fetchSmoothTexel(ivec2(xs.z, y));
+        const vec4 t3 = fetchSmoothTexel(ivec2(xs.w, y));
+
+        const vec3 rowRgb = wx.x * t0.rgb + wx.y * t1.rgb + wx.z * t2.rgb + wx.w * t3.rgb;
+        const float rowA = wx.x * t0.a + wx.y * t1.a + wx.z * t2.a + wx.w * t3.a;
+        rgbSum += wj * rowRgb;
+        alphaSum += wj * rowA;
+        if (tcc) {
+            const vec3 rowPm = wx.x * t0.rgb * t0.a + wx.y * t1.rgb * t1.a +
+                               wx.z * t2.rgb * t2.a + wx.w * t3.rgb * t3.a;
+            rgbPremultiplied += wj * rowPm;
+        }
+        if (j == 1 || j == 2) {
+            rgbLow = min(rgbLow, min(t1.rgb, t2.rgb));
+            rgbHigh = max(rgbHigh, max(t1.rgb, t2.rgb));
+            alphaLow = min(alphaLow, min(t1.a, t2.a));
+            alphaHigh = max(alphaHigh, max(t1.a, t2.a));
         }
     }
 
     // Premultiplied colour avoids dark fringes at a transparent edge when TCC
     // is on. Near zero alpha the division is unstable, so fall back to the
     // plain sum.
-    vec3 rgb = rgbSum;
-    if ((params.control.x & FLAG_TCC) != 0u && alphaSum >= 1.0 / 512.0)
-        rgb = rgbPremultiplied / alphaSum;
+    vec3 rgb = (tcc && alphaSum >= 1.0 / 512.0) ? (rgbPremultiplied / alphaSum) : rgbSum;
     rgb = clamp(rgb, rgbLow, rgbHigh);
     const float a = clamp(alphaSum, alphaLow, alphaHigh);
     return vec4(rgb, a);
@@ -238,12 +260,14 @@ bool mmpxTcc;
 // texel, so all transparent texels compare equal. Without TCC every texel is
 // opaque.
 vec4 mmpxKey(vec4 texel) {
-    const float an = mmpxTcc ? min(texel.a * 255.0 / 128.0, 1.0) : 1.0;
+    if (!mmpxTcc)
+        return vec4(texel.rgb, 1.0);
+    const float an = min(texel.a * (255.0 / 128.0), 1.0);
     return an == 0.0 ? vec4(0.0) : vec4(texel.rgb, an);
 }
 
 vec4 mmpxKeyAt(ivec2 p) {
-    return mmpxKey(fetchTexel(clamp(p, mmpxRectMin, mmpxRectMax)));
+    return mmpxKey(fetchSmoothTexel(clamp(p, mmpxRectMin, mmpxRectMax)));
 }
 
 // Luma of a key. A transparent texel is a sentinel above every colour.
@@ -291,7 +315,8 @@ vec4 sampleMmpx(vec2 texel) {
     const ivec2 oG = ivec2(-1, 1), oH = ivec2(0, 1), oI = ivec2(1, 1);
     const ivec2 oP = ivec2(0, -2), oQ = ivec2(-2, 0), oR = ivec2(2, 0), oS = ivec2(0, 2);
 
-    const vec4 kE = mmpxKeyAt(e + oE);
+    const vec4 tE = fetchSmoothTexel(e);
+    const vec4 kE = mmpxKey(tE);
     const vec4 kA = mmpxKeyAt(e + oA);
     const vec4 kB = mmpxKeyAt(e + oB);
     const vec4 kC = mmpxKeyAt(e + oC);
@@ -300,15 +325,16 @@ vec4 sampleMmpx(vec2 texel) {
     const vec4 kG = mmpxKeyAt(e + oG);
     const vec4 kH = mmpxKeyAt(e + oH);
     const vec4 kI = mmpxKeyAt(e + oI);
+
+    // Nearest neighbour when the 3x3 block is flat (skips distance-2 fetches).
+    if (mmpxSame(kE, kA) && mmpxSame(kE, kB) && mmpxSame(kE, kC) && mmpxSame(kE, kD) &&
+        mmpxSame(kE, kF) && mmpxSame(kE, kG) && mmpxSame(kE, kH) && mmpxSame(kE, kI))
+        return tE;
+
     const vec4 kP = mmpxKeyAt(e + oP);
     const vec4 kQ = mmpxKeyAt(e + oQ);
     const vec4 kR = mmpxKeyAt(e + oR);
     const vec4 kS = mmpxKeyAt(e + oS);
-
-    // Nearest neighbour when the 3x3 block is flat.
-    if (mmpxSame(kE, kA) && mmpxSame(kE, kB) && mmpxSame(kE, kC) && mmpxSame(kE, kD) &&
-        mmpxSame(kE, kF) && mmpxSame(kE, kG) && mmpxSame(kE, kH) && mmpxSame(kE, kI))
-        return fetchTexel(e);
 
     const float Bl = mmpxLuma(kB);
     const float Dl = mmpxLuma(kD);
@@ -361,7 +387,7 @@ vec4 sampleMmpx(vec2 texel) {
 
     // The quadrant of the texel picks the neighbour it is drawn from.
     const ivec2 pick = quad.x < 0.5 ? (quad.y < 0.5 ? J : L) : (quad.y < 0.5 ? K : M);
-    return fetchTexel(clamp(e + pick, mmpxRectMin, mmpxRectMax));
+    return fetchSmoothTexel(clamp(e + pick, mmpxRectMin, mmpxRectMax));
 }
 
 // ScaleFX, kernel 3. The bound texture is the ScaleFX result of the palette
@@ -373,18 +399,23 @@ const ivec2 SCALEFX_OFFSETS[9] = ivec2[9](ivec2(0, 0), ivec2(-1, 0), ivec2(-2, 0
                                           ivec2(2, 0), ivec2(0, -1), ivec2(0, -2), ivec2(0, 1),
                                           ivec2(0, 2));
 
-// One subpixel of the 3x3 plane, sub in subpixels (already held to the rect).
-vec4 scaleFxSubpixel(ivec2 sub, int labelRow, ivec2 rectMin, ivec2 rectMax) {
-    const ivec2 e = sub / ivec2(3);
-    const ivec2 fp = sub - ivec2(3) * e;
-    const vec4 label = texelFetch(gsTexture, e + ivec2(0, labelRow), 0);
+// Fetch a subpixel using a preloaded label for texel `e`.
+vec4 scaleFxSubpixelWithLabel(ivec2 e, ivec2 fp, vec4 label, ivec2 rectMin, ivec2 rectMax) {
     const ivec4 k = ivec4(floor(label * 80.0 + 0.5));
     const ivec4 crn = k % ivec4(9);
     const ivec4 mid = k / ivec4(9);
     // Grid, row by row: corners and mids around the centre (which is 0).
     const int grid[9] = int[9](crn.x, mid.x, crn.y, mid.w, 0, mid.y, crn.w, mid.z, crn.z);
     const int cell = grid[fp.y * 3 + fp.x];
-    return fetchTexel(clamp(e + SCALEFX_OFFSETS[cell], rectMin, rectMax));
+    return fetchSmoothTexel(clamp(e + SCALEFX_OFFSETS[cell], rectMin, rectMax));
+}
+
+// One subpixel of the 3x3 plane, sub in subpixels (already held to the rect).
+vec4 scaleFxSubpixel(ivec2 sub, int labelRow, ivec2 rectMin, ivec2 rectMax) {
+    const ivec2 e = sub / ivec2(3);
+    const ivec2 fp = sub - ivec2(3) * e;
+    const vec4 label = texelFetch(gsTexture, e + ivec2(0, labelRow), 0);
+    return scaleFxSubpixelWithLabel(e, fp, label, rectMin, rectMax);
 }
 
 // Sharp bilinear over the 3x3 subpixel plane: the transition between two
@@ -415,10 +446,56 @@ vec4 sampleScaleFx(vec2 texel) {
     const ivec2 c0 = clamp(corner, lo, hi);
     const ivec2 c1 = clamp(corner + ivec2(1), lo, hi);
 
-    const vec4 s00 = scaleFxSubpixel(ivec2(c0.x, c0.y), labelRow, rectMin, rectMax);
-    const vec4 s10 = scaleFxSubpixel(ivec2(c1.x, c0.y), labelRow, rectMin, rectMax);
-    const vec4 s01 = scaleFxSubpixel(ivec2(c0.x, c1.y), labelRow, rectMin, rectMax);
-    const vec4 s11 = scaleFxSubpixel(ivec2(c1.x, c1.y), labelRow, rectMin, rectMax);
+    // Fast paths: skip zero-weight taps, use unsigned scalar division by 3
+    // (coordinates are clamped >= 0), and reuse label fetches when taps share
+    // the same source texel (common at high internal scales).
+    const bool needX = (c0.x != c1.x) && (g.x > 0.0);
+    const bool needY = (c0.y != c1.y) && (g.y > 0.0);
+    const int ex0 = int(uint(c0.x) / 3u);
+    const int fx0 = c0.x - 3 * ex0;
+    const int ey0 = int(uint(c0.y) / 3u);
+    const int fy0 = c0.y - 3 * ey0;
+    const ivec2 e00 = ivec2(ex0, ey0);
+    const vec4 label00 = texelFetch(gsTexture, ivec2(ex0, ey0 + labelRow), 0);
+    const vec4 s00 = scaleFxSubpixelWithLabel(e00, ivec2(fx0, fy0), label00, rectMin, rectMax);
+    if (!needX && !needY)
+        return s00;
+
+    int ex1 = ex0;
+    int fx1 = fx0;
+    vec4 s10 = s00;
+    if (needX) {
+        ex1 = int(uint(c1.x) / 3u);
+        fx1 = c1.x - 3 * ex1;
+        const vec4 label10 = (ex1 == ex0) ? label00 : texelFetch(gsTexture, ivec2(ex1, ey0 + labelRow), 0);
+        s10 = scaleFxSubpixelWithLabel(ivec2(ex1, ey0), ivec2(fx1, fy0), label10, rectMin, rectMax);
+    }
+    if (!needY) {
+        const float wx0 = 1.0 - g.x;
+        const float wx1 = g.x;
+        const float alphaSum = wx0 * s00.a + wx1 * s10.a;
+        vec3 rgb = wx0 * s00.rgb + wx1 * s10.rgb;
+        if (tcc && alphaSum >= 1.0 / 512.0)
+            rgb = (wx0 * s00.rgb * s00.a + wx1 * s10.rgb * s10.a) / alphaSum;
+        return vec4(rgb, alphaSum);
+    }
+
+    const int ey1 = int(uint(c1.y) / 3u);
+    const int fy1 = c1.y - 3 * ey1;
+    const vec4 label01 = (ey1 == ey0) ? label00 : texelFetch(gsTexture, ivec2(ex0, ey1 + labelRow), 0);
+    const vec4 s01 = scaleFxSubpixelWithLabel(ivec2(ex0, ey1), ivec2(fx0, fy1), label01, rectMin, rectMax);
+    if (!needX) {
+        const float wy0 = 1.0 - g.y;
+        const float wy1 = g.y;
+        const float alphaSum = wy0 * s00.a + wy1 * s01.a;
+        vec3 rgb = wy0 * s00.rgb + wy1 * s01.rgb;
+        if (tcc && alphaSum >= 1.0 / 512.0)
+            rgb = (wy0 * s00.rgb * s00.a + wy1 * s01.rgb * s01.a) / alphaSum;
+        return vec4(rgb, alphaSum);
+    }
+
+    const vec4 label11 = (ex1 == ex0) ? label01 : texelFetch(gsTexture, ivec2(ex1, ey1 + labelRow), 0);
+    const vec4 s11 = scaleFxSubpixelWithLabel(ivec2(ex1, ey1), ivec2(fx1, fy1), label11, rectMin, rectMax);
     const vec4 w = vec4((1.0 - g.x) * (1.0 - g.y), g.x * (1.0 - g.y), (1.0 - g.x) * g.y, g.x * g.y);
 
     const float alphaSum = w.x * s00.a + w.y * s10.a + w.z * s01.a + w.w * s11.a;
@@ -429,6 +506,7 @@ vec4 sampleScaleFx(vec2 texel) {
                w.w * s11.rgb * s11.a) / alphaSum;
     return vec4(rgb, alphaSum);
 }
+#endif
 
 vec4 sampleTexture() {
     vec2 texel;
@@ -442,6 +520,7 @@ vec4 sampleTexture() {
         texel = (vTexCoord / q) * params.textureSize.xy;
     }
 
+#ifdef DQ8_ENABLE_SMOOTH_2D
     if ((params.control.x & FLAG_SMOOTH_2D) != 0u) {
         const uint kernel = (params.control.x >> 8u) & 3u;
         if (kernel == SMOOTH_KERNEL_MMPX)
@@ -452,6 +531,9 @@ vec4 sampleTexture() {
             return sampleSmooth2d(texel, SHARP_STEEPNESS);
         return sampleSmooth2d(texel, 1.0);
     }
+#endif
+
+    const ivec2 texDim = textureSize(gsTexture, 0);
 
     if ((params.control.x & FLAG_NATIVE_GRID) != 0u) {
         // Move the coordinate to where the GS samples this native pixel:
@@ -472,7 +554,7 @@ vec4 sampleTexture() {
 
     if ((params.control.x & FLAG_LINEAR) == 0u) {
         const vec2 base = floor(texel + POINT_SAMPLE_BIAS);
-        return fetchTexelAt(ivec2(base), texel - base);
+        return fetchTexelAt(ivec2(base), texel - base, texDim);
     }
 
     // An upscaled render target filtered across its own physical texels, as
@@ -485,6 +567,17 @@ vec4 sampleTexture() {
         const vec2 physical = texel * float(sourceScale) - 0.5;
         const ivec2 first = ivec2(floor(physical));
         const vec2 weight = physical - vec2(first);
+        const ivec2 scaledSize = ivec2(params.textureSize.xy) * sourceScale;
+        if (uint(params.misc.z) == 0u &&
+            ((params.control.w & 2u) == 0u) && ((params.control.w & 8u) == 0u) &&
+            all(greaterThanEqual(first, ivec2(0))) && all(lessThan(first + 1, scaledSize))) {
+            const ivec2 bound = min(scaledSize, texDim) - 1;
+            const vec4 c00 = texelFetch(gsTexture, clamp(first, ivec2(0), bound), 0);
+            const vec4 c10 = texelFetch(gsTexture, clamp(first + ivec2(1, 0), ivec2(0), bound), 0);
+            const vec4 c01 = texelFetch(gsTexture, clamp(first + ivec2(0, 1), ivec2(0), bound), 0);
+            const vec4 c11 = texelFetch(gsTexture, clamp(first + ivec2(1, 1), ivec2(0), bound), 0);
+            return mix(mix(c00, c10, weight.x), mix(c01, c11, weight.x), weight.y);
+        }
         vec4 taps[4];
         for (int i = 0; i < 4; ++i) {
             const ivec2 p = first + ivec2(i & 1, i >> 1);
@@ -493,7 +586,7 @@ vec4 sampleTexture() {
             // like the GS's.
             const ivec2 gsTexel = (p - (sourceScale - 1) * ivec2(lessThan(p, ivec2(0)))) / sourceScale;
             const vec2 sub = (vec2(p - gsTexel * sourceScale) + 0.5) / float(sourceScale);
-            taps[i] = fetchTexelAt(gsTexel, sub);
+            taps[i] = fetchTexelAt(gsTexel, sub, texDim);
         }
         return mix(mix(taps[0], taps[1], weight.x), mix(taps[2], taps[3], weight.x), weight.y);
     }
@@ -509,10 +602,10 @@ vec4 sampleTexture() {
         base = floor(base * 16.0 + 0.002) / 16.0;
     const vec2 fraction = fract(base);
     const ivec2 corner = ivec2(floor(base));
-    const vec4 c00 = fetchTexel(corner);
-    const vec4 c10 = fetchTexel(corner + ivec2(1, 0));
-    const vec4 c01 = fetchTexel(corner + ivec2(0, 1));
-    const vec4 c11 = fetchTexel(corner + ivec2(1, 1));
+    const vec4 c00 = fetchTexel(corner, texDim);
+    const vec4 c10 = fetchTexel(corner + ivec2(1, 0), texDim);
+    const vec4 c01 = fetchTexel(corner + ivec2(0, 1), texDim);
+    const vec4 c11 = fetchTexel(corner + ivec2(1, 1), texDim);
     return mix(mix(c00, c10, fraction.x), mix(c01, c11, fraction.x), fraction.y);
 }
 

@@ -1,6 +1,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 
 #include "gs_draw.frag.spv.h"
+#include "gs_draw.frag.smooth2d.spv.h"
 #include "gs_draw.vert.spv.h"
 #include "gs_feedback_blur.frag.spv.h"
 #include "gs_index8.frag.spv.h"
@@ -9,6 +10,7 @@
 #include "gs_reinterpret.vert.spv.h"
 #ifdef DQ8_GFX_HAS_MSL
 #include "gs_draw.frag.msl.h"
+#include "gs_draw.frag.smooth2d.msl.h"
 #include "gs_draw.frag.fetch.msl.h"
 #include "gs_draw.vert.msl.h"
 #include "gs_feedback_blur.frag.msl.h"
@@ -164,6 +166,7 @@ size_t GsPipelineKeyHash::operator()(const GsPipelineKey &key) const {
         (static_cast<uint64_t>(key.sourceFactor) << 40u) |
         (static_cast<uint64_t>(key.destinationFactor) << 48u) |
         (static_cast<uint64_t>(key.blendOperation) << 56u));
+    mix(key.smooth2d);
     return static_cast<size_t>(hash);
 }
 
@@ -245,6 +248,24 @@ bool SdlGpuDevice::create(std::string &error) {
         return false;
     }
 
+    if (!m_framebufferFetch) {
+        SDL_GPUShaderCreateInfo smoothInfo = fragmentInfo;
+        smoothInfo.code = reinterpret_cast<const uint8_t *>(kGsDrawSmooth2dFragSpirv);
+        smoothInfo.code_size = sizeof(kGsDrawSmooth2dFragSpirv);
+#ifdef DQ8_GFX_HAS_MSL
+        if (metal) {
+            smoothInfo.code = reinterpret_cast<const uint8_t *>(kGsDrawSmooth2dFragSpirvMsl);
+            smoothInfo.code_size = sizeof(kGsDrawSmooth2dFragSpirvMsl);
+        }
+#endif
+        m_smooth2dFragmentShader = SDL_CreateGPUShader(m_device, &smoothInfo);
+        if (!m_smooth2dFragmentShader) {
+            error = std::string("SDL_CreateGPUShader(smooth2d fragment): ") + SDL_GetError();
+            destroy();
+            return false;
+        }
+    }
+
     SDL_GPUSamplerCreateInfo samplerInfo{};
     samplerInfo.min_filter = SDL_GPU_FILTER_NEAREST;
     samplerInfo.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -299,12 +320,15 @@ void SdlGpuDevice::destroy() {
         SDL_ReleaseGPUSampler(m_device, m_linearSampler);
     if (m_sampler)
         SDL_ReleaseGPUSampler(m_device, m_sampler);
+    if (m_smooth2dFragmentShader)
+        SDL_ReleaseGPUShader(m_device, m_smooth2dFragmentShader);
     if (m_fragmentShader)
         SDL_ReleaseGPUShader(m_device, m_fragmentShader);
     if (m_vertexShader)
         SDL_ReleaseGPUShader(m_device, m_vertexShader);
     m_linearSampler = nullptr;
     m_sampler = nullptr;
+    m_smooth2dFragmentShader = nullptr;
     m_fragmentShader = nullptr;
     m_vertexShader = nullptr;
     SDL_DestroyGPUDevice(m_device);
@@ -422,7 +446,7 @@ bool SdlGpuDevice::reinterpretColor(SDL_GPUTexture *source, SDL_GPUTexture *dest
 bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination, uint32_t width,
                              uint32_t height, uint32_t scale, const SDL_Rect &box,
                              const std::vector<uint32_t> &mapping, std::string &error,
-                             SDL_GPUCommandBuffer *commands) {
+                             SDL_GPUCommandBuffer *commands, uint32_t sourceScale) {
     if (box.w <= 0 || box.h <= 0 || mapping.size() != size_t(box.w) * size_t(box.h) * 4u) {
         error = "localCopy: mapping does not match its box";
         return false;
@@ -516,7 +540,17 @@ bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination
     from.texture = destination;
     SDL_GPUTextureLocation to{};
     to.texture = m_localCopySnapshot;
-    SDL_CopyGPUTextureToTexture(copy, &from, &to, width * scale, height * scale, 1u, false);
+    if (source != destination) {
+        from.x = static_cast<uint32_t>(box.x) * scale;
+        from.y = static_cast<uint32_t>(box.y) * scale;
+        to.x = from.x;
+        to.y = from.y;
+        SDL_CopyGPUTextureToTexture(copy, &from, &to,
+                                    static_cast<uint32_t>(box.w) * scale,
+                                    static_cast<uint32_t>(box.h) * scale, 1u, false);
+    } else {
+        SDL_CopyGPUTextureToTexture(copy, &from, &to, width * scale, height * scale, 1u, false);
+    }
     const SDL_GPUTextureTransferInfo mappingFrom{m_localCopyUpload, 0u, static_cast<uint32_t>(box.w),
                                                  static_cast<uint32_t>(box.h)};
     SDL_GPUTextureRegion mappingTo{};
@@ -549,7 +583,7 @@ bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination
         {m_localCopyMapping, m_sampler},
     };
     SDL_BindGPUFragmentSamplers(pass, 0u, bindings, 3u);
-    const uint32_t control[4] = {scale, static_cast<uint32_t>(box.x), static_cast<uint32_t>(box.y), 0u};
+    const uint32_t control[4] = {scale, static_cast<uint32_t>(box.x), static_cast<uint32_t>(box.y), sourceScale};
     SDL_PushGPUFragmentUniformData(commands, 0u, control, sizeof(control));
     SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
     SDL_EndGPURenderPass(pass);
@@ -747,10 +781,11 @@ bool SdlGpuDevice::runFeedbackBlurChain(SDL_GPUCommandBuffer *commands,
     };
     static_assert(sizeof(BlurUniforms) == 224u, "BlurUniforms must match gs_feedback_blur.frag");
 
-    // Partition passCount into K chunks of <= 4 passes. For passCount >= 2, choose
-    // an even K so the final pass writes directly back into surfaceTexture
-    // without an extra copy pass.
-    const size_t chunkCount = (passCount == 1u) ? 1u : 2u * ((passCount + 7u) / 8u);
+    // Partition passCount into K chunks of <= 2 passes so gs_feedback_blur.frag
+    // never recurses to depth 3/4 (which costs 8/16 texture fetches per pixel
+    // instead of 2 per pass). For passCount >= 2, choose an even K so the final
+    // pass writes directly back into surfaceTexture without an extra copy pass.
+    const size_t chunkCount = (passCount == 1u) ? 1u : 2u * ((passCount + 3u) / 4u);
     const size_t baseChunk = passCount / chunkCount;
     const size_t extraChunks = passCount % chunkCount;
 
@@ -1121,7 +1156,10 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
 
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = m_vertexShader;
-    info.fragment_shader = m_fragmentShader;
+    info.fragment_shader =
+        (key.smooth2d != 0u && m_smooth2dFragmentShader != nullptr)
+            ? m_smooth2dFragmentShader
+            : m_fragmentShader;
     info.vertex_input_state.vertex_buffer_descriptions = &bufferDescription;
     info.vertex_input_state.num_vertex_buffers = 1u;
     info.vertex_input_state.vertex_attributes = kAttributes.data();

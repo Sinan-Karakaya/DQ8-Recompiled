@@ -518,7 +518,8 @@ uint32_t smooth2dKernel(SdlGpuSmooth2d mode) {
     }
 }
 
-inline bool sameDrawState(const GSDrawState &a, const GSDrawState &b) noexcept {
+inline bool sameDrawState(const GSDrawState &a, const GSDrawState &b,
+                          bool ignoreFbFetchState = false) noexcept {
     const GSContext &ca = a.context;
     const GSContext &cb = b.context;
     return ca.frame.fbp == cb.frame.fbp &&
@@ -552,7 +553,7 @@ inline bool sameDrawState(const GSDrawState &a, const GSDrawState &b) noexcept {
            ca.clamp == cb.clamp &&
            ca.alpha == cb.alpha &&
            ca.test == cb.test &&
-           ca.fba == cb.fba &&
+           (ignoreFbFetchState || ca.fba == cb.fba) &&
            a.prim.type == b.prim.type &&
            a.prim.iip == b.prim.iip &&
            a.prim.tme == b.prim.tme &&
@@ -568,7 +569,7 @@ inline bool sameDrawState(const GSDrawState &a, const GSDrawState &b) noexcept {
            a.texclut.cbw == b.texclut.cbw &&
            a.texclut.cou == b.texclut.cou &&
            a.texclut.cov == b.texclut.cov &&
-           a.pabe == b.pabe &&
+           (ignoreFbFetchState || a.pabe == b.pabe) &&
            a.scanmsk == b.scanmsk &&
            a.dimx == b.dimx &&
            a.dthe == b.dthe &&
@@ -579,6 +580,22 @@ inline bool sameDrawState(const GSDrawState &a, const GSDrawState &b) noexcept {
            a.textureWidth == b.textureWidth &&
            a.textureHeight == b.textureHeight &&
            a.linearFilter == b.linearFilter;
+}
+
+inline bool isUnitStencilBlendAlpha(uint64_t alpha) noexcept {
+    // 0x48: Cs*As + Cd (ADD), 0x42: Cd - Cs*As (REV_SUB)
+    return alpha == 0x48ull || alpha == 0x42ull;
+}
+
+inline bool isUnitStencilVertices(const GSPrimitiveBatch &batch) noexcept {
+    if (batch.vertexCount != 3u)
+        return false;
+    for (uint8_t i = 0u; i < 3u; ++i) {
+        const auto &v = batch.vertices[i];
+        if (v.r != 1u || v.g != 1u || v.b != 1u || v.a != 0x80u)
+            return false;
+    }
+    return true;
 }
 
 bool isBlockAlignedIndexedTransfer(const GSTransferCommand &command) {
@@ -710,6 +727,8 @@ struct SdlGpuBackend::Impl {
     // after the device; released on Reset, Initialize, cancel and destruction.
     std::unique_ptr<SdlGpuScaleFx> scaleFx;
     bool scaleFxFailureReported = false;
+    uint32_t scaleFxRendersThisFrame = 0u;
+    static constexpr uint32_t kScaleFxMaxRendersPerFrame = 2u;
 
     // Runs the video enhancer on a detected frame. Returns false on an error
     // (lastError is set). On success `out` is the enhanced texture, or nullptr
@@ -752,6 +771,12 @@ struct SdlGpuBackend::Impl {
         if (!scaleFx)
             scaleFx = std::make_unique<SdlGpuScaleFx>(device);
         const bool render = scaleFx->needsRender(source, serial, useAlpha);
+        // Cap per-frame ScaleFX rebuilds: textures rewritten from render targets
+        // every frame would otherwise flush draws/uploads and run 4 passes many
+        // times per frame. Uncached draws fall back cleanly to Sharp while static
+        // textures still cache and render full ScaleFX.
+        if (render && scaleFxRendersThisFrame >= kScaleFxMaxRendersPerFrame)
+            return true;
         if (render && !batches.empty() && !flushDraws())
             return false;
         std::string error;
@@ -768,8 +793,10 @@ struct SdlGpuBackend::Impl {
             }
             return true;
         }
-        if (render)
+        if (render) {
+            ++scaleFxRendersThisFrame;
             ++stats.scaleFxRenders;
+        }
         return true;
     }
 
@@ -797,7 +824,53 @@ struct SdlGpuBackend::Impl {
         }
         pendingTargets.push_back({color, pages});
     }
+    void flushStencilRun() {
+        if (!stencilRunActive)
+            return;
+        stencilRunActive = false;
+        if (stencilAddVerts.empty() && stencilSubVerts.empty())
+            return;
+        if (!stencilWritten.empty() && stencilBaseBatch.color) {
+            GsPageSet wp;
+            gsMarkPages(wp, stencilBaseBatch.color->base, stencilBaseBatch.color->bufferWidth,
+                        stencilBaseBatch.color->psm, stencilWritten.width(), stencilWritten.height(),
+                        stencilWritten.x0, stencilWritten.y0);
+            notePending(stencilBaseBatch.color, wp);
+            pendingSurfacePages |= stencilBaseBatch.color->pages;
+            if (!stencilAddVerts.empty()) {
+                DrawBatch addBatch = stencilBaseBatch;
+                addBatch.pipeline.blendOperation = static_cast<uint8_t>(SDL_GPU_BLENDOP_ADD);
+                addBatch.firstVertex = static_cast<uint32_t>(vertices.size());
+                addBatch.vertexCount = static_cast<uint32_t>(stencilAddVerts.size());
+                addBatch.written = stencilWritten;
+                addBatch.writtenPages = wp;
+                vertices.insert(vertices.end(), stencilAddVerts.begin(), stencilAddVerts.end());
+                batches.push_back(addBatch);
+                ++stats.batches;
+            }
+            if (!stencilSubVerts.empty()) {
+                DrawBatch subBatch = stencilBaseBatch;
+                subBatch.pipeline.blendOperation = static_cast<uint8_t>(SDL_GPU_BLENDOP_REVERSE_SUBTRACT);
+                subBatch.firstVertex = static_cast<uint32_t>(vertices.size());
+                subBatch.vertexCount = static_cast<uint32_t>(stencilSubVerts.size());
+                subBatch.written = stencilWritten;
+                subBatch.writtenPages = wp;
+                vertices.insert(vertices.end(), stencilSubVerts.begin(), stencilSubVerts.end());
+                batches.push_back(subBatch);
+                ++stats.batches;
+            }
+        }
+        stencilAddVerts.clear();
+        stencilSubVerts.clear();
+        stencilWritten.clear();
+        lastSubmitValid = false;
+    }
     void clearBatches() {
+        stencilRunActive = false;
+        stencilAddVerts.clear();
+        stencilSubVerts.clear();
+        stencilWritten.clear();
+        midtoneClearColor = nullptr;
         batches.clear();
         pendingPages.reset();
         pendingSurfacePages.reset();
@@ -808,6 +881,17 @@ struct SdlGpuBackend::Impl {
         lastSubmitValid = false;
         lastSubmitDeferredDirty.clear();
     }
+
+    GsSurface *midtoneClearColor = nullptr;
+    bool stencilRunActive = false;
+    GSDrawState stencilBaseState{};
+    DrawBatch stencilBaseBatch{};
+    float stencilOffsetX = 0.0f;
+    float stencilOffsetY = 0.0f;
+    float stencilDepthScale = 1.0f;
+    GsRegion stencilWritten{};
+    std::vector<GsGpuVertex> stencilAddVerts;
+    std::vector<GsGpuVertex> stencilSubVerts;
 
     bool lastSubmitValid = false;
     GSDrawState lastSubmitState{};
@@ -863,6 +947,70 @@ struct SdlGpuBackend::Impl {
         return stagedCommands.get();
     }
 
+    static bool alphaTestAlwaysFailsPrimitive(const GSPrimitiveBatch &batch) {
+        const GSDrawState &state = batch.state;
+        const GsTestState test = gsDecodeTest(state.context.test);
+        if (!test.alphaTestEnabled || test.alphaFail != kAfailKeep || batch.vertexCount == 0u)
+            return false;
+        if (test.alphaTest == kAlphaNever)
+            return true;
+        if (test.alphaTest == kAlphaAlways)
+            return false;
+
+        uint32_t lo = 255u;
+        uint32_t hi = 0u;
+        if (state.prim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2u) {
+            lo = hi = batch.vertices[1].a;
+        } else {
+            for (uint8_t i = 0u; i < batch.vertexCount; ++i) {
+                const uint32_t a = batch.vertices[i].a;
+                lo = std::min(lo, a);
+                hi = std::max(hi, a);
+            }
+        }
+
+        uint32_t outLo = 0u;
+        uint32_t outHi = 0u;
+        if (!state.prim.tme || !state.context.tex0.tcc) {
+            outLo = lo;
+            outHi = hi;
+        } else if (state.context.tex0.tfx == 0u) { // TFX_MODULATE
+            outLo = 0u;
+            // Exact 0 stays 0; for non-zero alpha leave +1 margin for float rounding.
+            outHi = (hi == 0u) ? 0u : std::min<uint32_t>(255u, (255u * hi + 127u) / 128u + 1u);
+        } else {
+            return false;
+        }
+
+        const uint32_t ref = test.alphaReference;
+        switch (test.alphaTest) {
+        case kAlphaLess:     return outLo >= ref;
+        case kAlphaLEqual:   return outLo > ref;
+        case kAlphaEqual:    return ref < outLo || ref > outHi;
+        case kAlphaGEqual:   return outHi < ref;
+        case kAlphaGreater:  return outHi <= ref;
+        case kAlphaNotEqual: return outLo == ref && outHi == ref;
+        default:             return false;
+        }
+    }
+
+    static constexpr size_t kMaxInFlightSubmits = 8u;
+    std::array<SDL_GPUFence *, kMaxInFlightSubmits> submitFences{};
+    size_t submitFenceCursor = 0u;
+
+    void retireAllSubmitFences() {
+        if (!device.valid())
+            return;
+        for (SDL_GPUFence *&fence : submitFences) {
+            if (!fence)
+                continue;
+            SDL_WaitForGPUFences(device.handle(), true, &fence, 1u);
+            SDL_ReleaseGPUFence(device.handle(), fence);
+            fence = nullptr;
+        }
+        submitFenceCursor = 0u;
+    }
+
     bool submitStagedCommands() {
         if (!stagedCommands) {
             resetStagedState();
@@ -881,8 +1029,17 @@ struct SdlGpuBackend::Impl {
             targets->resetUploadCursor();
         if (textures)
             textures->resetUploadCursor();
-        if (!SDL_SubmitGPUCommandBuffer(commands))
-            return setError(std::string("SDL_SubmitGPUCommandBuffer(staged): ") + SDL_GetError());
+        SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
+        if (!fence)
+            return setError(std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(staged): ") + SDL_GetError());
+        SDL_GPUFence *&slot = submitFences[submitFenceCursor];
+        if (slot) {
+            SDL_WaitForGPUFences(device.handle(), true, &slot, 1u);
+            SDL_ReleaseGPUFence(device.handle(), slot);
+            slot = nullptr;
+        }
+        slot = fence;
+        submitFenceCursor = (submitFenceCursor + 1u) % kMaxInFlightSubmits;
         ++gpuSubmits;
         return true;
     }
@@ -1067,6 +1224,7 @@ struct SdlGpuBackend::Impl {
     // them first: otherwise a transfer would overwrite a region whose pending
     // draws had not happened yet, and the draws would then be applied on top.
     bool settleFor(const GsPageSet &pages, bool hostWrite = false, const GsPageSet &covered = {}) {
+        flushStencilRun();
         const bool touchesDraws =
             !batches.empty() && ((pendingSurfacePages | pendingReadPages) & pages).any();
         const bool touchesIdx8 =
@@ -1109,6 +1267,7 @@ struct SdlGpuBackend::Impl {
     struct LocalCopyKey {
         uint32_t psm, sbp, sbw, ssax, ssay, dbp, dbw, dsax, dsay, width, height;
         uint32_t fromBase, fromBw, fromW, fromH, toBase, toBw, toW, toH;
+        bool fromCpu = false;
         bool operator==(const LocalCopyKey &) const = default;
     };
     struct LocalCopyCacheEntry {
@@ -1118,6 +1277,8 @@ struct SdlGpuBackend::Impl {
         std::vector<uint32_t> mapping;
     };
     std::vector<LocalCopyCacheEntry> localCopyCache;
+    SDL_GPUTexture *cpuLocalSource = nullptr;
+    SDL_GPUTransferBuffer *cpuLocalUpload = nullptr;
 
     // A local-to-local transfer between CT32 render targets, done on the GPU.
     // The CPU path reads both targets back -- a stall each, and at a scale
@@ -1149,14 +1310,19 @@ struct SdlGpuBackend::Impl {
         gsMarkPages(destinationPages, blt.dbp, dbw, psm, width, height, command.trxpos.dsax, command.trxpos.dsay);
         GsSurface *from = targets->nativeOwner(sourcePages, true);
         GsSurface *to = targets->nativeOwner(destinationPages, true);
-        if (!from || !to || from->scale != to->scale || !from->texture || !to->texture)
+        const bool fromCpu = !from && to && to->texture &&
+                             vram.attached() && width <= 512u && height <= 512u &&
+                             !targets->ownsAny(sourcePages) && (sourcePages & destinationPages).none();
+        if (!fromCpu && (!from || !to || from->scale != to->scale || !from->texture || !to->texture))
             return false;
 
         const LocalCopyKey key{
             psm, blt.sbp, sbw, command.trxpos.ssax, command.trxpos.ssay,
             blt.dbp, dbw, command.trxpos.dsax, command.trxpos.dsay, width, height,
-            from->base, from->bufferWidth, from->width, from->height,
+            fromCpu ? 0u : from->base, fromCpu ? 0u : from->bufferWidth,
+            fromCpu ? 0u : from->width, fromCpu ? 0u : from->height,
             to->base, to->bufferWidth, to->width, to->height,
+            fromCpu,
         };
         size_t cacheIdx = SIZE_MAX;
         for (size_t i = 0u; i < localCopyCache.size(); ++i) {
@@ -1208,14 +1374,24 @@ struct SdlGpuBackend::Impl {
                     for (uint32_t i = 0u; i < bytesPerPixel; ++i) {
                         const uint32_t sourceByte = (source + i) & (kGsVramBytes - 1u);
                         const uint32_t destinationByte = (destination + i) & (kGsVramBytes - 1u);
-                        uint32_t sx, sy, dx, dy;
-                        if (!place(*from, sourceByte, sx, sy) || !place(*to, destinationByte, dx, dy)) {
-                            ok = false;
-                            break;
+                        uint32_t sx = column, sy = row, dx = 0u, dy = 0u;
+                        uint32_t srcLane = i;
+                        if (fromCpu) {
+                            if (!place(*to, destinationByte, dx, dy)) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            if (!place(*from, sourceByte, sx, sy) || !place(*to, destinationByte, dx, dy)) {
+                                ok = false;
+                                break;
+                            }
+                            srcLane = sourceByte & 3u;
                         }
                         bytes.push_back({dx, dy, destinationByte & 3u,
-                                         0x80000000u | ((sourceByte & 3u) << 24u) | (sy << 12u) | sx});
-                        sourceAddresses.push_back(sourceByte);
+                                         0x80000000u | (srcLane << 24u) | (sy << 12u) | sx});
+                        if (!fromCpu)
+                            sourceAddresses.push_back(sourceByte);
                         destinationAddresses.push_back(destinationByte);
                         box.x0 = std::min(box.x0, dx);
                         box.y0 = std::min(box.y0, dy);
@@ -1255,8 +1431,8 @@ struct SdlGpuBackend::Impl {
             return false;
 
         std::string error;
-        const bool needRefreshFrom = !from->cpuPatches.empty() || !from->needsUpload.empty();
-        const bool needRefreshTo = to != from && (!to->cpuPatches.empty() || !to->needsUpload.empty());
+        const bool needRefreshFrom = !fromCpu && (!from->cpuPatches.empty() || !from->needsUpload.empty());
+        const bool needRefreshTo = (fromCpu || to != from) && (!to->cpuPatches.empty() || !to->needsUpload.empty());
         if (stagedUploadCycles >= 128u && !submitStagedCommands())
             return false;
         SDL_GPUCommandBuffer *commands = ensureStagedCommands(error);
@@ -1270,8 +1446,76 @@ struct SdlGpuBackend::Impl {
                 return setError(std::move(error));
             ++stagedUploadCycles;
         }
+        SDL_GPUTexture *sourceTexture = fromCpu ? nullptr : from->texture;
+        if (fromCpu) {
+            if (!cpuLocalSource) {
+                SDL_GPUTextureCreateInfo texInfo{};
+                texInfo.type = SDL_GPU_TEXTURETYPE_2D;
+                texInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+                texInfo.width = 512u;
+                texInfo.height = 512u;
+                texInfo.layer_count_or_depth = 1u;
+                texInfo.num_levels = 1u;
+                texInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+                texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                cpuLocalSource = SDL_CreateGPUTexture(device.handle(), &texInfo);
+                if (!cpuLocalSource)
+                    return setError(std::string("SDL_CreateGPUTexture(cpu local copy): ") + SDL_GetError());
+            }
+            if (!cpuLocalUpload) {
+                SDL_GPUTransferBufferCreateInfo bufInfo{};
+                bufInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                bufInfo.size = 512u * 512u * 4u;
+                cpuLocalUpload = SDL_CreateGPUTransferBuffer(device.handle(), &bufInfo);
+                if (!cpuLocalUpload)
+                    return setError(std::string("SDL_CreateGPUTransferBuffer(cpu local copy): ") + SDL_GetError());
+            }
+            void *mapped = SDL_MapGPUTransferBuffer(device.handle(), cpuLocalUpload, true);
+            if (!mapped)
+                return setError(std::string("SDL_MapGPUTransferBuffer(cpu local copy): ") + SDL_GetError());
+            auto *dstPixels = static_cast<uint8_t *>(mapped);
+            const uint8_t *vramBytes = vram.data();
+            constexpr uint32_t kVramMask = 4u * 1024u * 1024u - 1u;
+            auto address = [psm](uint32_t base, uint32_t bw, uint32_t x, uint32_t y) {
+                switch (psm) {
+                case GS_PSM_T8: return GSPSMT8::addrPSMT8(base, bw, x, y);
+                case GS_PSM_CT16: return GSPSMCT16::addrPSMCT16(base, bw, x, y);
+                case GS_PSM_CT16S: return GSPSMCT16::addrPSMCT16S(base, bw, x, y);
+                default: return GSPSMCT32::addrPSMCT32(base, bw, x, y);
+                }
+            };
+            for (uint32_t row = 0u; row < height; ++row) {
+                uint8_t *rowOut = dstPixels + size_t(row) * width * 4u;
+                for (uint32_t column = 0u; column < width; ++column) {
+                    const uint32_t srcAddr = address(blt.sbp, sbw, command.trxpos.ssax + column, command.trxpos.ssay + row);
+                    uint8_t *px = rowOut + column * 4u;
+                    px[0] = vramBytes[srcAddr & kVramMask];
+                    px[1] = bytesPerPixel > 1u ? vramBytes[(srcAddr + 1u) & kVramMask] : 0u;
+                    px[2] = bytesPerPixel > 2u ? vramBytes[(srcAddr + 2u) & kVramMask] : 0u;
+                    px[3] = bytesPerPixel > 3u ? vramBytes[(srcAddr + 3u) & kVramMask] : 0u;
+                }
+            }
+            SDL_UnmapGPUTransferBuffer(device.handle(), cpuLocalUpload);
+            SDL_GPUCopyPass *copyPass = SDL_BeginGPUCopyPass(commands);
+            if (!copyPass)
+                return setError(std::string("SDL_BeginGPUCopyPass(cpu local copy): ") + SDL_GetError());
+            SDL_GPUTextureTransferInfo transferInfo{};
+            transferInfo.transfer_buffer = cpuLocalUpload;
+            transferInfo.offset = 0u;
+            transferInfo.pixels_per_row = width;
+            transferInfo.rows_per_layer = height;
+            SDL_GPUTextureRegion region{};
+            region.texture = cpuLocalSource;
+            region.w = width;
+            region.h = height;
+            region.d = 1u;
+            SDL_UploadToGPUTexture(copyPass, &transferInfo, &region, true);
+            SDL_EndGPUCopyPass(copyPass);
+            sourceTexture = cpuLocalSource;
+        }
         const SDL_Rect rect{int(cached.box.x0), int(cached.box.y0), int(cached.box.width()), int(cached.box.height())};
-        if (!device.localCopy(from->texture, to->texture, to->width, to->height, to->scale, rect, cached.mapping, error, commands))
+        if (!device.localCopy(sourceTexture, to->texture, to->width, to->height, to->scale, rect,
+                              cached.mapping, error, commands, fromCpu ? 1u : to->scale))
             return setError(std::move(error));
         stagedHasLocalCopy = true;
         ++stagedUploadCycles;
@@ -2065,8 +2309,37 @@ struct SdlGpuBackend::Impl {
                 return;
             }
         }
+        if (alphaTestAlwaysFailsPrimitive(batch)) {
+            ++culledZeroPrimitives;
+            return;
+        }
 
-        if (lastSubmitValid && !batches.empty() && sameDrawState(state, lastSubmitState)) {
+        if (stencilRunActive) {
+            if (isUnitStencilBlendAlpha(state.context.alpha) &&
+                !state.prim.tme && state.prim.abe &&
+                (state.prim.type == GS_PRIM_TRIANGLE || state.prim.type == GS_PRIM_TRISTRIP ||
+                 state.prim.type == GS_PRIM_TRIFAN) &&
+                isUnitStencilVertices(batch)) {
+                GSDrawState cmpState = state;
+                cmpState.context.alpha = stencilBaseState.context.alpha;
+                cmpState.prim.type = stencilBaseState.prim.type;
+                if (sameDrawState(cmpState, stencilBaseState, !device.framebufferFetch())) {
+                    auto &dst = (state.context.alpha == 0x48ull) ? stencilAddVerts : stencilSubVerts;
+                    dst.push_back(makeVertex(batch.vertices[0], state, stencilOffsetX, stencilOffsetY, stencilDepthScale));
+                    dst.push_back(makeVertex(batch.vertices[1], state, stencilOffsetX, stencilOffsetY, stencilDepthScale));
+                    dst.push_back(makeVertex(batch.vertices[2], state, stencilOffsetX, stencilOffsetY, stencilDepthScale));
+                    stencilWritten.merge(written);
+                    ++stats.primitivesDrawn;
+                    ++stats.trianglesDrawn;
+                    return;
+                }
+            }
+            flushStencilRun();
+            midtoneClearColor = nullptr;
+        }
+
+        if (lastSubmitValid && !batches.empty() &&
+            sameDrawState(state, lastSubmitState, !device.framebufferFetch())) {
             const size_t open = batches.size();
             const size_t minBatches = lastSubmitAlphaPass ? 2u : 1u;
             bool canFastPath = open >= minBatches;
@@ -2290,13 +2563,15 @@ struct SdlGpuBackend::Impl {
         draw.pipeline.blendOperation = static_cast<uint8_t>(blend.operation);
         draw.usesBlendConstant = !framebufferFetch && blend.usesConstant;
         draw.blendConstant = framebufferFetch ? 0.0f : blend.constant;
-        draw.fragmentUniforms.blend[0] = uint32_t(context.alpha & 0xffu) |
-            (uint32_t((context.alpha >> 32u) & 0xffu) << 8u);
-        draw.fragmentUniforms.blend[1] = context.frame.fbmsk;
-        draw.fragmentUniforms.blend[2] = uint32_t(context.test);
-        draw.fragmentUniforms.blend[3] = (state.prim.abe ? 1u : 0u) |
-            (state.colclamp ? 2u : 0u) | (state.pabe ? 4u : 0u) |
-            ((context.fba & 1u) ? 8u : 0u) | (uint32_t(context.frame.psm) << 8u);
+        if (framebufferFetch) {
+            draw.fragmentUniforms.blend[0] = uint32_t(context.alpha & 0xffu) |
+                (uint32_t((context.alpha >> 32u) & 0xffu) << 8u);
+            draw.fragmentUniforms.blend[1] = context.frame.fbmsk;
+            draw.fragmentUniforms.blend[2] = uint32_t(context.test);
+            draw.fragmentUniforms.blend[3] = (state.prim.abe ? 1u : 0u) |
+                (state.colclamp ? 2u : 0u) | (state.pabe ? 4u : 0u) |
+                ((context.fba & 1u) ? 8u : 0u) | (uint32_t(context.frame.psm) << 8u);
+        }
 
         draw.vertexUniforms.targetSize[0] = static_cast<float>(color->width);
         draw.vertexUniforms.targetSize[1] = static_cast<float>(color->height);
@@ -2353,7 +2628,50 @@ struct SdlGpuBackend::Impl {
             SDL_GPUTexture *texture = nullptr;
             GsSurface *sampled = nullptr;
             FeedbackPadding feedbackPadding;
-            const GsPageSet sourcePages = textures->sourcePagesFor(state);
+            GsPageSet sourcePages;
+            // For clamped point-sampled sprites, derive hazard pages from the
+            // covered texels rather than the full power-of-two TEX0 extent so
+            // a 512x448 screen copy does not falsely alias the buffer at row 448.
+            if (state.prim.type == GS_PRIM_SPRITE && batch.vertexCount == 2u &&
+                state.prim.fst && !state.linearFilter && !gsIsIndexedPsm(context.tex0.psm)) {
+                const GsClampState wrap = gsDecodeClamp(context.clamp);
+                if (wrap.wrapU == kWrapClamp && wrap.wrapV == kWrapClamp) {
+                    const uint32_t texW = std::max<uint32_t>(state.textureWidth, 1u);
+                    const uint32_t texH = std::max<uint32_t>(state.textureHeight, 1u);
+                    const auto &a = batch.vertices[0];
+                    const auto &b = batch.vertices[1];
+                    const double ox = context.xyoffset.ofx / 16.0;
+                    const double oy = context.xyoffset.ofy / 16.0;
+                    auto spriteAxis = [](double p0, double p1, double t0, double t1,
+                                         uint32_t clip0, uint32_t clip1, uint32_t size,
+                                         uint32_t &out0, uint32_t &out1) -> bool {
+                        if (p0 == p1 || !std::isfinite(p0) || !std::isfinite(p1))
+                            return false;
+                        const double first = std::max(std::ceil(std::min(p0, p1)), double(clip0));
+                        const double last = std::min(std::ceil(std::max(p0, p1)) - 1.0, double(clip1));
+                        if (first > last)
+                            return false;
+                        const double s0 = t0 + (t1 - t0) * (first - p0) / (p1 - p0);
+                        const double s1 = t0 + (t1 - t0) * (last - p0) / (p1 - p0);
+                        const double lo = std::clamp(std::floor(std::min(s0, s1)), 0.0, double(size - 1u));
+                        const double hi = std::clamp(std::floor(std::max(s0, s1) + 1.0 / 256.0), 0.0, double(size - 1u));
+                        out0 = static_cast<uint32_t>(lo);
+                        out1 = static_cast<uint32_t>(hi) + 1u;
+                        return out1 > out0;
+                    };
+                    uint32_t sx0 = 0u, sx1 = 0u, sy0 = 0u, sy1 = 0u;
+                    if (spriteAxis(a.x - ox, b.x - ox, a.u / 16.0, b.u / 16.0,
+                                   context.scissor.x0, context.scissor.x1, texW, sx0, sx1) &&
+                        spriteAxis(a.y - oy, b.y - oy, a.v / 16.0, b.v / 16.0,
+                                   context.scissor.y0, context.scissor.y1, texH, sy0, sy1)) {
+                        gsMarkPages(sourcePages, context.tex0.tbp0,
+                                    std::max<uint32_t>(context.tex0.tbw, 1u),
+                                    context.tex0.psm, sx1 - sx0, sy1 - sy0, sx0, sy0);
+                    }
+                }
+            }
+            if (sourcePages.none())
+                sourcePages = textures->sourcePagesFor(state);
             sampledSourcePages = sourcePages;
             // A live target that owes nothing to local memory needs no flush:
             // draws queued into it stay ahead of this one within the flush. The
@@ -2605,8 +2923,15 @@ struct SdlGpuBackend::Impl {
                 // and the scale bits stay off. Wrap REGION_* is left out.
                 const GsClampState wrap = gsDecodeClamp(context.clamp);
                 const SdlGpuSmooth2d smooth2dMode = smooth2d.load(std::memory_order_relaxed);
+                // Skip large tiled background sprites (e.g. 256x128 repeating menu
+                // backdrops) so the 2D filter focuses on text, borders, icons and
+                // portraits instead of multiplying heavy kernels across fullscreen overdraw.
+                const bool isLargeBgSprite =
+                    batch.vertexCount == 2u &&
+                    std::fabs(batch.vertices[1].x - batch.vertices[0].x) *
+                        std::fabs(batch.vertices[1].y - batch.vertices[0].y) >= 256.0f * 128.0f;
                 const bool smoothCandidate =
-                    fromCache && !isVideo && smooth2dMode != SdlGpuSmooth2d::Off &&
+                    fromCache && !isVideo && !isLargeBgSprite && smooth2dMode != SdlGpuSmooth2d::Off &&
                     state.prim.type == GS_PRIM_SPRITE && state.prim.fst && !state.linearFilter &&
                     gsIsIndexedPsm(context.tex0.psm) &&
                     (color->psm == GS_PSM_CT32 || color->psm == GS_PSM_CT24) &&
@@ -2656,6 +2981,7 @@ struct SdlGpuBackend::Impl {
             }
         }
 
+        draw.pipeline.smooth2d = (control & kFragFlagSmooth2d) != 0u ? 1u : 0u;
         draw.fragmentUniforms.control[0] = control;
         draw.fragmentUniforms.control[1] = static_cast<uint32_t>(test.alphaTest);
         draw.fragmentUniforms.control[2] = context.tex0.tfx;
@@ -2724,6 +3050,70 @@ struct SdlGpuBackend::Impl {
             alphaDraw.fragmentUniforms.misc[0] = 1.0f;
             alphaDraw.overwritten = {};
             alphaDraw.snapshot = false;
+        }
+
+        if (midtoneClearColor == color && !framebufferFetch && !state.prim.tme &&
+            state.prim.abe && depth != nullptr && context.zbuf.zmask &&
+            context.frame.fbmsk == 0u && state.colclamp != 0u &&
+            !test.destinationAlphaTestEnabled &&
+            (!test.alphaTestEnabled || test.alphaFail == kAfailKeep) &&
+            isUnitStencilBlendAlpha(context.alpha) &&
+            (state.prim.type == GS_PRIM_TRIANGLE || state.prim.type == GS_PRIM_TRISTRIP ||
+             state.prim.type == GS_PRIM_TRIFAN) &&
+            isUnitStencilVertices(batch)) {
+            stencilRunActive = true;
+            stencilBaseState = state;
+            stencilBaseBatch = draw;
+            stencilBaseBatch.usesBlendConstant = true;
+            stencilBaseBatch.blendConstant = 1.0f;
+            stencilOffsetX = offsetX;
+            stencilOffsetY = offsetY;
+            stencilDepthScale = depthScale;
+            stencilWritten = written;
+            stencilAddVerts.clear();
+            stencilSubVerts.clear();
+            auto &dst = (context.alpha == 0x48ull) ? stencilAddVerts : stencilSubVerts;
+            dst.push_back(vertices[firstVertex + 0u]);
+            dst.push_back(vertices[firstVertex + 1u]);
+            dst.push_back(vertices[firstVertex + 2u]);
+            vertices.resize(firstVertex);
+            pendingSurfacePages |= color->pages;
+            notePending(color, draw.writtenPages);
+            lastSubmitValid = false;
+            return;
+        }
+        if (color == midtoneClearColor)
+            midtoneClearColor = nullptr;
+        if (!framebufferFetch && color->psm == GS_PSM_CT32 &&
+            state.prim.type == GS_PRIM_SPRITE && batch.vertexCount == 2u &&
+            !state.prim.tme && !state.prim.abe && context.frame.fbmsk == 0u &&
+            !test.destinationAlphaTestEnabled &&
+            (!test.alphaTestEnabled || test.alphaTest == kAlphaAlways) &&
+            (!test.depthTestEnabled || test.depthTest == kDepthAlways)) {
+            const double ox = context.xyoffset.ofx / 16.0;
+            const double oy = context.xyoffset.ofy / 16.0;
+            const double x0 = batch.vertices[0].x - ox;
+            const double y0 = batch.vertices[0].y - oy;
+            const double x1 = batch.vertices[1].x - ox;
+            const double y1 = batch.vertices[1].y - oy;
+            if (std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1) &&
+                std::floor(x0) == x0 && std::floor(y0) == y0 &&
+                std::floor(x1) == x1 && std::floor(y1) == y1) {
+                const double minX = std::max(std::min(x0, x1), double(context.scissor.x0));
+                const double minY = std::max(std::min(y0, y1), double(context.scissor.y0));
+                const double maxX = std::min(std::max(x0, x1), double(context.scissor.x1 + 1u));
+                const double maxY = std::min(std::max(y0, y1), double(context.scissor.y1 + 1u));
+                if (minX <= 0.0 && minY <= 0.0 &&
+                    maxX >= double(color->width) && maxY >= double(color->height)) {
+                    const auto &cv = batch.vertices[1];
+                    const auto &v0 = batch.vertices[0];
+                    const bool flatRgb = !state.prim.iip || (v0.r == cv.r && v0.g == cv.g && v0.b == cv.b);
+                    if (flatRgb && cv.r >= 64u && cv.r <= 192u && cv.g >= 64u && cv.g <= 192u &&
+                        cv.b >= 64u && cv.b <= 192u) {
+                        midtoneClearColor = color;
+                    }
+                }
+            }
         }
 
         // Merge into the open batch when nothing about the state changed. The
@@ -2876,6 +3266,8 @@ struct SdlGpuBackend::Impl {
     }
 
     bool flushDraws(bool submitNow = false) {
+        flushStencilRun();
+        midtoneClearColor = nullptr;
         std::string error;
         if (batches.empty()) {
             vertices.clear();
@@ -4804,6 +5196,7 @@ SdlGpuBackend::~SdlGpuBackend() {
     CancelPreparedPresentations();
     if (m_impl->device.valid()) {
         m_impl->resetStagedState();
+        m_impl->retireAllSubmitFences();
         // Frees the enhancer's GPU objects while the device still exists.
         if (m_impl->videoEnhancer)
             m_impl->videoEnhancer->release();
@@ -4835,6 +5228,10 @@ SdlGpuBackend::~SdlGpuBackend() {
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->presentUpload);
         for (auto *scratch : {&m_impl->sharpTexture, &m_impl->resampleTexture, &m_impl->compositeTexture, &m_impl->captureTexture})
             m_impl->releaseScratch(*scratch);
+        if (m_impl->cpuLocalSource)
+            SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->cpuLocalSource);
+        if (m_impl->cpuLocalUpload)
+            SDL_ReleaseGPUTransferBuffer(m_impl->device.handle(), m_impl->cpuLocalUpload);
         if (m_impl->ct16TailCt32)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->ct16TailCt32);
         if (m_impl->ct16TailCt16)
@@ -4850,8 +5247,11 @@ SdlGpuBackend::~SdlGpuBackend() {
 
 void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     std::lock_guard lock(m_impl->mutex);
+    if (m_impl->device.valid())
+        m_impl->retireAllSubmitFences();
     if (m_impl->scaleFx)
         m_impl->scaleFx->release();
+    m_impl->scaleFxRendersThisFrame = 0u;
     m_impl->vram.attach(vram, vramSize);
     m_impl->transferCommand = {};
     m_impl->patchingHostWrite = false;
@@ -4904,6 +5304,7 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
 void SdlGpuBackend::Reset() {
     std::lock_guard lock(m_impl->mutex);
     m_impl->resetStagedState();
+    m_impl->retireAllSubmitFences();
     m_impl->clearBatches();
     m_impl->vertices.clear();
     m_impl->localCopyCache.clear();
@@ -4918,6 +5319,7 @@ void SdlGpuBackend::Reset() {
         m_impl->videoEnhancer->release();
     if (m_impl->scaleFx)
         m_impl->scaleFx->release();
+    m_impl->scaleFxRendersThisFrame = 0u;
     if (m_impl->transfer)
         m_impl->transfer->reset();
     if (m_impl->textures)
@@ -5130,6 +5532,7 @@ GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequ
         m_impl->presentSourceWidth = slot.width;
         m_impl->presentSourceHeight = slot.height;
         m_impl->reportStats();
+        m_impl->scaleFxRendersThisFrame = 0u;
         m_impl->lastError.clear();
         m_impl->applyRequestedScale();
         {
@@ -5159,8 +5562,6 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
     }
     auto &slot = prepared->pool->slots[prepared->slot];
     if (prepared->haveFrame && m_impl->window != nullptr) {
-        if (slot.prepared && !SDL_WaitForGPUFences(m_impl->device.handle(), true, &slot.prepared, 1))
-            throw std::runtime_error(std::string("SDL_WaitForGPUFences(snapshot): ") + SDL_GetError());
         std::string error;
         if (!m_impl->showInWindow(&slot, error))
             throw std::runtime_error(error);

@@ -113,6 +113,7 @@ struct GsPipelineKey {
     uint8_t sourceFactor = 0u;
     uint8_t destinationFactor = 0u;
     uint8_t blendOperation = 0u;
+    uint8_t smooth2d = 0u;
 
     bool operator==(const GsPipelineKey &other) const = default;
 };
@@ -176,7 +177,8 @@ public:
     // before the pass writes.
     bool localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination, uint32_t width, uint32_t height,
                    uint32_t scale, const SDL_Rect &box, const std::vector<uint32_t> &mapping,
-                   std::string &error, SDL_GPUCommandBuffer *commands = nullptr);
+                   std::string &error, SDL_GPUCommandBuffer *commands = nullptr,
+                   uint32_t sourceScale = 0u);
 
     struct GsFeedbackBlurPass {
         float scaleX = 1.0f;
@@ -224,6 +226,7 @@ private:
     SDL_GPUDevice *m_device = nullptr;
     SDL_GPUShader *m_vertexShader = nullptr;
     SDL_GPUShader *m_fragmentShader = nullptr;
+    SDL_GPUShader *m_smooth2dFragmentShader = nullptr;
     SDL_GPUSampler *m_sampler = nullptr;
     SDL_GPUSampler *m_linearSampler = nullptr;
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;

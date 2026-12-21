@@ -13,7 +13,8 @@ layout(set = 2, binding = 1) uniform sampler2D destination;
 // pixel's y in bits 12-23 and x in bits 0-11.
 layout(set = 2, binding = 2) uniform usampler2D mapping;
 layout(set = 3, binding = 0) uniform LocalCopyParams {
-    // x: resolution scale, yz: the bounding box's origin in GS pixels
+    // x: destination resolution scale, yz: the bounding box's origin in GS pixels,
+    // w: source resolution scale (0 = same as x)
     uvec4 control;
 } params;
 layout(location = 0) out vec4 outColor;
@@ -23,10 +24,12 @@ uvec4 bytesAt(sampler2D texture, ivec2 position) {
 }
 
 void main() {
-    uint scale = max(params.control.x, 1u);
+    uint dstScale = max(params.control.x, 1u);
+    uint srcScale = params.control.w > 0u ? params.control.w : dstScale;
     uvec2 physical = uvec2(gl_FragCoord.xy);
-    uvec2 pixel = physical / scale;
-    uvec2 plane = physical % scale;
+    uvec2 pixel = physical / dstScale;
+    uvec2 plane = physical % dstScale;
+    uvec2 srcPlane = (srcScale == dstScale) ? plane : uvec2(0u);
     uvec4 entry = texelFetch(mapping, ivec2(pixel - params.control.yz), 0);
     uvec4 result = bytesAt(destination, ivec2(physical));
     for (int i = 0; i < 4; ++i) {
@@ -34,7 +37,7 @@ void main() {
         if ((code & 0x80000000u) == 0u)
             continue;
         uvec2 from = uvec2(code & 4095u, (code >> 12u) & 4095u);
-        result[i] = bytesAt(source, ivec2(from * scale + plane))[(code >> 24u) & 3u];
+        result[i] = bytesAt(source, ivec2(from * srcScale + srcPlane))[(code >> 24u) & 3u];
     }
     outColor = vec4(result) / 255.0;
 }
