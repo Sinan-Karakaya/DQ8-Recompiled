@@ -29,6 +29,9 @@
 #include "screen_size.h"
 #include "fast_softfloat.h"
 #include "../../tools/runtime/render_cadence.h"
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "debug_savestate.h"
+#endif
 
 #if defined(DQ8_HAS_SDLGPU)
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
@@ -73,7 +76,13 @@ namespace
 
     std::unique_ptr<dq8::ui::Overlay> createMenu(PS2Runtime &runtime, dq8::gfx::SdlGpuBackend &backend,
                                                  dq8::ui::Settings settings, const std::string &settingsPath,
-                                                 bool sound)
+                                                 bool sound
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                                                 , bool savestatesEnabled, uint32_t entryPoint,
+                                                 const std::filesystem::path &savestatePath,
+                                                 std::shared_ptr<dq8::gfx::GsTraceBackend *> traceSlot
+#endif
+                                                 )
     {
         dq8::ui::HostServices host;
         host.version = DQ8_VERSION;
@@ -90,6 +99,24 @@ namespace
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         };
         host.guestFrame = [] { return ps2PadCurrentGuestFrame(); };
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        if (savestatesEnabled)
+        {
+            host.saveState = [&runtime, entryPoint, savestatePath](std::string &error) {
+                return dq8::debug::saveDebugSavestate(runtime, entryPoint, savestatePath, error);
+            };
+            host.loadState = [&runtime, entryPoint, savestatePath](std::string &error) {
+                return dq8::debug::loadDebugSavestate(runtime, entryPoint, savestatePath, error);
+            };
+        }
+        if (traceSlot)
+        {
+            host.captureTrace = [traceSlot]() {
+                if (*traceSlot)
+                    (*traceSlot)->requestCapture();
+            };
+        }
+#endif
         auto menu = std::make_unique<dq8::ui::Overlay>(backend, std::move(settings), settingsPath, std::move(host));
         std::string error;
         if (!menu->initialize(backend.window(), backend.windowTextureFormat(), error))
@@ -554,6 +581,13 @@ int main(int argc, char **argv)
     cli.rasterBackend = "sw";
     std::string configFileArg;
     bool hasConfigArg = false;
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    bool savestatesEnabled = true;
+    bool loadStateOnStart = false;
+    bool hasCustomStatePath = false;
+    std::filesystem::path savestatePath;
+    auto traceSlot = std::make_shared<dq8::gfx::GsTraceBackend *>(nullptr);
+#endif
 
     for (int i = 1; i < argc; ++i)
     {
@@ -598,6 +632,28 @@ int main(int argc, char **argv)
             configFileArg = arg.substr(9);
             hasConfigArg = true;
         }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        else if (arg == "--enable-savestates")
+        {
+            savestatesEnabled = true;
+        }
+        else if (arg == "--disable-savestates")
+        {
+            savestatesEnabled = false;
+        }
+        else if (arg.rfind("--state-path=", 0) == 0)
+        {
+            savestatePath = arg.substr(13);
+            hasCustomStatePath = true;
+        }
+        else if (arg.rfind("--load-state=", 0) == 0)
+        {
+            savestatesEnabled = true;
+            loadStateOnStart = true;
+            if (!hasCustomStatePath)
+                savestatePath = arg.substr(13);
+        }
+#endif
         else if (arg == "-h" || arg == "--help")
         {
             std::printf("usage: dq8 [path-to-SLUS_212.07] [options]\n"
@@ -612,7 +668,13 @@ int main(int argc, char **argv)
                         "                   (default: the in-game menu's setting)\n"
                         "  --mute           run the sound driver without playing anything\n"
                         "  --trace-printf   restore retail debug logging through the guest formatter\n"
-                        "                   Set PS2X_DECI2_LOG_LIMIT=0 to remove the log limit.\n",
+                        "                   Set PS2X_DECI2_LOG_LIMIT=0 to remove the log limit.\n"
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                        "  --enable-savestates  debug-only single-slot savestates (F5 save, F9 load)\n"
+                        "  --state-path=PATH    debug savestate file (default: <exe>/debug.dq8state)\n"
+                        "  --load-state=PATH    implies --enable-savestates and loads state on boot\n"
+#endif
+                        ,
                         kDefaultEntryPoint);
             return 0;
         }
@@ -625,6 +687,12 @@ int main(int argc, char **argv)
 
     LaunchConfig active = cli;
     const std::filesystem::path exeDir = executableDirectory(argc > 0 ? argv[0] : nullptr);
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    if (savestatePath.empty())
+    {
+        savestatePath = exeDir / "debug.dq8state";
+    }
+#endif
     if (!cli.hasElf || hasConfigArg)
     {
         const char *envConfig = std::getenv("DQ8_CONFIG_FILE");
@@ -760,7 +828,11 @@ int main(int argc, char **argv)
             else
             {
                 runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
-                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, sound);
+                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, sound
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                                  , savestatesEnabled, entryPoint, savestatePath, traceSlot
+#endif
+                                  );
             }
         }
     }
@@ -805,17 +877,6 @@ int main(int argc, char **argv)
                             ? "presenting natively (raylib not initialised)"
                             : "presenting through the runtime");
             std::unique_ptr<GSRasterBackend> backend = std::move(sdlBackend);
-            if (const char *worker = std::getenv("DQ8_GS_WORKER"); !worker || std::string(worker) != "0") {
-                // 4 MiB of queued GS work. A deeper queue lets the GPU fall a
-                // quarter second behind in heavy scenes, and the window then
-                // shows a third of the frames. DQ8_GS_QUEUE_MB overrides it.
-                backend = std::make_unique<GSThreadedBackend>(std::move(backend), [] {
-                    const char *mib = std::getenv("DQ8_GS_QUEUE_MB");
-                    const long value = mib ? std::atol(mib) : 0;
-                    return static_cast<size_t>(value > 0 ? value : 16) * 1024u * 1024u;
-                }());
-                std::printf("[dq8] ordered GS worker enabled\n");
-            }
             if (const char *trace = std::getenv("DQ8_GS_TRACE")) {
                 const char *start = std::getenv("DQ8_GS_TRACE_START");
                 const char *framesEnv = std::getenv("DQ8_GS_TRACE_FRAMES");
@@ -823,9 +884,34 @@ int main(int argc, char **argv)
                 const uint32_t traceFrames = framesEnv
                     ? std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(framesEnv, nullptr, 10)))
                     : 4u;
-                backend = std::make_unique<dq8::gfx::GsTraceBackend>(
+                auto traceWrapper = std::make_unique<dq8::gfx::GsTraceBackend>(
                     std::move(backend), trace, start ? std::strtoul(start, nullptr, 10) : 7550u,
-                    traceFrames, trigger ? trigger : "");
+                    traceFrames, trigger ? trigger : "", false);
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                *traceSlot = traceWrapper.get();
+#endif
+                backend = std::move(traceWrapper);
+            }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+            else {
+                const std::string defaultTrace = (exeDir / "debug.gstrace").string();
+                auto traceWrapper = std::make_unique<dq8::gfx::GsTraceBackend>(
+                    std::move(backend), defaultTrace, 0u, 0u, "", true,
+                    8.0, 512ull * 1024ull * 1024ull);
+                *traceSlot = traceWrapper.get();
+                backend = std::move(traceWrapper);
+            }
+#endif
+            if (const char *worker = std::getenv("DQ8_GS_WORKER"); !worker || std::string(worker) != "0") {
+                // 4 MiB of queued GS work. A deeper queue lets the GPU fall a
+                // quarter second behind in heavy scenes, and the window then
+                // shows a third of the frames. DQ8_GS_QUEUE_MB overrides it.
+                backend = std::make_unique<GSThreadedBackend>(std::move(backend), [] {
+                    const char *mib = std::getenv("DQ8_GS_QUEUE_MB");
+                    const long value = mib ? std::atol(mib) : 0;
+                    return static_cast<size_t>(value > 0 ? value : 4) * 1024u * 1024u;
+                }());
+                std::printf("[dq8] ordered GS worker enabled\n");
             }
             runtime.gs().setRasterBackend(dq8::diagnostics::wrapGsFanProbe(
                 std::move(backend), runtime.memory().getRDRAM(), PS2_RAM_SIZE));
@@ -922,6 +1008,26 @@ int main(int argc, char **argv)
 #endif
 
     std::printf("[dq8] starting execution at 0x%08X\n", entryPoint);
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    if (savestatesEnabled)
+    {
+        runtime.eeScheduler().setSavestateSafeMode(true);
+        std::printf("[dq8] debug savestates enabled (F5 save, F9 load): %s\n", savestatePath.string().c_str());
+        if (loadStateOnStart)
+        {
+            runtime.eeScheduler().queueSavestateCheckpoint([&runtime, entryPoint, savestatePath]() {
+                std::string error;
+                if (!dq8::debug::loadDebugSavestate(runtime, entryPoint, savestatePath, error))
+                {
+                    std::fprintf(stderr, "[dq8] --load-state failed: %s\n", error.c_str());
+                    return false;
+                }
+                std::printf("[dq8] loaded debug savestate: %s\n", savestatePath.string().c_str());
+                return true;
+            });
+        }
+    }
+#endif
 #if defined(DQ8_HAS_SDLGPU)
     // Both feed the window's menu, so they are installed only with one.
     const bool hasMenu = menu != nullptr;

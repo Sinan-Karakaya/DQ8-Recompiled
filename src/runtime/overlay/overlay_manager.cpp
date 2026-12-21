@@ -229,4 +229,30 @@ void setVerbose(bool verbose)
     g_verbose.store(verbose, std::memory_order_relaxed);
 }
 
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+bool restoreState(Id id, uint32_t loadCountValue, const uint8_t *rdram)
+{
+    if (id == Id::None)
+    {
+        g_activeRegion.store(nullptr, std::memory_order_release);
+        g_activeId.store(static_cast<uint32_t>(Id::None), std::memory_order_release);
+        g_loadCount.store(loadCountValue, std::memory_order_release);
+        return true;
+    }
+    const Descriptor *descriptor = descriptorFor(static_cast<uint32_t>(id));
+    if (!descriptor || !rdram)
+        return false;
+    Mwo3Header header{};
+    if (!readHeader(rdram, kArenaStart, header) || !headerLooksSane(header, kArenaStart) ||
+        header.id != static_cast<uint32_t>(id))
+    {
+        return false;
+    }
+    g_activeRegion.store(&descriptor->region(), std::memory_order_release);
+    g_activeId.store(static_cast<uint32_t>(id), std::memory_order_release);
+    g_loadCount.store(loadCountValue, std::memory_order_release);
+    return true;
+}
+#endif
+
 } // namespace dq8::overlay

@@ -59,6 +59,10 @@ uint32_t loadCount();
 // Per-load logging to stdout. Also enabled by setting DQ8_OVERLAY_VERBOSE=1.
 void setVerbose(bool verbose);
 
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+bool restoreState(Id id, uint32_t loadCount, const uint8_t *rdram);
+#endif
+
 } // namespace dq8::overlay
 
 #endif // DQ8_OVERLAY_MANAGER_H

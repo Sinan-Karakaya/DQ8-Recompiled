@@ -306,6 +306,36 @@ bool Overlay::hotkey(const SDL_KeyboardEvent &key) {
     case SDL_SCANCODE_F12:
         takeScreenshot(shift);
         return true;
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    case SDL_SCANCODE_F5:
+        if (!m_settings.debugHotkeys || !m_host.saveState)
+            return false;
+        {
+            std::string error;
+            if (m_host.saveState(error))
+                notify("Savestate saved", Icon::Info, 2.0);
+            else
+                notify(error.empty() ? "Savestate failed" : error, Icon::Warning, 3.5);
+        }
+        return true;
+    case SDL_SCANCODE_F8:
+        if (!m_settings.debugHotkeys || !m_host.captureTrace)
+            return false;
+        m_host.captureTrace();
+        notify("GS trace toggled (max 8s / 512 MiB) -> debug.gstrace", Icon::Info, 3.0);
+        return true;
+    case SDL_SCANCODE_F9:
+        if (!m_settings.debugHotkeys || !m_host.loadState)
+            return false;
+        {
+            std::string error;
+            if (m_host.loadState(error))
+                notify("Savestate loaded", Icon::Info, 2.0);
+            else
+                notify(error.empty() ? "Load state failed" : error, Icon::Warning, 3.5);
+        }
+        return true;
+#endif
     case SDL_SCANCODE_RETURN:
         if (!alt)
             return false;
@@ -593,6 +623,30 @@ void Overlay::drawMenuBar() {
                 m_statsOpen = !m_statsOpen;
             ImGui::EndMenu();
         }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        if (m_settings.debugHotkeys && (m_host.saveState || m_host.loadState || m_host.captureTrace) &&
+            beginMenu("Debug")) {
+            if (m_host.saveState && menuItem("Save state", "F5")) {
+                std::string error;
+                if (m_host.saveState(error))
+                    notify("Savestate saved", Icon::Info, 2.0);
+                else
+                    notify(error.empty() ? "Savestate failed" : error, Icon::Warning, 3.5);
+            }
+            if (m_host.loadState && menuItem("Load state", "F9")) {
+                std::string error;
+                if (m_host.loadState(error))
+                    notify("Savestate loaded", Icon::Info, 2.0);
+                else
+                    notify(error.empty() ? "Load state failed" : error, Icon::Warning, 3.5);
+            }
+            if (m_host.captureTrace && menuItem("Capture GS trace", "F8")) {
+                m_host.captureTrace();
+                notify("GS trace toggled (max 8s / 512 MiB) -> debug.gstrace", Icon::Info, 3.0);
+            }
+            ImGui::EndMenu();
+        }
+#endif
         if (beginMenu("Help")) {
             if (menuItem("Keyboard shortcuts"))
                 m_shortcutsOpen = true;

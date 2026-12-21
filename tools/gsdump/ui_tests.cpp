@@ -33,6 +33,7 @@ void fits(const gfx::SdlGpuDisplayOptions &options, uint32_t w, uint32_t h, int 
 
 void settingsRoundTrip() {
     ui::Settings settings;
+    require(!settings.debugHotkeys, "debugHotkeys defaults to off");
     settings.fullscreen = true;
     settings.windowWidth = 1600;
     settings.windowHeight = 1200;
@@ -70,6 +71,7 @@ void settingsRoundTrip() {
     settings.pauseInMenu = false;
     settings.pauseInBackground = true;
     settings.hideIdleCursor = false;
+    settings.debugHotkeys = true;
     settings.fastForwardSpeed = 0.0f;
 
     const std::string text = ui::serializeSettings(settings);

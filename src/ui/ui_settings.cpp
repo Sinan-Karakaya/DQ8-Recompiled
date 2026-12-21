@@ -148,6 +148,7 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "pause_in_menu") parseBool(value, s.pauseInMenu);
         else if (key == "pause_in_background") parseBool(value, s.pauseInBackground);
         else if (key == "hide_idle_cursor") parseBool(value, s.hideIdleCursor);
+        else if (key == "debug_hotkeys") parseBool(value, s.debugHotkeys);
     } else if (section == "game") {
         if (key == "fast_forward_speed") parseNumber(value, s.fastForwardSpeed, 0.0f, 16.0f);
     }
@@ -192,7 +193,8 @@ std::string serializeSettings(const Settings &s) {
         << "\nfps_corner = " << nameOf(kCorners, s.fpsCorner) << "\nnotifications = " << flag(s.notifications)
         << "\npause_in_menu = " << flag(s.pauseInMenu)
         << "\npause_in_background = " << flag(s.pauseInBackground)
-        << "\nhide_idle_cursor = " << flag(s.hideIdleCursor) << '\n'
+        << "\nhide_idle_cursor = " << flag(s.hideIdleCursor)
+        << "\ndebug_hotkeys = " << flag(s.debugHotkeys) << '\n'
         << "\n[game]\nfast_forward_speed = " << s.fastForwardSpeed << '\n';
     return out.str();
 }

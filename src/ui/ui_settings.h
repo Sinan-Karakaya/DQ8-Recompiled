@@ -41,6 +41,7 @@ struct Settings {
     bool pauseInMenu = true;
     bool pauseInBackground = false;
     bool hideIdleCursor = true;
+    bool debugHotkeys = false;
 
     // Game
     float fastForwardSpeed = 2.0f; // 0 runs unpaced

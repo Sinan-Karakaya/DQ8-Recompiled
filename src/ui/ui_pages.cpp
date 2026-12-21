@@ -397,6 +397,18 @@ void Overlay::drawInterfacePage() {
         }
         endSettings();
     }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    if (m_host.saveState || m_host.loadState || m_host.captureTrace) {
+        sectionHeader("Debug");
+        if (beginSettings("debug")) {
+            settingRow("Debug hotkeys", "Enable F5/F9 savestates and F8 GS trace capture.");
+            if (toggle("debughotkeys", &m_settings.debugHotkeys))
+                markDirty();
+            endSettings();
+        }
+    }
+#endif
 }
 
 void Overlay::drawControlsPage() {
@@ -686,6 +698,17 @@ void Overlay::drawShortcuts() {
             shortcutRow(kF12, 1, "Screenshot of the game");
             shortcutRow(kShiftF12, 2, "Screenshot with the menu");
             shortcutRow(kEsc, 1, "Back, in the menu");
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+            if (m_settings.debugHotkeys) {
+                static constexpr const char *kF5[] = {"F5"}, *kF8[] = {"F8"}, *kF9[] = {"F9"};
+                if (m_host.saveState)
+                    shortcutRow(kF5, 1, "Save debug state");
+                if (m_host.loadState)
+                    shortcutRow(kF9, 1, "Load debug state");
+                if (m_host.captureTrace)
+                    shortcutRow(kF8, 1, "Capture GS trace");
+            }
+#endif
             ImGui::EndTable();
         }
         sectionHeader("Controller");

@@ -45,6 +45,11 @@ struct HostServices {
     // The guest's vsync clock, which DQ8_UI_SCRIPT is timed against, as
     // DQ8_PAD_SCRIPT is; presents are counted instead when it is empty.
     std::function<uint64_t()> guestFrame;
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    std::function<bool(std::string &)> saveState;
+    std::function<bool(std::string &)> loadState;
+    std::function<void()> captureTrace;
+#endif
 };
 
 enum class SettingsPage : uint8_t { Display, Sound, Controls, Interface, Count };
