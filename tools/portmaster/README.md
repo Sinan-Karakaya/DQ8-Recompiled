@@ -66,5 +66,28 @@ exported from it:
         build/linux-arm64-portmaster/src/runtime/dq8 dq8.syms.gz
     python3 tools/perf/symbolize_profile.py profile.txt --symbols dq8.syms.gz
 
+`ports/dq8/bench/env.sh` picks other scenes and settings. With
+`DQ8_BENCH_THREADS="2:state=forest 2:gpu:state=battle"` each test starts right at
+its scene, from a saved state, instead of playing its way there. A scene is two
+files in `ports/dq8/bench/states/`, made once on a PC and copied:
+
+- `forest.sav`, a state saved a little before the stretch to measure:
+
+      dq8 SLES_539.74 --iso=game.iso --save-state-at=5750:forest.sav
+
+  (`DQ8_PAD_SCRIPT="320 CROSS 6; 400 CROSS 6"` presses buttons for you, and
+  `--load-state=FILE` goes on from an earlier state.) Nothing can be saved during
+  a movie. The renderer and the machine do not matter.
+- `forest.conf`, what to measure, in vsyncs since the console was turned on:
+
+      FROM=5800
+      TO=6000
+      PRESSES="5850 CROSS 6"        # optional
+      STAGES="mouse=5800-5900"      # optional, reported on their own
+
+A state holds the game's memory: like the binary, never share it. An update of
+the port can make old states useless; the test then says so, and they have to be
+saved again.
+
 The same instrumentation works on any Linux build through environment
 variables (`src/runtime/perf_monitor.h`).

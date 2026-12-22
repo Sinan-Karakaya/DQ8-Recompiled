@@ -23,6 +23,7 @@
 #include "perf_monitor.h"
 #include "game_addresses.h"
 #include "ps2_recompiled_functions.h"
+#include "runtime/ps2_save_state.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_native_iop.h"
 #include "runtime/gs/gs_frontend.h"
@@ -208,6 +209,7 @@ int main(int argc, char **argv)
     std::string rasterBackend = "sw";
     std::string configPath;
     uint32_t resolutionPercent = 0u; // 0: the menu's saved setting
+    std::string statePath;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -253,6 +255,22 @@ int main(int argc, char **argv)
         {
             mcRoot = arg.substr(10);
         }
+        else if (arg.rfind("--load-state=", 0) == 0)
+        {
+            statePath = arg.substr(13);
+        }
+        else if (arg.rfind("--save-state-at=", 0) == 0)
+        {
+            const std::string value = arg.substr(16);
+            const size_t colon = value.find(':');
+            if (colon == 0u || colon == std::string::npos || colon + 1u == value.size() ||
+                value.find_first_not_of("0123456789") != colon)
+            {
+                std::fprintf(stderr, "[dq8] %s: expected --save-state-at=VBLANK:FILE\n", arg.c_str());
+                return 1;
+            }
+            ps2x::save::requestAtVSync(std::strtoull(value.c_str(), nullptr, 10), value.substr(colon + 1u));
+        }
         else if (arg.rfind("--extract-boot-files=", 0) == 0)
         {
             // Prepares a cdrom0: directory for running from the disc image.
@@ -269,6 +287,12 @@ int main(int argc, char **argv)
                         "  --extract-boot-files=DIR\n"
                         "                   with --iso before it: copy the files opened by name\n"
                         "                   (ELF, modules, overlays) out of the image into DIR, then exit\n"
+                        "  --save-state-at=VBLANK:FILE\n"
+                        "                   save the whole console to FILE when the game's time reaches\n"
+                        "                   that vertical blank (50 a second on the PAL disc, 60 on the\n"
+                        "                   NTSC-U one); can be given several times\n"
+                        "  --load-state=FILE\n"
+                        "                   go on from a saved state instead of starting the game\n"
                         "  --gs=BACKEND     raster backend: sw (default) or sdlgpu\n"
                         "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run:\n"
                         "                   1 to 8, or 0.75 or 0.5 for a slow GPU\n"
@@ -628,6 +652,15 @@ int main(int argc, char **argv)
     // throughput measurements. Other values scale real time.
     if (const char *speed = std::getenv("DQ8_HOST_SPEED"))
         runtime.eeScheduler().setHostSpeed(std::atof(speed));
+    if (!statePath.empty())
+    {
+        std::string error;
+        if (!ps2x::save::loadAtStart(runtime, statePath, error))
+        {
+            std::fprintf(stderr, "[dq8] could not load %s: %s\n", statePath.c_str(), error.c_str());
+            return 1;
+        }
+    }
     runtime.run();
     dq8::perf::finish();
 
