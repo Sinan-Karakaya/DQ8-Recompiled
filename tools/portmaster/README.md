@@ -31,7 +31,19 @@ everyone builds it from their own disc.
 Copy `out/ports/*` into the handheld's `ports` folder and your PAL disc image
 into `ports/dq8/game/`. The first launch copies about 4 MB of small files out of
 the image into `ports/dq8/disc/`; everything else is read from the image.
-Saves go to `ports/dq8/disc/mc0/`. The language is set in `ports/dq8/dq8.conf`, which also has `show_fps=1` to show the frame rate and speed in a corner and `frameskip=` (`0` by default draws every frame; `auto` skips one frame at a time while the game runs behind; `1` or `2` always skip that many).
+Saves go to `ports/dq8/disc/mc0/`. Select + Y (F1 on a keyboard) pauses the game and opens the settings: language, volume, frame rate counter, aspect ratio, scaling, frame skip, drawing threads and the geometry thread. They are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
+
+| Key | Values |
+| --- | --- |
+| `language` | `en`, `fr`, `es`, `de`, `it` (at the next start) |
+| `volume` | `0` to `100` in tens |
+| `show_fps` | `1` shows the frame rate and speed in a corner |
+| `aspect` | `auto` (the game's own Normal / Wide Screen option), `4:3`, `16:9`, `stretch` |
+| `filter` | `smooth`, `sharp` |
+| `integer_scale` | `1` shows whole multiples of the picture only |
+| `frameskip` | `0` draws every frame; `auto` skips one at a time while the game runs behind; `1` or `2` always skip that many |
+| `gs_threads` | `1` to `3` drawing threads (at the next start) |
+| `geometry_thread` | `1` runs the 3D geometry on its own core (at the next start; experimental) |
 
 ## Measuring speed
 

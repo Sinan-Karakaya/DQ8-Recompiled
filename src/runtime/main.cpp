@@ -18,6 +18,8 @@
 #include "ps2_runtime.h"
 #include "ThreadPlacement.h"
 #include "disc_extract.h"
+#include "game_config.h"
+#include "game_menu.h"
 #include "perf_monitor.h"
 #include "game_addresses.h"
 #include "ps2_recompiled_functions.h"
@@ -189,6 +191,7 @@ int main(int argc, char **argv)
     bool tracePrintf = false;
     bool sound = true;
     std::string rasterBackend = "sw";
+    std::string configPath;
     uint32_t resolutionScale = 0u; // 0: the menu's saved setting
 
     for (int i = 1; i < argc; ++i)
@@ -223,6 +226,10 @@ int main(int argc, char **argv)
             // Console language read by the PAL disc (en, fr, es, de, it).
             setenv("PS2X_LANGUAGE", arg.c_str() + 11, 1);
         }
+        else if (arg.rfind("--config=", 0) == 0)
+        {
+            configPath = arg.substr(9);
+        }
         else if (arg.rfind("--cd-root=", 0) == 0)
         {
             cdRoot = arg.substr(10);
@@ -252,6 +259,7 @@ int main(int argc, char **argv)
                         "                   (default: the in-game menu's setting)\n"
                         "  --mute           run the sound driver without playing anything\n"
                         "  --language=xx    console language: en, fr, es, de, it (PAL disc)\n"
+                        "  --config=FILE    settings file of the built-in window's menu (Select + Y or F1)\n"
                         "  --trace-printf   restore retail debug logging through the guest formatter\n"
                         "                   Set PS2X_DECI2_LOG_LIMIT=0 to remove the log limit.\n",
                         kDefaultEntryPoint);
@@ -274,6 +282,10 @@ int main(int argc, char **argv)
 
     std::printf("DQ8Recomp %s -- loading %s, entry 0x%08X\n",
                DQ8_VERSION, elfPath.c_str(), entryPoint);
+
+    // Declared before the runtime, whose window writes it back as it closes.
+    dq8::GameConfig gameConfig(configPath);
+    dq8::applyGameConfig(gameConfig);
 
 #if defined(DQ8_GAME_PAL)
     // The PAL disc renders 512x512 for a TV to stretch to 4:3; show it that way
@@ -352,6 +364,10 @@ int main(int argc, char **argv)
     }
     auto *sdlWindowBackend = sdlBackend.get();
 #endif
+
+    // The software renderer's window; another presenter brings its own menu.
+    if (!runtime.hasExternalPresenter())
+        dq8::installGameMenu(runtime, gameConfig, sound);
 
     if (!runtime.initialize("DQ8Recomp"))
     {
