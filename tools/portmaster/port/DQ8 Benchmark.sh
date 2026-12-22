@@ -16,6 +16,11 @@
 #   device.txt   CPU, clocks, memory and graphics drivers of this device
 #   shots/       a screenshot every 300 guest frames, to check what ran
 # and bench/resumen.txt has the scores of the last test, short enough to paste.
+# A test can also start from a saved state, right at the scene to measure
+# instead of booting the game and pressing its way there: "2:state=forest"
+# loads bench/states/forest.sav and takes what to measure from forest.conf next
+# to it. tools/perf/make_bench_states.sh makes both files on a PC. They hold
+# the game's memory: never share them.
 # Your saves are not touched: it runs on a copy of a memory card, the one in
 # ports/dq8/bench/mc0-prologue if present (so every device loads the same log),
 # else yours.
@@ -155,7 +160,8 @@ SUMMARY=""
 # Vulkan), "ingame" for the in-game scene (the mouse in the
 # forest, after the prologue; needs the prologue card), "boot" for the logos,
 # the opening movie and the title, "menu" for the adventure log screen (it
-# needs the card too), a frame skip ("2:auto", "2:1", "2:skip=auto"),
+# needs the card too), "state=NAME" for a scene of bench/states ("save" with it also saves
+# bench/states/console.sav at the start of the stretch, to time that), a frame skip ("2:auto", "2:1", "2:skip=auto"),
 # "pin=N" to give the game thread CPU N to itself (PS2X_GAME_CPU) and
 # "nice=N" for its priority (PS2X_GAME_NICE) and "audio" to record what the
 # game played (audio.raw, 48 kHz stereo s16), "nocache" to answer the music
@@ -169,7 +175,7 @@ RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""; SCALE=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""; SCALE=""; STATE=""; SAVE=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -182,6 +188,8 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       audio) AUDIO=1 ;;
       nocache) NOCACHE=1 ;;
       ingame|boot|menu) PLACE="$OPT" ;;
+      state=*) STATE="${OPT#state=}"; PLACE="" ;;
+      save) SAVE=1 ;;
       gpu) GPU=1 ;;
       nodraw) NODRAW=1 ;;
       geo) GEO=1 ;;
@@ -192,9 +200,10 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNSCENE="$SCENE"
   # Without an adventure log only the boot is left to choose.
   if [ "$PLACE" = boot ] || [ "$SCENE" = prologue ]; then RUNSCENE="${PLACE:-$SCENE}"; fi
+  [ -n "$STATE" ] && RUNSCENE="state $STATE${SAVE:+ and save}"
   LABEL="$RUNSCENE, ${GPU:+GPU renderer${SCALE:+ at $SCALE}, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${GEO:+, geometry thread}${NODRAW:+, nothing drawn}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${PLACE:+-$PLACE}${GPU:+-gpu}${SCALE:+-scale$SCALE}${GEO:+-geo}${NODRAW:+-nodraw}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${PLACE:+-$PLACE}${STATE:+-state-$STATE${SAVE:+-save}}${GPU:+-gpu}${SCALE:+-scale$SCALE}${GEO:+-geo}${NODRAW:+-nodraw}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
@@ -206,7 +215,30 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   if [ -n "$GEO" ]; then export PS2X_GEOMETRY_THREAD=1; else unset PS2X_GEOMETRY_THREAD; fi
   export DQ8_SKIP_MOVIES=1
   unset DQ8_PERF_STAGES
-  if [ "$RUNSCENE" = boot ]; then
+  STATEARG=""
+  SAVEARG=""
+  if [ -n "$STATE" ]; then
+    # The game's clock goes on from the state's, so the .conf counts the same
+    # vsyncs as a run that started with the console.
+    STATEFILE="$GAMEDIR/bench/states/$STATE"
+    FROM=""; TO=""; PRESSES=""; STAGES=""
+    if [ -f "$STATEFILE.sav" ] && [ -f "$STATEFILE.conf" ]; then . "$STATEFILE.conf"; fi
+    if [ -z "$FROM" ] || [ -z "$TO" ]; then
+      echo "Skipped $VARIANT: it needs bench/states/$STATE.sav and $STATE.conf with FROM and TO."
+      SUMMARY="$SUMMARY
+== $LABEL
+skipped: no bench/states/$STATE.sav with its .conf"
+      continue
+    fi
+    STATEARG="$STATEFILE.sav"
+    if [ -n "$SAVE" ]; then
+      rm -f "$GAMEDIR/bench/states/console.sav"
+      SAVEARG="$FROM:$GAMEDIR/bench/states/console.sav"
+    fi
+    export DQ8_PAD_SCRIPT="$PRESSES"
+    export DQ8_GS_DRAW_FROM_VSYNC=0 DQ8_MEASURE_FROM_VSYNC="$FROM" DQ8_EXIT_AT_VSYNC="$TO"
+    [ -n "$STAGES" ] && export DQ8_PERF_STAGES="$STAGES"
+  elif [ "$RUNSCENE" = boot ]; then
     # Nobody touches the console: logos, the whole opening movie and the
     # title screen, all drawn.
     export DQ8_PAD_SCRIPT="" DQ8_SKIP_MOVIES=0
@@ -237,6 +269,8 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   # The wall-clock cap only matters on a device too slow to finish in 15 minutes.
   export DQ8_EXIT_AFTER=900
   export DQ8_GFX_SCREENSHOT_DIR="$RUN/shots" DQ8_GFX_SCREENSHOT_EVERY=300
+  # A state's stretch is short: take pictures inside it too.
+  [ -n "$STATE" ] && DQ8_GFX_SCREENSHOT_EVERY=100
   # "nodraw": no draw ever reaches the renderer (the screen stays black).
   [ -n "$NODRAW" ] && export DQ8_GS_DRAW_FROM_VSYNC=100000000
   # Every run starts from the same copy of the memory card.
@@ -262,7 +296,7 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
     unset VK_ICD_FILENAMES DQ8_GFX_PIPELINE_DIR DQ8_GFX_NATIVE_CAPTURE DQ8_GFX_NATIVE_CAPTURE_SERIES SDL_VIDEO_DRIVER SDL_OFFSCREEN_VULKAN_DISPLAY \
       SDL_OFFSCREEN_DISPLAY_MODE SDL_VULKAN_WAIT_BEFORE_PRESENT
   fi
-  $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en $GSARG &
+  $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en $GSARG ${STATEARG:+--load-state="$STATEARG"} ${SAVEARG:+--save-state-at="$SAVEARG"} &
   DQ8_PID=$!
   if [ -n "$DQ8_GFX_NATIVE_CAPTURE" ]; then
     ( while kill -0 "$DQ8_PID" 2>/dev/null; do sleep 20; touch "$DQ8_GFX_NATIVE_CAPTURE.trigger"; done ) &
@@ -280,9 +314,18 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
     done
   ) > "$RUN/sched.txt" 2>&1 &
   wait "$DQ8_PID"
-  echo "dq8 with $LABEL: exit code $?"
+  EXITCODE=$?
+  echo "dq8 with $LABEL: exit code $EXITCODE"
+  # A state of another disc or an older version is refused before starting.
+  REFUSED=""
+  SAVELOG=""
+  # How long loading and saving took.
+  [ -n "$STATE" ] && sleep 1 && SAVELOG="
+$(grep -a "\[save\]" "$OUT/log.txt" | tail -n $((1 + ${SAVE:-0})) | cut -c1-200)"
+  [ -n "$STATE" ] && [ "$EXITCODE" != 0 ] && REFUSED="
+failed with exit code $EXITCODE, see log.txt"
   SUMMARY="$SUMMARY
-== $LABEL
+== $LABEL$REFUSED$SAVELOG
 $(grep -E "RESULT|STAGE" "$RUN/perf.log")
 $(grep "cpu:" "$RUN/perf.log" | tail -n 3)
 $(grep "geometry thread:" "$RUN/perf.log" | tail -n 1)"

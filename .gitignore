@@ -50,3 +50,6 @@ CMakeFiles/
 CMakeCache.txt
 .env
 .env.*
+
+# Save states hold game memory
+*.sav

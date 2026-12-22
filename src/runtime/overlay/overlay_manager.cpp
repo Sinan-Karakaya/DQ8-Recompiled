@@ -1,6 +1,7 @@
 #include "overlay_manager.h"
 
 #include "ps2_runtime.h"
+#include "runtime/ps2_save_state.h"
 
 #include <atomic>
 #include <cstdio>
@@ -63,6 +64,17 @@ const Descriptor *descriptorFor(uint32_t id)
     }
     return nullptr;
 }
+
+const ps2x::save::Section g_saveSection("dq8.overlay", 1u, [](ps2x::save::Archive &ar) {
+    ar(g_activeId, g_loadCount);
+    if (!ar.loading())
+        return;
+    const uint32_t id = g_activeId.load(std::memory_order_relaxed);
+    const Descriptor *const descriptor = descriptorFor(id);
+    if (!descriptor && id != static_cast<uint32_t>(Id::None))
+        throw ps2x::save::Error("the state uses an overlay this build does not have");
+    g_activeRegion.store(descriptor ? &descriptor->region() : nullptr, std::memory_order_release);
+});
 
 // The MWo3 header as it sits in guest RAM once the loader's sceRead lands.
 struct Mwo3Header
