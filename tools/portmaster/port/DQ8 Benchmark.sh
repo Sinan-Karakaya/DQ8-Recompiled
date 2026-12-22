@@ -55,6 +55,7 @@ if [ -z "$ISO" ] || [ ! -f "$GAMEDIR/dq8" ]; then
   exit 1
 fi
 chmod +x "$GAMEDIR/dq8"
+[ -f "$GAMEDIR/dq8-gpu" ] && chmod +x "$GAMEDIR/dq8-gpu"
 if [ ! -f "$GAMEDIR/disc/SLES_539.74" ]; then
   "$GAMEDIR/dq8" --iso="$ISO" --extract-boot-files="$GAMEDIR/disc" || { sleep 5; exit 1; }
 fi
