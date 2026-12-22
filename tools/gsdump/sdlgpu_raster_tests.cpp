@@ -24,6 +24,7 @@
 #include <SDL3/SDL_stdinc.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -2039,6 +2040,209 @@ bool undersizedLiveTargetCase(Harness &harness) {
     return true;
 }
 
+// The general shader draws everything in the order given.
+bool gathersPasses() {
+    const char *shader = std::getenv("DQ8_GFX_SHADER");
+    return !(shader && std::strcmp(shader, "general") == 0) && !std::getenv("DQ8_GFX_ONE_TARGET") &&
+           !std::getenv("DQ8_GFX_EXACT_FEEDBACK");
+}
+
+GSDrawState samplingState(uint32_t page) {
+    auto state = baseState();
+    state.prim.tme = true;
+    state.prim.fst = true;
+    state.linearFilter = true;
+    state.textureWidth = 128u;
+    state.textureHeight = 64u;
+    state.context.tex0.tbp0 = page << 5u;
+    state.context.tex0.tbw = kFrameWidthBlocks;
+    state.context.tex0.psm = GS_PSM_CT32;
+    state.context.tex0.tcc = 1u;
+    state.context.clamp = 5u;
+    return state;
+}
+
+// DQ8's blur: the target added to itself in strips, layer after layer. Several
+// layers go in one pass, which must come out as the GS's one by one, give or
+// take the rounding of each.
+bool blurLayersCase(Harness &harness) {
+    harness.begin();
+    for (uint32_t y = 0u; y < kSurfaceHeight; y += 8u)
+        for (uint32_t x = 0u; x < kSurfaceWidth; x += 8u)
+            harness.submit(spriteBatch(baseState(), float(x), float(y), float(x + 8u), float(y + 8u),
+                                       rgba(uint8_t(x), uint8_t(y * 2u), uint8_t((x ^ y) & 0x38u), 0x80u)));
+    harness.gpu->Flush();
+    const uint64_t before = harness.gpu->stats().renderPasses;
+    auto state = samplingState(kFramePage);
+    state.prim.abe = true;
+    state.context.alpha = 0x8000000068ull; // Cs * 128 / 128 + Cd
+    const float moves[6][2] = {{0.625f, -0.5f}, {-1.625f, -0.5f}, {-0.5f, 1.0f}, {-0.5f, -2.0f}, {1.75f, -0.5f}, {-2.75f, -0.5f}};
+    for (const auto &move : moves) {
+        for (uint32_t strip = 0u; strip < 4u; ++strip) {
+            const float x = move[0] + 32.0f * strip;
+            auto batch = spriteBatch(state, x, move[1], x + 32.0f, move[1] + 64.0f, rgba(20u, 20u, 20u, 0x40u));
+            batch.vertices[0].u = uint16_t(strip * 32u * 16u);
+            batch.vertices[1].u = uint16_t((strip + 1u) * 32u * 16u);
+            batch.vertices[0].v = 0u;
+            batch.vertices[1].v = 64u * 16u;
+            harness.submit(batch);
+        }
+    }
+    harness.gpu->Flush();
+    const uint64_t passes = harness.gpu->stats().renderPasses - before;
+    if (gathersPasses() && passes != 2u) {
+        std::fprintf(stderr, "FAIL: six blur layers took %llu passes instead of 2\n",
+                     static_cast<unsigned long long>(passes));
+        return false;
+    }
+    harness.finish();
+    if (reportBackendError(harness, "blur layers"))
+        return false;
+    // Worked out here, each layer from the one before: a renderer that blurs in
+    // place, like the software one, reads pixels the same layer has changed.
+    std::vector<std::array<double, 3>> want(kSurfaceWidth * kSurfaceHeight), last;
+    for (uint32_t y = 0u; y < kSurfaceHeight; ++y)
+        for (uint32_t x = 0u; x < kSurfaceWidth; ++x)
+            want[y * kSurfaceWidth + x] = {double(x & ~7u), double((y & ~7u) * 2u), double(((x & ~7u) ^ (y & ~7u)) & 0x38u)};
+    for (const auto &move : moves) {
+        last = want;
+        for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+            for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                const double u = x - move[0], v = y - move[1];
+                if (u < 0.0 || u >= 128.0 || v < 0.0 || v >= 64.0)
+                    continue;
+                const int left = int(std::floor(u - 0.5)), top = int(std::floor(v - 0.5));
+                const double du = u - 0.5 - left, dv = v - 0.5 - top;
+                const auto at = [&](int px, int py, size_t c) {
+                    return last[size_t(std::clamp(py, 0, int(kSurfaceHeight) - 1)) * kSurfaceWidth +
+                                size_t(std::clamp(px, 0, int(kSurfaceWidth) - 1))][c];
+                };
+                for (size_t c = 0u; c < 3u; ++c)
+                    want[y * kSurfaceWidth + x][c] += 20.0 / 128.0 *
+                        ((at(left, top, c) * (1.0 - du) + at(left + 1, top, c) * du) * (1.0 - dv) +
+                         (at(left, top + 1, c) * (1.0 - du) + at(left + 1, top + 1, c) * du) * dv);
+            }
+        }
+    }
+    // Clear of the right and bottom edges, where the GS samples the next page.
+    for (uint32_t y = 0u; y < kSurfaceHeight - 6u; ++y) {
+        for (uint32_t x = 0u; x < kSurfaceWidth - 8u; ++x) {
+            const uint32_t got = harness.gpuPixel(x, y);
+            for (size_t c = 0u; c < 3u; ++c) {
+                const double expected = std::min(want[y * kSurfaceWidth + x][c], 255.0);
+                if (std::abs(double((got >> (8u * c)) & 0xffu) - expected) > 4.0) {
+                    std::fprintf(stderr, "FAIL: blur layers: (%u,%u) channel %zu got %u want %.1f\n", x, y, c,
+                                 (got >> (8u * c)) & 0xffu, expected);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// DQ8's characters: each drawn into one layer with the depth they all share,
+// copied onto the picture, and the layer wiped for the next. They go into
+// several targets at once; picture and layer must end as if they had not.
+bool layerCopiesCase(Harness &harness) {
+    constexpr uint32_t kLayerPage = kFramePage + 32u;
+    for (uint32_t percent : {100u, 200u, 50u}) {
+        harness.gpu->setResolutionPercent(percent);
+        harness.begin();
+        auto layer = baseState();
+        layer.context.frame.fbp = kLayerPage;
+        auto body = layer;
+        body.context.test = kDepthGEqual;
+        body.context.zbuf.zmask = false;
+        auto copy = samplingState(kLayerPage);
+        copy.linearFilter = false;
+        copy.context.tex0.tfx = 1u;
+        copy.context.test = kDepthAlways | 1u | (6u << 1u); // alpha above zero
+        harness.submit(spriteBatch(baseState(), 0.0f, 0.0f, 128.0f, 64.0f, rgba(10u, 20u, 30u, 0x80u)));
+        harness.submit(spriteBatch(layer, 0.0f, 0.0f, 128.0f, 64.0f, rgba(1u, 2u, 3u, 4u)));
+        harness.gpu->Flush();
+        const uint64_t before = harness.gpu->stats().renderPasses;
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            const float x = 8.0f + 12.0f * i, y = 4.0f + 4.0f * i;
+            // The box, wiped in two strips.
+            harness.submit(spriteBatch(layer, x, y, x + 24.0f, y + 32.0f, 0u));
+            harness.submit(spriteBatch(layer, x + 24.0f, y, x + 40.0f, y + 32.0f, 0u));
+            harness.submit(spriteBatch(body, x + 4.0f, y + 4.0f, x + 32.0f, y + 24.0f,
+                                       rgba(uint8_t(40u + 40u * i), uint8_t(200u - 30u * i), 0x55u, 0x80u),
+                                       i == 2u ? 5u : 10u + i));
+            auto batch = spriteBatch(copy, x, y, x + 40.0f, y + 32.0f, rgba(0x80u, 0x80u, 0x80u, 0x80u));
+            batch.vertices[0].u = uint16_t(x * 16.0f + 8.0f);
+            batch.vertices[0].v = uint16_t(y * 16.0f + 8.0f);
+            batch.vertices[1].u = uint16_t((x + 40.0f) * 16.0f + 8.0f);
+            batch.vertices[1].v = uint16_t((y + 32.0f) * 16.0f + 8.0f);
+            harness.submit(batch);
+        }
+        harness.gpu->Flush();
+        const uint64_t passes = harness.gpu->stats().renderPasses - before;
+        if (gathersPasses() && passes != 3u) {
+            std::fprintf(stderr, "FAIL: five layer copies took %llu passes instead of 3\n",
+                         static_cast<unsigned long long>(passes));
+            return false;
+        }
+        harness.finish();
+        if (reportBackendError(harness, "layer copies"))
+            return false;
+        for (uint32_t page : {kFramePage, kLayerPage}) {
+            for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+                for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                    const uint32_t got = harness.reader.read(GS_PSM_CT32, page << 5u, kFrameWidthBlocks, x, y);
+                    const uint32_t want = harness.cpuReader.read(GS_PSM_CT32, page << 5u, kFrameWidthBlocks, x, y);
+                    if (got != want) {
+                        std::fprintf(stderr, "FAIL: layer copies: scale=%u%% page %u (%u,%u) got %08x want %08x\n",
+                                     percent, page, x, y, got, want);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionPercent(100u);
+    return true;
+}
+
+// Small targets drawn one after another share a pass; each keeps its own.
+bool targetRowCase(Harness &harness) {
+    harness.begin();
+    uint64_t before = harness.gpu->stats().renderPasses;
+    constexpr uint32_t kRow = 6u;
+    for (uint32_t i = 0u; i < kRow; ++i) {
+        auto state = baseState();
+        state.context.frame.fbp = kFramePage + 8u * i;
+        harness.submit(spriteBatch(state, float(i), float(2u * i), 100.0f, 60.0f, rgba(uint8_t(30u * i), 9u, 7u, 0x80u)));
+        state.prim.abe = true;
+        state.context.alpha = 0x44u;
+        harness.submit(spriteBatch(state, 20.0f, 20.0f, 40.0f + i, 40.0f, rgba(250u, uint8_t(40u * i), 99u, 0x80u)));
+    }
+    harness.gpu->Flush();
+    const uint64_t passes = harness.gpu->stats().renderPasses - before;
+    if (gathersPasses() && passes != 2u) {
+        std::fprintf(stderr, "FAIL: a row of %u targets took %llu passes instead of 2\n", kRow,
+                     static_cast<unsigned long long>(passes));
+        return false;
+    }
+    harness.finish();
+    if (reportBackendError(harness, "target row"))
+        return false;
+    for (uint32_t i = 0u; i < kRow; ++i) {
+        for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+            for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                const uint32_t base = (kFramePage + 8u * i) << 5u;
+                if (harness.reader.read(GS_PSM_CT32, base, kFrameWidthBlocks, x, y) !=
+                    harness.cpuReader.read(GS_PSM_CT32, base, kFrameWidthBlocks, x, y)) {
+                    std::fprintf(stderr, "FAIL: target row: target %u (%u,%u)\n", i, x, y);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2096,6 +2300,9 @@ int main(int argc, char **argv) {
         {"partialTargetRefreshCase", [&] { return partialTargetRefreshCase(harness); }},
         {"independentTargetResolveCase", [&] { return independentTargetResolveCase(harness); }},
         {"opaqueSpriteRefreshCase", [&] { return opaqueSpriteRefreshCase(harness); }},
+        {"blurLayersCase", [&] { return blurLayersCase(harness); }},
+        {"layerCopiesCase", [&] { return layerCopiesCase(harness); }},
+        {"targetRowCase", [&] { return targetRowCase(harness); }},
     };
     int failed = 0;
     for (const auto &[name, run] : cases) {

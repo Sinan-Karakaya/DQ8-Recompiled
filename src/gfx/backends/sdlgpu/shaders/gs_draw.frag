@@ -61,6 +61,11 @@ layout(set = 3, binding = 0) uniform FragmentParams {
 } params;
 
 layout(location = 0) out COLOR_PRECISION vec4 outColor;
+#ifdef DQ8_SECOND_OUTPUT
+// The same colour for another attachment of the pass. The backend writes the
+// one it wants over this location (freezeVariant in sdlgpu_device.cpp).
+layout(location = 7) out COLOR_PRECISION vec4 outSecond;
+#endif
 
 const uint FLAG_TME = 1u << 0u;
 const uint FLAG_FST = 1u << 1u;
@@ -424,5 +429,8 @@ void main() {
 #else
     const COLOR_PRECISION float alphaScale = params.misc.x;
     outColor = vec4(color.rgb, min(color.a * alphaScale, 1.0));
+#endif
+#ifdef DQ8_SECOND_OUTPUT
+    outSecond = outColor;
 #endif
 }

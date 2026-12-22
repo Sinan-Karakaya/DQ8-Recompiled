@@ -170,6 +170,11 @@ struct DrawBatch {
     // A live target sampled directly. Its texture is bound when the batch is
     // flushed, after any queued draws into it.
     GsSurface *source = nullptr;
+    // The GS pixels of it these draws sample.
+    GsRegion sourceReads;
+    // At the flush: reads this in place of the source, which other draws have
+    // changed since (see gatherLayers).
+    SDL_GPUTexture *sourceCopy = nullptr;
     // The live target sampled through a snapshot: its own colour target, or
     // one read past its edge. The flush takes the snapshot before this batch
     // when `snapshot` is set; otherwise the batch before it has the same one.
@@ -181,12 +186,14 @@ struct DrawBatch {
     // snapshot sample, so the flush copies only that part of the target.
     GsRegion snapshotRegion;
     FeedbackPadding snapshotPadding;
+    // Several layers of a blur drawn as one: 1 + their place in blurLayers.
+    uint32_t blur = 0u;
 
     // Everything except the vertex range; two consecutive primitives with the
     // same answer here can share one draw call. One that needs a snapshot of
     // its own starts a new batch.
     bool sameStateAs(const DrawBatch &other) const {
-        return !other.snapshot && snapshotOf == other.snapshotOf && clampedTail == other.clampedTail &&
+        return !other.snapshot && blur == 0u && other.blur == 0u && snapshotOf == other.snapshotOf && clampedTail == other.clampedTail &&
                source == other.source &&
                color == other.color && depth == other.depth &&
                pipeline == other.pipeline && texture == other.texture && sampler == other.sampler &&
@@ -510,11 +517,14 @@ struct SdlGpuBackend::Impl {
     }
     void clearBatches() {
         batches.clear();
+        blurLayers.clear();
         pendingPages.reset();
         pendingTargets.clear();
         pendingSurfacePages.reset();
         ++queueSerial;
     }
+
+    std::vector<GsBlurUniforms> blurLayers;
 
     SDL_GPUBuffer *vertexBuffer = nullptr;
     uint32_t vertexBufferCapacity = 0u;
@@ -1522,8 +1532,21 @@ struct SdlGpuBackend::Impl {
             // target being drawn into is read through a snapshot taken there.
             GsSurface *const candidate = gsIsIndexedPsm(context.tex0.psm) ? nullptr
                 : targets->sampleCandidate(context.tex0.tbp0, context.tex0.psm, context.tex0.tbw);
+            // Judged by the texels it samples: a texture's declared size often
+            // reaches past the target into the next one, where DQ8 draws.
+            const auto othersTouch = [&] {
+                if (!pendingDrawsTouchOthers(sourcePages, candidate))
+                    return false;
+                GsRegion taps;
+                if (!samplesFitSurface(batch, *candidate, &taps) || taps.empty())
+                    return true;
+                GsPageSet pages;
+                gsMarkPages(pages, candidate->base, candidate->bufferWidth, candidate->psm,
+                            taps.width(), taps.height(), taps.x0, taps.y0);
+                return pendingDrawsTouchOthers(pages, candidate);
+            };
             const bool inOrder = candidate && candidate->cpuPatches.empty() && candidate->needsUpload.empty() &&
-                                 !pendingDrawsTouchOthers(sourcePages, candidate);
+                                 !othersTouch();
             if (inOrder && candidate != color && samplesFitSurface(batch, *candidate)) {
                 sampled = candidate;
             } else if (inOrder && canSnapshotFeedback(batch, *candidate, feedbackPadding) &&
@@ -1583,6 +1606,8 @@ struct SdlGpuBackend::Impl {
             } else if (directSample) {
                 texture = sampled->texture;
                 draw.source = sampled;
+                if (!samplesFitSurface(batch, *sampled, &draw.sourceReads) || draw.sourceReads.empty())
+                    draw.sourceReads = sampled->wholeRegion();
                 textureScale = static_cast<float>(sampled->scale.shaderCode());
                 ++stats.texturesFromLiveTargets;
                 liveTargetTexa();
@@ -1754,12 +1779,14 @@ struct SdlGpuBackend::Impl {
             for (size_t index = open - 2u; index < open; ++index) {
                 batches[index].vertexCount += addedVertices;
                 batches[index].written.merge(draw.written);
+                batches[index].sourceReads.merge(draw.sourceReads);
                 batches[index].writtenPages |= draw.writtenPages;
             }
             notePending(draw.color, draw.writtenPages);
         } else if (!alphaPass && open >= 1u && batches.back().sameStateAs(draw)) {
             batches.back().vertexCount += addedVertices;
             batches.back().written.merge(draw.written);
+            batches.back().sourceReads.merge(draw.sourceReads);
             batches.back().writtenPages |= draw.writtenPages;
             notePending(draw.color, draw.writtenPages);
         } else {
@@ -1839,8 +1866,233 @@ struct SdlGpuBackend::Impl {
         GsSurface *depth = nullptr;
         // Everything the batches can touch, in GS pixels.
         GsRegion area;
+        // More targets of the same size: all or none.
+        std::array<SDL_GPUTexture *, GsPipelineKey::kPassAttachments - 1u> others{};
+        // What they hold matters; else they start empty.
+        bool keepsOthers = false;
     };
     std::vector<PassPlan> passes;
+
+    // Targets that live for one flush, all the same to the GS.
+    struct SpareTarget {
+        uint32_t width, height;
+        SDL_GPUTexture *texture;
+        bool taken;
+    };
+    std::vector<SpareTarget> spareTargets;
+
+    SDL_GPUTexture *spareTarget(uint32_t width, uint32_t height) {
+        for (SpareTarget &spare : spareTargets) {
+            if (!spare.taken && spare.width == width && spare.height == height) {
+                spare.taken = true;
+                return spare.texture;
+            }
+        }
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        info.width = width;
+        info.height = height;
+        info.layer_count_or_depth = 1u;
+        info.num_levels = 1u;
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        SDL_GPUTexture *texture = SDL_CreateGPUTexture(device.handle(), &info);
+        if (texture)
+            spareTargets.push_back({width, height, texture, true});
+        return texture;
+    }
+
+    // The GS pixels a pass wipes before it draws anything else into them:
+    // plain sprites side by side, at the start of its first batch.
+    GsRegion wipedFirst(const PassPlan &plan) const {
+        const DrawBatch &batch = batches[plan.first];
+        const GsPipelineKey &key = batch.pipeline;
+        if (batch.blur != 0u || (batch.fragmentUniforms.control[0] & (kFragFlagTme | kFragFlagFge | kFragFlagAte)) != 0u ||
+            key.blendEnabled != 0u || key.colorWriteMask != 0xfu ||
+            (key.hasDepth != 0u && key.depthCompare != SDL_GPU_COMPAREOP_ALWAYS))
+            return {};
+        double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+        for (uint32_t i = 0u; i + 6u <= batch.vertexCount; i += 6u) {
+            const GsGpuVertex *v = &vertices[batch.firstVertex + i];
+            // As quad() lays out a sprite.
+            if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y)
+                break;
+            if (i == 0u)
+                x0 = v[0].x, y0 = v[0].y, x1 = v[2].x, y1 = v[2].y;
+            else if (v[0].x == x1 && v[0].y == y0 && v[2].y == y1)
+                x1 = v[2].x;
+            else
+                break;
+        }
+        const double factor = batch.color->scale.factor();
+        const SDL_Rect &clip = batch.scissor;
+        x0 = std::max(x0, clip.x / factor), x1 = std::min(x1, (clip.x + clip.w) / factor);
+        y0 = std::max(y0, clip.y / factor), y1 = std::min(y1, (clip.y + clip.h) / factor);
+        if (!(x1 > x0) || !(y1 > y0))
+            return {};
+        return {uint32_t(std::ceil(x0)), uint32_t(std::ceil(y0)), uint32_t(std::ceil(x1)), uint32_t(std::ceil(y1))};
+    }
+
+    // Fewer passes through several targets at once. DQ8 draws each character
+    // into one layer, copies it onto the picture and wipes the layer for the
+    // next one: two passes each, eleven times over in the forest. The
+    // characters test each other's depth but read nothing of the picture, so
+    // they are drawn first, three to a pass, each into the layer as ever and
+    // also into a target of its own; then all the copies, each from its own.
+    // The other case is a row of small targets drawn one after another.
+    // DQ8_GFX_ONE_TARGET=1: none of this.
+    bool gatherLayers() {
+        static const bool off = std::getenv("DQ8_GFX_ONE_TARGET") != nullptr;
+        if (off || !device.specialisedShaders() || exactFeedback() || passes.size() < 2u)
+            return true;
+        constexpr size_t kOthers = GsPipelineKey::kPassAttachments - 1u;
+        for (SpareTarget &spare : spareTargets)
+            spare.taken = false;
+
+        std::vector<DrawBatch> ordered;
+        std::vector<PassPlan> plans;
+        ordered.reserve(batches.size());
+        const auto take = [&](const PassPlan &plan) {
+            ordered.insert(ordered.end(), batches.begin() + plan.first, batches.begin() + plan.end);
+        };
+        const auto plain = [&](const PassPlan &plan) {
+            return plan.color->texture != nullptr &&
+                   std::all_of(batches.begin() + plan.first, batches.begin() + plan.end, [](const DrawBatch &batch) {
+                       return batch.blur == 0u && !batch.snapshotOf &&
+                              batch.pipeline.colorFormat == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+                   });
+        };
+        const auto reads = [&](const PassPlan &plan, const GsSurface *surface) {
+            return std::any_of(batches.begin() + plan.first, batches.begin() + plan.end,
+                               [surface](const DrawBatch &batch) { return batch.source == surface; });
+        };
+        const auto sameSize = [](const GsSurface *a, const GsSurface *b) {
+            return a->width == b->width && a->height == b->height && a->scale == b->scale;
+        };
+
+        for (size_t at = 0u; at < passes.size();) {
+            const PassPlan &first = passes[at];
+            // Layer and copy, layer and copy... `pairs` of them.
+            size_t pairs = 0u;
+            if (at + 3u < passes.size() && passes[at + 1u].color != first.color) {
+                GsSurface *const layer = first.color, *const picture = passes[at + 1u].color;
+                const GsSurface *depth = nullptr;
+                for (size_t i = at; i + 1u < passes.size(); i += 2u) {
+                    const PassPlan &draws = passes[i], &copies = passes[i + 1u];
+                    if (draws.color != layer || copies.color != picture || !plain(draws) || !plain(copies) ||
+                        reads(draws, layer) || reads(draws, picture) || reads(copies, picture) || !reads(copies, layer) ||
+                        (draws.depth && depth && draws.depth != depth))
+                        break;
+                    if (draws.depth)
+                        depth = draws.depth;
+                    ++pairs;
+                    // The next characters may change the depth this tests, or
+                    // the copy reads more of the layer than was drawn anew.
+                    const GsRegion wiped = wipedFirst(draws);
+                    if (copies.depth || !std::all_of(batches.begin() + copies.first, batches.begin() + copies.end,
+                                                     [&](const DrawBatch &batch) {
+                                                         return batch.source != layer || wiped.contains(batch.sourceReads);
+                                                     }))
+                        break;
+                }
+            }
+            if (pairs >= 2u) {
+                std::vector<SDL_GPUTexture *> own(pairs);
+                // The last one can be read where it was drawn.
+                for (size_t i = 0u; i + 1u < pairs; i += kOthers) {
+                    PassPlan plan{ordered.size(), 0u, first.color, nullptr, {}};
+                    plan.keepsOthers = false;
+                    for (size_t k = 0u; k < kOthers; ++k) {
+                        plan.others[k] = spareTarget(first.color->scale.size(first.color->width),
+                                                     first.color->scale.size(first.color->height));
+                        if (!plan.others[k])
+                            return setError(std::string("SDL_CreateGPUTexture(layer): ") + SDL_GetError());
+                        if (i + k + 1u < pairs)
+                            own[i + k] = plan.others[k];
+                    }
+                    const size_t end = i + kOthers + 1u >= pairs ? pairs : i + kOthers;
+                    for (size_t pair = i; pair < end; ++pair) {
+                        const PassPlan &draws = passes[at + 2u * pair];
+                        const size_t from = ordered.size();
+                        take(draws);
+                        for (size_t k = from; k < ordered.size(); ++k) {
+                            ordered[k].pipeline.manyTargets = 1u;
+                            ordered[k].pipeline.secondTarget = own[pair] ? uint8_t(pair - i + 1u) : uint8_t(0u);
+                        }
+                        if (draws.depth)
+                            plan.depth = draws.depth;
+                        plan.area.merge(draws.area);
+                    }
+                    plan.end = ordered.size();
+                    plans.push_back(plan);
+                }
+                PassPlan plan{ordered.size(), 0u, passes[at + 1u].color, nullptr, {}};
+                for (size_t pair = 0u; pair < pairs; ++pair) {
+                    const PassPlan &copies = passes[at + 2u * pair + 1u];
+                    const size_t from = ordered.size();
+                    take(copies);
+                    for (size_t k = from; k < ordered.size(); ++k)
+                        if (ordered[k].source == first.color)
+                            ordered[k].sourceCopy = own[pair];
+                    if (copies.depth)
+                        plan.depth = copies.depth;
+                    plan.area.merge(copies.area);
+                }
+                plan.end = ordered.size();
+                plans.push_back(plan);
+                at += 2u * pairs;
+                continue;
+            }
+
+            size_t row = 0u;
+            while (row < GsPipelineKey::kPassAttachments && at + row < passes.size()) {
+                const PassPlan &plan = passes[at + row];
+                if (plan.depth || !plain(plan) || !sameSize(plan.color, first.color))
+                    break;
+                bool apart = true;
+                for (size_t k = 0u; k < row; ++k)
+                    apart = apart && passes[at + k].color != plan.color && !reads(plan, passes[at + k].color) &&
+                            !reads(passes[at + k], plan.color);
+                if (!apart)
+                    break;
+                ++row;
+            }
+            PassPlan plan = first;
+            plan.first = ordered.size();
+            take(first);
+            if (row >= 2u) {
+                plan.keepsOthers = true;
+                for (size_t k = 0u; k < kOthers; ++k) {
+                    plan.others[k] = k + 1u < row ? passes[at + k + 1u].color->texture
+                                                  : spareTarget(first.color->scale.size(first.color->width),
+                                                                first.color->scale.size(first.color->height));
+                    if (!plan.others[k])
+                        return setError(std::string("SDL_CreateGPUTexture(layer): ") + SDL_GetError());
+                }
+                for (DrawBatch *batch = &ordered[plan.first]; batch != ordered.data() + ordered.size(); ++batch)
+                    batch->pipeline.manyTargets = 1u;
+                for (size_t k = 1u; k < row; ++k) {
+                    const size_t from = ordered.size();
+                    take(passes[at + k]);
+                    for (size_t b = from; b < ordered.size(); ++b) {
+                        ordered[b].pipeline.manyTargets = 1u;
+                        ordered[b].pipeline.secondTarget = uint8_t(k);
+                        ordered[b].pipeline.firstTarget = 0u;
+                    }
+                    plan.area.merge(passes[at + k].area);
+                }
+                at += row;
+            } else {
+                ++at;
+            }
+            plan.end = ordered.size();
+            plans.push_back(plan);
+        }
+        batches = std::move(ordered);
+        passes = std::move(plans);
+        return true;
+    }
 
     // Cuts the queue into as few passes as its order allows. A batch without
     // depth joins one that has it (testing nothing, writing nothing): DQ8
@@ -1947,6 +2199,159 @@ struct SdlGpuBackend::Impl {
         batches.resize(out);
     }
 
+    // One layer of a blur (see sameBlurLayer): sprites side by side that add
+    // the target to itself, all moved and dimmed alike.
+    struct BlurLayer {
+        double x0, y0, x1, y1;     // of the sprites, before the scissor
+        double s0, t0, s1, t1;     // texels at those corners
+        float color[4];
+        SDL_Rect clip;             // in texture pixels
+
+        // The sprite goes on where the layer ends. Corners are given to a
+        // sixteenth of a texel.
+        bool extend(const BlurLayer &sprite) {
+            const double slope = (s1 - s0) / (x1 - x0), next = (sprite.s1 - sprite.s0) / (sprite.x1 - sprite.x0);
+            if (sprite.x0 != x1 || sprite.s0 != s1 || sprite.y0 != y0 || sprite.y1 != y1 || sprite.t0 != t0 ||
+                sprite.t1 != t1 || std::abs(slope - next) * (sprite.x1 - sprite.x0) > 0.13 ||
+                !std::equal(color, color + 4, sprite.color) || !SDL_RectsEqual(&clip, &sprite.clip))
+                return false;
+            x1 = sprite.x1;
+            s1 = sprite.s1;
+            return true;
+        }
+
+        GsBlurUniforms::Layer uniforms(double factor) const {
+            const double scaleX = (s1 - s0) / (x1 - x0), scaleY = (t1 - t0) / (y1 - y0);
+            // A position is the middle of a texture pixel, in GS pixels.
+            return {{float(scaleX), float(scaleY), float(s0 - scaleX * x0), float(t0 - scaleY * y0)},
+                    {float(std::max(x0, clip.x / factor - 0.5)), float(std::max(y0, clip.y / factor - 0.5)),
+                     float(std::min(x1, (clip.x + clip.w) / factor - 0.5)),
+                     float(std::min(y1, (clip.y + clip.h) / factor - 0.5))},
+                    {color[0], color[1], color[2], color[3]}};
+        }
+    };
+
+    // Adds a batch's sprites to the layers before it, or to new ones. False:
+    // it is something else.
+    bool readBlurLayers(const DrawBatch &batch, std::vector<BlurLayer> &layers) const {
+        const GsPipelineKey &key = batch.pipeline;
+        const uint32_t *control = batch.fragmentUniforms.control;
+        constexpr uint32_t kFlags = kFragFlagTme | kFragFlagFst | kFragFlagTcc | kFragFlagLinear;
+        if (!batch.color || batch.snapshotOf != batch.color || batch.clampedTail || batch.color->psm != GS_PSM_CT32 ||
+            batch.color->scale.whole() != 1u || batch.depth || key.blendEnabled == 0u || key.colorWriteMask != 0xfu ||
+            key.blendOperation != SDL_GPU_BLENDOP_ADD || key.destinationFactor != SDL_GPU_BLENDFACTOR_ONE ||
+            (key.sourceFactor != SDL_GPU_BLENDFACTOR_ONE && key.sourceFactor != SDL_GPU_BLENDFACTOR_CONSTANT_COLOR) ||
+            (control[0] & 127u) != kFlags || control[2] != kTexModulate || batch.fragmentUniforms.misc[2] != 0.0f ||
+            batch.vertexCount == 0u || batch.vertexCount % 6u != 0u)
+            return false;
+        const float dim = (batch.usesBlendConstant ? batch.blendConstant : 1.0f) * 255.0f / 128.0f;
+        const size_t before = layers.size();
+        BlurLayer open = layers.empty() ? BlurLayer{} : layers.back();
+        for (uint32_t i = 0u; i < batch.vertexCount; i += 6u) {
+            const GsGpuVertex &a = vertices[batch.firstVertex + i], &b = vertices[batch.firstVertex + i + 2u];
+            const BlurLayer sprite{a.x, a.y, b.x, b.y, a.s, a.t, b.s, b.t,
+                                   {b.r * dim, b.g * dim, b.b * dim, b.a * 255.0f / 128.0f}, batch.scissor};
+            // A triangle pair of something else has its corners elsewhere.
+            if (vertices[batch.firstVertex + i + 1u].x != b.x || vertices[batch.firstVertex + i + 1u].y != a.y ||
+                !(b.x - a.x >= 1.0f) || !(b.y - a.y >= 1.0f)) {
+                layers.resize(before);
+                if (before != 0u)
+                    layers.back() = open;
+                return false;
+            }
+            if (layers.empty() || !layers.back().extend(sprite))
+                layers.push_back(sprite);
+        }
+        return true;
+    }
+
+    // Draws up to GsBlurUniforms::kMaxLayers layers of a blur in one pass
+    // (gs_blur_taps.frag) instead of one pass and one copy of the target each:
+    // the forest's glow has twenty and its shadows six. DQ8_GFX_BLUR_LAYERS=n:
+    // at most n in a pass, 1 for the passes one by one.
+    void gatherBlurs() {
+        static const uint32_t most = [] {
+            const char *value = std::getenv("DQ8_GFX_BLUR_LAYERS");
+            return value ? static_cast<uint32_t>(std::clamp(std::atoi(value), 1, int(GsBlurUniforms::kMaxLayers)))
+                         : GsBlurUniforms::kMaxLayers;
+        }();
+        if (!device.specialisedShaders() || exactFeedback() || most < 2u)
+            return;
+        size_t out = 0u;
+        std::vector<BlurLayer> layers;
+        for (size_t i = 0u; i < batches.size();) {
+            layers.clear();
+            size_t end = i;
+            const DrawBatch &first = batches[i];
+            while (end < batches.size() && batches[end].color == first.color && readBlurLayers(batches[end], layers))
+                ++end;
+            // Their passes take the batches' place. Shared evenly, every pass has two layers or more, except three
+            // layers two at a time.
+            const size_t passCount = (layers.size() + most - 1u) / most;
+            if (layers.size() < 2u || passCount > end - i || (most == 2u && layers.size() % 2u != 0u)) {
+                const size_t keep = std::max(end, i + 1u);
+                for (; i < keep; ++i, ++out)
+                    if (out != i)
+                        batches[out] = batches[i];
+                continue;
+            }
+            // One batch stands for them all until they are told apart.
+            DrawBatch whole = first;
+            whole.snapshot = true;
+            whole.snapshotRegion = first.color->wholeRegion();
+            for (size_t k = i + 1u; k < end; ++k) {
+                whole.written.merge(batches[k].written);
+                whole.writtenPages |= batches[k].writtenPages;
+                whole.snapshotPadding.merge(batches[k].snapshotPadding);
+            }
+            // What follows may have shared the last layer's copy.
+            if (end < batches.size() && !batches[end].snapshot && batches[end].snapshotOf == whole.snapshotOf) {
+                batches[end].snapshot = true;
+                batches[end].snapshotRegion = whole.snapshotRegion;
+                batches[end].snapshotPadding = whole.snapshotPadding;
+            }
+            size_t next = 0u;
+            for (size_t pass = 0u; pass < passCount; ++pass) {
+                const size_t count = (layers.size() - next + passCount - pass - 1u) / (passCount - pass);
+                DrawBatch merged = whole;
+                merged.fragmentUniforms = {};
+                GsBlurUniforms uniforms;
+                float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+                for (size_t k = 0u; k < count; ++k) {
+                    const auto &layer = uniforms.layers[k] = layers[next + k].uniforms(whole.color->scale.factor());
+                    x0 = std::min(x0, layer.area[0]), y0 = std::min(y0, layer.area[1]);
+                    x1 = std::max(x1, layer.area[2]), y1 = std::max(y1, layer.area[3]);
+                }
+                next += count;
+                blurLayers.push_back(uniforms);
+                merged.blur = static_cast<uint32_t>(blurLayers.size());
+                merged.pipeline = {};
+                merged.pipeline.colorFormat = whole.pipeline.colorFormat;
+                merged.pipeline.depthFormat = whole.pipeline.depthFormat;
+                merged.pipeline.depthCompare = SDL_GPU_COMPAREOP_ALWAYS;
+                merged.pipeline.sourceFactor = SDL_GPU_BLENDFACTOR_ONE;
+                merged.pipeline.destinationFactor = SDL_GPU_BLENDFACTOR_ZERO;
+                merged.pipeline.blendOperation = SDL_GPU_BLENDOP_ADD;
+                merged.pipeline.shaderVariant = GsShaderVariant::kBlurTaps | static_cast<uint32_t>(count) |
+                    (merged.color->scale.shaderCode() << GsShaderVariant::kSourceScaleShift);
+                merged.usesBlendConstant = false;
+                merged.sampler = device.filteringSampler(false, false);
+                merged.firstVertex = static_cast<uint32_t>(vertices.size());
+                merged.vertexCount = 6u;
+                const float corners[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+                for (const auto &corner : corners) {
+                    GsGpuVertex vertex{};
+                    vertex.x = vertex.s = corner[0];
+                    vertex.y = vertex.t = corner[1];
+                    vertices.push_back(vertex);
+                }
+                batches[out++] = merged;
+            }
+            i = end;
+        }
+        batches.resize(out);
+    }
+
     bool flushDraws() {
         if (batches.empty()) {
             vertices.clear();
@@ -1973,7 +2378,10 @@ struct SdlGpuBackend::Impl {
         if (!commands)
             return setError(std::string("SDL_AcquireGPUCommandBuffer(draw): ") + SDL_GetError());
         gatherCounts();
+        gatherBlurs();
         planPasses();
+        if (!gatherLayers())
+            return false;
         uint32_t firstVertexByte = 0u;
         if (!uploadVertices(firstVertexByte))
             return false;
@@ -2001,10 +2409,15 @@ struct SdlGpuBackend::Impl {
                     if (!snapshotTexture)
                         return setError(std::move(error));
                 }
-                SDL_GPUColorTargetInfo colorInfo{};
-                colorInfo.texture = plan.color->texture;
-                colorInfo.load_op = SDL_GPU_LOADOP_LOAD;
-                colorInfo.store_op = SDL_GPU_STOREOP_STORE;
+                SDL_GPUColorTargetInfo colorInfo[GsPipelineKey::kPassAttachments]{};
+                colorInfo[0].texture = plan.color->texture;
+                colorInfo[0].load_op = SDL_GPU_LOADOP_LOAD;
+                colorInfo[0].store_op = SDL_GPU_STOREOP_STORE;
+                for (size_t k = 0u; k < plan.others.size(); ++k) {
+                    colorInfo[k + 1u].texture = plan.others[k];
+                    colorInfo[k + 1u].load_op = plan.keepsOthers ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+                    colorInfo[k + 1u].store_op = SDL_GPU_STOREOP_STORE;
+                }
 
                 SDL_GPUDepthStencilTargetInfo depthInfo{};
                 const bool clearsDepth = plan.depth && plan.depth->undefined;
@@ -2026,7 +2439,8 @@ struct SdlGpuBackend::Impl {
                 if (!clearsDepth)
                     device.limitNextPass(targetScale.edge(plan.area.x0), targetScale.edge(plan.area.y0),
                                          targetScale.edge(plan.area.x1), targetScale.edge(plan.area.y1));
-                pass = SDL_BeginGPURenderPass(commands, &colorInfo, 1u, plan.depth ? &depthInfo : nullptr);
+                pass = SDL_BeginGPURenderPass(commands, colorInfo,
+                                              plan.others[0] ? GsPipelineKey::kPassAttachments : 1u, plan.depth ? &depthInfo : nullptr);
                 if (!pass) {
                     return setError(std::string("SDL_BeginGPURenderPass: ") + SDL_GetError());
                 }
@@ -2050,6 +2464,7 @@ struct SdlGpuBackend::Impl {
                 SDL_BindGPUVertexBuffers(pass, 0u, &binding, 1u);
             }
             SDL_GPUTexture *sampledTexture = batch.snapshotOf ? snapshotTexture
+                : batch.sourceCopy ? batch.sourceCopy
                 : batch.source ? batch.source->texture : batch.texture;
             GsPipelineKey pipelineKey = batch.pipeline;
             if (plan.depth && !batch.depth) {
@@ -2077,8 +2492,11 @@ struct SdlGpuBackend::Impl {
 
             SDL_PushGPUVertexUniformData(commands, 0u, &batch.vertexUniforms,
                                          sizeof(batch.vertexUniforms));
-            SDL_PushGPUFragmentUniformData(commands, 0u, &batch.fragmentUniforms,
-                                           sizeof(batch.fragmentUniforms));
+            if (batch.blur != 0u)
+                SDL_PushGPUFragmentUniformData(commands, 0u, &blurLayers[batch.blur - 1u], sizeof(GsBlurUniforms));
+            else
+                SDL_PushGPUFragmentUniformData(commands, 0u, &batch.fragmentUniforms,
+                                               sizeof(batch.fragmentUniforms));
             SDL_DrawGPUPrimitives(pass, batch.vertexCount, 1u, batch.firstVertex, 0u);
             ++stats.drawCalls;
 
@@ -3355,6 +3773,9 @@ SdlGpuBackend::~SdlGpuBackend() {
             SDL_ReleaseGPUBuffer(m_impl->device.handle(), m_impl->vertexBuffer);
         if (m_impl->dummyTexture)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->dummyTexture);
+        for (const auto &spare : m_impl->spareTargets)
+            SDL_ReleaseGPUTexture(m_impl->device.handle(), spare.texture);
+        m_impl->spareTargets.clear();
         for (const auto &feedback : m_impl->feedbackTextures)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), feedback.texture);
         if (m_impl->presentUpload)

@@ -105,6 +105,12 @@ if(DQ8_GFX_SDL_TARGET)
     dq8_add_shader(dq8_gfx_sdlgpu SPECIALIZED
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_draw.frag"
         STAGE frag SYMBOL kGsDrawSpecialSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu SPECIALIZED SECOND_OUTPUT
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_draw.frag"
+        STAGE frag SYMBOL kGsDrawSecondSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_blur_taps.frag"
+        STAGE frag SYMBOL kGsBlurTapsSpirv)
     dq8_add_shader(dq8_gfx_sdlgpu
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_reinterpret.vert"
         STAGE vert SYMBOL kGsReinterpretVertSpirv)

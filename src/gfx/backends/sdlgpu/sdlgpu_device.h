@@ -77,6 +77,18 @@ struct GsFragmentUniforms {
     uint32_t blend[4] = {};
 };
 
+// Layers of a blur drawn together; must match gs_blur_taps.frag.
+struct GsBlurUniforms {
+    static constexpr uint32_t kMaxLayers = 4u;
+    struct Layer {
+        // Texel sampled at a position: position * xy + zw.
+        float map[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        // The pixels it draws, x1 and y1 past the last.
+        float area[4] = {};
+        float color[4] = {};
+    } layers[kMaxLayers];
+};
+
 struct GsDisplayUniforms {
     uint32_t control[4]{}; // scale code, half-height source, fixed alpha, background blend
     uint32_t circuit1[4]{}; // native origin x/y, scaled output width/height
@@ -110,6 +122,9 @@ struct GsShaderVariant {
     static constexpr uint32_t kTargetScaleShift = 22u;
     static constexpr uint32_t kHardwareSampling = 1u << 26u;
     static constexpr uint32_t kSpecialised = 1u << 31u;
+    // Another shader altogether, gs_blur_taps.frag: the number of layers in
+    // the lowest bits and the target's scale at kSourceScaleShift.
+    static constexpr uint32_t kBlurTaps = 1u << 30u;
 };
 
 // The variant a draw with these uniforms needs. Draws that differ only in
@@ -128,6 +143,13 @@ struct GsPipelineKey {
     uint8_t sourceFactor = 0u;
     uint8_t destinationFactor = 0u;
     uint8_t blendOperation = 0u;
+    // In a pass with kPassAttachments colour targets instead of one, all of
+    // the same format: which it writes besides the first (0: none), and
+    // whether it writes the first.
+    uint8_t manyTargets = 0u;
+    uint8_t secondTarget = 0u;
+    uint8_t firstTarget = 1u;
+    static constexpr uint32_t kPassAttachments = 4u;
 
     bool operator==(const GsPipelineKey &other) const = default;
 };
@@ -262,8 +284,9 @@ private:
     SDL_GPUSampler *m_sampler = nullptr;
     std::array<SDL_GPUSampler *, 4> m_filteringSamplers{};
     bool m_specialisedShaders = false;
-    std::unordered_map<uint32_t, SDL_GPUShader *> m_variantShaders;
-    SDL_GPUShader *variantShader(uint32_t variant, std::string &error);
+    // By variant, with the second target above it.
+    std::unordered_map<uint64_t, SDL_GPUShader *> m_variantShaders;
+    SDL_GPUShader *variantShader(uint32_t variant, uint32_t secondTarget, std::string &error);
 
     SDL_GPUCommandBuffer *m_commands = nullptr;
     SDL_GPUCommandBuffer *m_earlyCommands = nullptr;

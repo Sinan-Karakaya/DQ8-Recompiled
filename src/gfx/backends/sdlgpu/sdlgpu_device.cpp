@@ -2,7 +2,9 @@
 
 #include <cstdio>
 
+#include "gs_blur_taps.frag.spv.h"
 #include "gs_draw.frag.special.spv.h"
+#include "gs_draw.frag.special.second.spv.h"
 #include "gs_draw.frag.spv.h"
 #include "gs_draw.vert.spv.h"
 #include "gs_index8.frag.spv.h"
@@ -171,6 +173,7 @@ size_t GsPipelineKeyHash::operator()(const GsPipelineKey &key) const {
         (static_cast<uint64_t>(key.sourceFactor) << 40u) |
         (static_cast<uint64_t>(key.destinationFactor) << 48u) |
         (static_cast<uint64_t>(key.blendOperation) << 56u));
+    mix(key.manyTargets | (key.secondTarget << 8u) | (key.firstTarget << 16u));
     return static_cast<size_t>(hash);
 }
 
@@ -201,10 +204,13 @@ namespace {
 // The specialised shader with its one specialization constant fixed. SDL's GPU
 // API has no way to pass such constants to a pipeline, so the module's
 // OpSpecConstant becomes an ordinary OpConstant holding the variant and its
-// SpecId decoration goes; the driver folds everything that depends on it.
-std::vector<uint32_t> freezeVariant(const uint32_t *words, size_t count, uint32_t variant) {
+// SpecId decoration goes; the driver folds everything that depends on it. The
+// second output, if there is one, goes to attachment `secondTarget`.
+std::vector<uint32_t> freezeVariant(const uint32_t *words, size_t count, uint32_t variant,
+                                    uint32_t secondTarget) {
     constexpr uint32_t kOpConstant = 43u, kOpSpecConstant = 50u, kOpDecorate = 71u;
-    constexpr uint32_t kDecorationSpecId = 1u;
+    constexpr uint32_t kDecorationSpecId = 1u, kDecorationLocation = 30u;
+    constexpr uint32_t kSecondOutput = 7u; // its location in gs_draw.frag
     std::vector<uint32_t> out(words, words + std::min<size_t>(count, 5u));
     for (size_t i = 5u; i < count;) {
         const uint32_t length = words[i] >> 16u, opcode = words[i] & 0xffffu;
@@ -214,6 +220,9 @@ std::vector<uint32_t> freezeVariant(const uint32_t *words, size_t count, uint32_
             out.insert(out.end(), {(length << 16u) | kOpConstant, words[i + 1u], words[i + 2u], variant});
         } else if (!(opcode == kOpDecorate && length >= 3u && words[i + 2u] == kDecorationSpecId)) {
             out.insert(out.end(), words + i, words + i + length);
+            if (opcode == kOpDecorate && length == 4u && words[i + 2u] == kDecorationLocation &&
+                words[i + 3u] == kSecondOutput)
+                out.back() = secondTarget;
         }
         i += length;
     }
@@ -345,11 +354,16 @@ void SdlGpuDevice::releaseStaging(const Staging &staging) {
         SDL_ReleaseGPUTransferBuffer(m_device, staging.buffer);
 }
 
-SDL_GPUShader *SdlGpuDevice::variantShader(uint32_t variant, std::string &error) {
-    if (auto found = m_variantShaders.find(variant); found != m_variantShaders.end())
+SDL_GPUShader *SdlGpuDevice::variantShader(uint32_t variant, uint32_t secondTarget, std::string &error) {
+    const uint64_t name = variant | (uint64_t(secondTarget) << 32u);
+    if (auto found = m_variantShaders.find(name); found != m_variantShaders.end())
         return found->second;
+    const bool blur = (variant & GsShaderVariant::kBlurTaps) != 0u;
     const std::vector<uint32_t> code =
-        freezeVariant(kGsDrawSpecialSpirv, std::size(kGsDrawSpecialSpirv), variant);
+        blur ? freezeVariant(kGsBlurTapsSpirv, std::size(kGsBlurTapsSpirv), variant, 0u)
+        : secondTarget != 0u
+            ? freezeVariant(kGsDrawSecondSpirv, std::size(kGsDrawSecondSpirv), variant, secondTarget)
+            : freezeVariant(kGsDrawSpecialSpirv, std::size(kGsDrawSpecialSpirv), variant, 0u);
     SDL_GPUShaderCreateInfo info{};
     info.code = reinterpret_cast<const uint8_t *>(code.data());
     info.code_size = code.size() * sizeof(uint32_t);
@@ -363,7 +377,7 @@ SDL_GPUShader *SdlGpuDevice::variantShader(uint32_t variant, std::string &error)
         error = std::string("SDL_CreateGPUShader(specialised): ") + SDL_GetError();
         return nullptr;
     }
-    m_variantShaders.emplace(variant, shader);
+    m_variantShaders.emplace(name, shader);
     return shader;
 }
 
@@ -505,8 +519,13 @@ namespace {
 // another one starts over.
 std::string pipelineListHeader() {
     uint64_t hash = 0xcbf29ce484222325ull;
-    for (const uint32_t word : kGsDrawSpecialSpirv)
-        hash = (hash ^ word) * 0x100000001b3ull;
+    const auto mix = [&hash](const auto &words) {
+        for (const uint32_t word : words)
+            hash = (hash ^ word) * 0x100000001b3ull;
+    };
+    mix(kGsDrawSpecialSpirv);
+    mix(kGsDrawSecondSpirv);
+    mix(kGsBlurTapsSpirv);
     std::ostringstream header;
     header << "dq8-pipelines " << std::hex << hash;
     return header.str();
@@ -527,7 +546,7 @@ void SdlGpuDevice::prepareKnownPipelines(GsScale scale) {
     m_preparingPipelines = true;
     while (std::getline(list, line)) {
         std::istringstream fields(line);
-        uint32_t value[10] = {};
+        uint32_t value[13] = {};
         for (uint32_t &field : value)
             fields >> field;
         // A line cut short, or of the shader not in use.
@@ -546,7 +565,8 @@ void SdlGpuDevice::prepareKnownPipelines(GsScale scale) {
         key.colorFormat = value[1];
         key.depthFormat = m_depthFormat;
         uint8_t *const bytes[] = {&key.hasDepth, &key.depthCompare, &key.depthWrite, &key.colorWriteMask,
-                                  &key.blendEnabled, &key.sourceFactor, &key.destinationFactor, &key.blendOperation};
+                                  &key.blendEnabled, &key.sourceFactor, &key.destinationFactor, &key.blendOperation,
+                                  &key.manyTargets, &key.secondTarget, &key.firstTarget};
         for (size_t i = 0u; i < std::size(bytes); ++i)
             *bytes[i] = static_cast<uint8_t>(value[2u + i]);
         std::string error;
@@ -568,7 +588,8 @@ void SdlGpuDevice::notePipeline(const GsPipelineKey &key) {
     std::ofstream list(m_pipelineList, std::ios::app);
     list << key.shaderVariant << ' ' << key.colorFormat;
     for (const uint8_t field : {key.hasDepth, key.depthCompare, key.depthWrite, key.colorWriteMask,
-                                key.blendEnabled, key.sourceFactor, key.destinationFactor, key.blendOperation})
+                                key.blendEnabled, key.sourceFactor, key.destinationFactor, key.blendOperation, key.manyTargets,
+                                key.secondTarget, key.firstTarget})
         list << ' ' << uint32_t(field);
     list << '\n';
     m_framesToPipelineSave = 150u;
@@ -1166,13 +1187,19 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
     blend.color_write_mask = key.colorWriteMask;
     blend.enable_color_write_mask = true;
 
-    SDL_GPUColorTargetDescription colorTarget{};
-    colorTarget.format = static_cast<SDL_GPUTextureFormat>(key.colorFormat);
-    colorTarget.blend_state = blend;
+    SDL_GPUColorTargetDescription colorTargets[GsPipelineKey::kPassAttachments]{};
+    for (uint32_t i = 0u; i < GsPipelineKey::kPassAttachments; ++i) {
+        colorTargets[i].format = static_cast<SDL_GPUTextureFormat>(key.colorFormat);
+        colorTargets[i].blend_state = blend;
+        if (i != 0u ? i != key.secondTarget : key.firstTarget == 0u) {
+            colorTargets[i].blend_state.enable_blend = false;
+            colorTargets[i].blend_state.color_write_mask = 0u;
+        }
+    }
 
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = m_vertexShader;
-    info.fragment_shader = key.shaderVariant != 0u ? variantShader(key.shaderVariant, error) : m_fragmentShader;
+    info.fragment_shader = key.shaderVariant != 0u ? variantShader(key.shaderVariant, key.secondTarget, error) : m_fragmentShader;
     if (!info.fragment_shader)
         return nullptr;
     info.vertex_input_state.vertex_buffer_descriptions = &bufferDescription;
@@ -1189,8 +1216,8 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
     info.depth_stencil_state.compare_op = static_cast<SDL_GPUCompareOp>(key.depthCompare);
     info.depth_stencil_state.enable_depth_test = key.hasDepth != 0u;
     info.depth_stencil_state.enable_depth_write = key.hasDepth != 0u && key.depthWrite != 0u;
-    info.target_info.color_target_descriptions = &colorTarget;
-    info.target_info.num_color_targets = 1u;
+    info.target_info.color_target_descriptions = colorTargets;
+    info.target_info.num_color_targets = key.manyTargets != 0u ? GsPipelineKey::kPassAttachments : 1u;
     info.target_info.has_depth_stencil_target = key.hasDepth != 0u;
     info.target_info.depth_stencil_format = static_cast<SDL_GPUTextureFormat>(key.depthFormat);
 
