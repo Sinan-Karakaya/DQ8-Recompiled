@@ -2,6 +2,7 @@
 
 #include "game_addresses.h"
 #include "ps2_runtime.h"
+#include "runtime/ps2_save_state.h"
 
 #include <atomic>
 #include <cstring>
@@ -21,6 +22,7 @@ constexpr size_t kDrawCount = std::size(addr::kShadowDraws);
 std::atomic<ShadowMode> g_mode{ShadowMode::Full};
 // Executor thread only: in a stage that was left out.
 bool g_skipping = false;
+const ps2x::save::Section g_saveSection("dq8.shadows", 1u, [](ps2x::save::Archive &ar) { ar(g_skipping); });
 
 PS2Runtime::RecompiledFunction g_begin = nullptr;
 PS2Runtime::RecompiledFunction g_end = nullptr;

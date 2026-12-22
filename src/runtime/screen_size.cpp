@@ -1,6 +1,7 @@
 #include "screen_size.h"
 
 #include "ps2_runtime.h"
+#include "runtime/ps2_save_state.h"
 #include "game_addresses.h"
 
 #include <atomic>
@@ -17,6 +18,7 @@ using addr::kScreenSizeOffset;
 
 // Written by the executor, read by the presenter; never guest memory itself.
 std::atomic<int> g_screenSize{-1};
+const ps2x::save::Section g_saveSection("dq8.screen size", 1u, [](ps2x::save::Archive &ar) { ar(g_screenSize); });
 PS2Runtime::RecompiledFunction g_setScreenSize = nullptr;
 PS2Runtime::RecompiledFunction g_applyScreenSize = nullptr;
 
