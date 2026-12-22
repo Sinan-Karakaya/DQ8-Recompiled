@@ -1,8 +1,178 @@
+diff --git a/include/SDL3/SDL_gpu.h b/include/SDL3/SDL_gpu.h
+index b3e9a89..189799d 100644
+--- a/include/SDL3/SDL_gpu.h
++++ b/include/SDL3/SDL_gpu.h
+@@ -4629,6 +4629,18 @@ extern SDL_DECLSPEC void SDLCALL SDL_GDKResumeGPU(SDL_GPUDevice *device);
+ 
+ #endif /* SDL_PLATFORM_GDK */
+ 
++/* DQ8 port patch: two additions to the Vulkan backend. */
++#define SDL_DQ8_GPU_EXTENSIONS 1
++
++/* Limits the next render pass of a command buffer to an area of its targets:
++   a tile-based GPU loads and stores only the tiles it covers. Pixels outside
++   it keep their contents; nothing may be drawn there. */
++extern SDL_DECLSPEC void SDLCALL SDL_DQ8_SetNextRenderArea(SDL_GPUCommandBuffer *command_buffer, const SDL_Rect *area);
++
++/* Writes the driver's compiled pipelines to the file named by the hint
++   SDL_VULKAN_PIPELINE_CACHE, which a device reads when it is created. */
++extern SDL_DECLSPEC bool SDLCALL SDL_DQ8_SavePipelineCache(SDL_GPUDevice *device);
++
+ #ifdef __cplusplus
+ }
+ #endif /* __cplusplus */
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..921fe37 100644
+index f4da635..1507d88 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
-@@ -10861,6 +10861,20 @@ static bool VULKAN_Submit(
+@@ -942,6 +942,10 @@ typedef struct VulkanCommandBuffer
+     CommandBufferCommonHeader common;
+     VulkanRenderer *renderer;
+ 
++    // DQ8 port patch: see SDL_DQ8_SetNextRenderArea.
++    SDL_Rect nextRenderArea;
++    bool hasNextRenderArea;
++
+     VkCommandBuffer commandBuffer;
+     VulkanCommandPool *commandPool;
+ 
+@@ -1121,6 +1125,7 @@ struct VulkanRenderer
+     VkPhysicalDeviceProperties2KHR physicalDeviceProperties;
+     VkPhysicalDeviceDriverPropertiesKHR physicalDeviceDriverProperties;
+     VkDevice logicalDevice;
++    VkPipelineCache dq8PipelineCache; // DQ8 port patch: see SDL_DQ8_SavePipelineCache.
+     Uint8 integratedMemoryNotification;
+     Uint8 outOfDeviceLocalMemoryWarning;
+     Uint8 outofBARMemoryWarning;
+@@ -4975,6 +4980,78 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
+     return true;
+ }
+ 
++/* DQ8 port patch. Limits the next render pass of a command buffer to an area
++   of its targets: a tile-based GPU loads and stores only the tiles it covers.
++   Pixels outside it keep their contents. */
++void SDL_DQ8_SetNextRenderArea(SDL_GPUCommandBuffer *command_buffer, const SDL_Rect *area)
++{
++    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)command_buffer;
++    if (SDL_strcmp(((CommandBufferCommonHeader *)command_buffer)->device->backend, "vulkan") != 0) {
++        return;
++    }
++    vulkanCommandBuffer->nextRenderArea = *area;
++    vulkanCommandBuffer->hasNextRenderArea = true;
++}
++
++/* DQ8 port patch. The driver's compiled pipelines, kept in the file named by
++   SDL_VULKAN_PIPELINE_CACHE between runs: the PowerVR compiler takes up to a
++   second for each one. */
++static void VULKAN_INTERNAL_LoadPipelineCache(VulkanRenderer *renderer)
++{
++    const char *path = SDL_GetHint("SDL_VULKAN_PIPELINE_CACHE");
++    VkPipelineCacheCreateInfo info;
++    size_t size = 0;
++    void *data = NULL;
++    renderer->dq8PipelineCache = VK_NULL_HANDLE;
++    if (!path || !*path) {
++        return;
++    }
++    data = SDL_LoadFile(path, &size);
++    SDL_zero(info);
++    info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++    // The header names the device and driver build; a stale file is dropped.
++    if (data && size >= 32 &&
++        SDL_memcmp((const Uint8 *)data + 16, renderer->physicalDeviceProperties.properties.pipelineCacheUUID, VK_UUID_SIZE) == 0) {
++        info.initialDataSize = size;
++        info.pInitialData = data;
++    }
++    if (renderer->vkCreatePipelineCache(renderer->logicalDevice, &info, NULL, &renderer->dq8PipelineCache) != VK_SUCCESS) {
++        info.initialDataSize = 0;
++        info.pInitialData = NULL;
++        if (renderer->vkCreatePipelineCache(renderer->logicalDevice, &info, NULL, &renderer->dq8PipelineCache) != VK_SUCCESS) {
++            renderer->dq8PipelineCache = VK_NULL_HANDLE;
++        }
++    }
++    SDL_free(data);
++}
++
++bool SDL_DQ8_SavePipelineCache(SDL_GPUDevice *device)
++{
++    const char *path = SDL_GetHint("SDL_VULKAN_PIPELINE_CACHE");
++    VulkanRenderer *renderer;
++    size_t size = 0;
++    void *data;
++    char *temporary = NULL;
++    bool saved = false;
++    if (!path || !*path || SDL_strcmp(device->backend, "vulkan") != 0) {
++        return false;
++    }
++    renderer = (VulkanRenderer *)device->driverData;
++    if (!renderer->dq8PipelineCache ||
++        renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->dq8PipelineCache, &size, NULL) != VK_SUCCESS || size == 0) {
++        return false;
++    }
++    data = SDL_malloc(size);
++    if (data && renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->dq8PipelineCache, &size, data) == VK_SUCCESS &&
++        SDL_asprintf(&temporary, "%s.new", path) > 0) {
++        // Written aside first: the console may be switched off at any moment.
++        saved = SDL_SaveFile(temporary, data, size) && SDL_RenamePath(temporary, path);
++        SDL_free(temporary);
++    }
++    SDL_free(data);
++    return saved;
++}
++
+ static void VULKAN_DestroyDevice(
+     SDL_GPUDevice *device)
+ {
+@@ -4993,6 +5070,10 @@ static void VULKAN_DestroyDevice(
+ 
+     SDL_free(renderer->submittedCommandBuffers);
+ 
++    if (renderer->dq8PipelineCache) {
++        renderer->vkDestroyPipelineCache(renderer->logicalDevice, renderer->dq8PipelineCache, NULL);
++    }
++
+     for (Uint32 i = 0; i < renderer->uniformBufferPoolCount; i += 1) {
+         VULKAN_INTERNAL_DestroyBuffer(
+             renderer,
+@@ -6614,10 +6695,9 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+     vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
+     vkPipelineCreateInfo.basePipelineIndex = 0;
+ 
+-    // TODO: enable pipeline caching
+     vulkanResult = renderer->vkCreateGraphicsPipelines(
+         renderer->logicalDevice,
+-        VK_NULL_HANDLE,
++        renderer->dq8PipelineCache,
+         1,
+         &vkPipelineCreateInfo,
+         NULL,
+@@ -8047,6 +8127,17 @@ static void VULKAN_BeginRenderPass(
+     renderPassBeginInfo.renderArea.extent.height = framebufferHeight;
+     renderPassBeginInfo.renderArea.offset.x = 0;
+     renderPassBeginInfo.renderArea.offset.y = 0;
++    if (vulkanCommandBuffer->hasNextRenderArea) {
++        const SDL_Rect whole = { 0, 0, (int)framebufferWidth, (int)framebufferHeight };
++        SDL_Rect area;
++        if (SDL_GetRectIntersection(&vulkanCommandBuffer->nextRenderArea, &whole, &area)) {
++            renderPassBeginInfo.renderArea.offset.x = area.x;
++            renderPassBeginInfo.renderArea.offset.y = area.y;
++            renderPassBeginInfo.renderArea.extent.width = (Uint32)area.w;
++            renderPassBeginInfo.renderArea.extent.height = (Uint32)area.h;
++        }
++        vulkanCommandBuffer->hasNextRenderArea = false;
++    }
+ 
+     renderer->vkCmdBeginRenderPass(
+         vulkanCommandBuffer->commandBuffer,
+@@ -9663,6 +9754,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
+     // Reset state
+ 
+     commandBuffer->currentComputePipeline = NULL;
++    commandBuffer->hasNextRenderArea = false;
+     commandBuffer->currentGraphicsPipeline = NULL;
+ 
+     SDL_zeroa(commandBuffer->colorAttachmentSubresources);
+@@ -10861,6 +10953,20 @@ static bool VULKAN_Submit(
          CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
      }
  
@@ -23,6 +193,15 @@ index f4da635..921fe37 100644
      // Present, if applicable
      for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
          presentData = &vulkanCommandBuffer->presentDatas[j];
+@@ -12903,6 +13009,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+      * Create initial swapchain array
+      */
+ 
++    VULKAN_INTERNAL_LoadPipelineCache(renderer);
++
+     renderer->claimedWindowCapacity = 1;
+     renderer->claimedWindowCount = 0;
+     renderer->claimedWindows = SDL_malloc(
 diff --git a/src/video/offscreen/SDL_offscreenvideo.c b/src/video/offscreen/SDL_offscreenvideo.c
 index 0ff648f..0428304 100644
 --- a/src/video/offscreen/SDL_offscreenvideo.c

@@ -45,10 +45,12 @@ GSTransferCommand makeTransfer(uint32_t direction,
 
 // Every case runs the same script against both implementations and then
 // compares all 4 MiB, so a transfer that writes outside its rectangle fails
-// just as loudly as one that writes the wrong values inside it.
+// just as loudly as one that writes the wrong values inside it. Uploads share
+// their row code (gsUploadToMemory), so those are also checked against a third
+// memory written one pixel at a time.
 struct Harness {
     explicit Harness(uint32_t salt)
-        : cpuVram(seedVram(salt)), gpuVram(seedVram(salt)), engine(vram) {
+        : cpuVram(seedVram(salt)), gpuVram(seedVram(salt)), engine(vram), pixelVram(seedVram(salt)) {
         cpu.Initialize(cpuVram.data(), kVramBytes);
         vram.attach(gpuVram.data(), kVramBytes);
     }
@@ -56,6 +58,7 @@ struct Harness {
     void begin(const GSTransferCommand &command) {
         cpu.BeginTransfer(command);
         engine.begin(command);
+        transfer = command;
     }
 
     void upload(const std::vector<uint8_t> &payload, size_t chunkSize) {
@@ -65,9 +68,34 @@ struct Harness {
             cpu.UploadImage(payload.data() + offset, count);
             engine.upload(payload.data() + offset, count);
         }
+        writePixels(payload);
+        uploaded = true;
+    }
+
+    void writePixels(const std::vector<uint8_t> &payload) {
+        dq8::gfx::GsVram memory;
+        memory.attach(pixelVram.data(), kVramBytes);
+        const uint32_t psm = transfer.bitbltbuf.dpsm;
+        const uint32_t bits = dq8::gfx::gsBitsPerPixel(psm);
+        const uint32_t width = transfer.trxreg.rrw;
+        const size_t pixels = std::min<size_t>(size_t(width) * transfer.trxreg.rrh, payload.size() * 8u / bits);
+        for (size_t i = 0u; i < pixels; ++i) {
+            uint32_t value = 0u;
+            if (bits == 4u)
+                value = (payload[i / 2u] >> ((i & 1u) * 4u)) & 0x0fu;
+            else
+                std::memcpy(&value, payload.data() + i * bits / 8u, bits / 8u);
+            memory.write(psm, transfer.bitbltbuf.dbp, transfer.bitbltbuf.dbw,
+                         transfer.trxpos.dsax + static_cast<uint32_t>(i % width),
+                         transfer.trxpos.dsay + static_cast<uint32_t>(i / width), value);
+        }
     }
 
     bool compare(const char *caseName) {
+        if (uploaded && gpuVram != pixelVram) {
+            std::fprintf(stderr, "FAIL: %s: not what writing it pixel by pixel gives\n", caseName);
+            return false;
+        }
         size_t differing = 0u;
         size_t first = kVramBytes;
         for (size_t i = 0u; i < kVramBytes; ++i) {
@@ -92,6 +120,9 @@ struct Harness {
     GSCpuBackend cpu;
     dq8::gfx::GsVram vram;
     dq8::gfx::GsTransferEngine engine;
+    std::vector<uint8_t> pixelVram;
+    GSTransferCommand transfer{};
+    bool uploaded = false;
 };
 
 std::vector<uint8_t> makePayload(size_t bytes, uint32_t salt) {
@@ -169,16 +200,17 @@ bool hostToLocalChunkedCase() {
     return true;
 }
 
-// Odd row widths and origins for the 8- and 4-bit formats: a 4-bit byte then
+// Odd row widths and origins: a 4-bit byte then
 // straddles two rows (its high nibble starts the next one), which the CPU
 // backend's row-at-a-time unpacking has to carry over. Chunks stay whole bytes.
 bool hostToLocalOddWidthCase() {
     uint32_t salt = 0x71u;
     for (const FormatCase &format : kFormats) {
-        if (format.bitsPerPixel > 8u)
-            continue;
         for (uint32_t width : {15u, 7u, 1u, 130u}) {
             for (size_t chunk : {size_t{1u}, size_t{3u}, size_t{64u}, size_t{4096u}}) {
+                // The CPU backend drops a pixel split over two payloads.
+                if (format.bitsPerPixel > 8u && chunk % (format.bitsPerPixel / 8u) != 0u)
+                    continue;
                 Harness harness(salt++);
                 const uint32_t height = 6u;
                 const size_t payloadBytes =

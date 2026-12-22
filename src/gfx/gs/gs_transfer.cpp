@@ -1,6 +1,6 @@
 #include "gfx/gs/gs_transfer.h"
 
-#include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/gs_upload.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -185,135 +185,28 @@ void GsTransferEngine::upload(const uint8_t *data, uint32_t sizeBytes) {
         m_state.totalPixels == 0u)
         return;
 
-    const uint32_t dbp = m_command.bitbltbuf.dbp;
-    const uint32_t dbw = std::max<uint32_t>(m_command.bitbltbuf.dbw, 1u);
-    const uint8_t dpsm = m_command.bitbltbuf.dpsm;
-    const uint32_t rrw = m_command.trxreg.rrw;
-    const uint32_t dsax = m_command.trxpos.dsax;
-    const uint32_t dsay = m_command.trxpos.dsay;
+    const uint32_t pixelBytes = gsBitsPerPixel(m_command.bitbltbuf.dpsm) / 8u;
+    const uint32_t before = m_state.copiedPixels;
     uint32_t offset = 0u;
-    bool wrote = false;
 
-    // Completes one packed pixel from the carry plus the incoming payload,
-    // returning false when this payload ends mid-pixel.
-    auto gatherPixel = [&](uint32_t requiredBytes) {
-        while (m_partialPixelBytes < requiredBytes && offset < sizeBytes)
+    // The pixel the last payload ended in the middle of.
+    if (m_partialPixelBytes != 0u) {
+        while (m_partialPixelBytes < pixelBytes && offset < sizeBytes)
             m_partialPixel[m_partialPixelBytes++] = data[offset++];
-        return m_partialPixelBytes == requiredBytes;
-    };
-
-    auto advance = [&](uint32_t count) {
-        const uint32_t totalPixels = m_state.totalPixels;
-        m_state.copiedPixels = std::min<uint32_t>(totalPixels, m_state.copiedPixels + count);
-        if (m_state.copiedPixels >= totalPixels) {
-            m_state.direction = kTransferIdle;
-            m_state.totalPixels = 0u;
+        if (m_partialPixelBytes < pixelBytes)
             return;
-        }
-        m_state.x = dsax + (m_state.copiedPixels % rrw);
-        m_state.y = dsay + (m_state.copiedPixels / rrw);
-    };
-
-    // Bulk path for whole 32-bit pixels. The general loop below costs a byte-at-
-    // a-time gather, an out-of-line switch on the PSM and two integer divisions
-    // per pixel; DQ8's movie uploads a frame as 896 of these transfers, which
-    // made it the hottest thing in the runtime once the scheduler stopped
-    // throwing. Same writes, same order, just without the per-pixel overhead.
-    if ((dpsm == GS_PSM_CT32 || dpsm == GS_PSM_Z32) && m_partialPixelBytes == 0u &&
-        sizeBytes >= 4u) {
-        // One call for the whole run: the per-pixel entry points are out-of-line
-        // in another translation unit, so calling them 256 times per tile costs
-        // 256 cross-TU calls and inlines nothing. CT32 and Z32 are both four
-        // bytes per pixel but do not share a swizzle.
-        const uint32_t remaining = m_state.totalPixels - m_state.copiedPixels;
-        const uint32_t available = std::min<uint32_t>(sizeBytes / 4u, remaining);
-        if (available != 0u) {
-            const uint32_t rowEnd = dsax + rrw;
-            if (dpsm == GS_PSM_CT32) {
-                GSMem::WriteRunCT32(m_vram.data(), dbp, dbw, dsax, rowEnd, m_state.x, m_state.y,
-                                    data + offset, available);
-            } else {
-                GSMem::WriteRunZ32(m_vram.data(), dbp, dbw, dsax, rowEnd, m_state.x, m_state.y,
-                                   data + offset, available);
-            }
-            offset += available * 4u;
-            wrote = true;
-            advance(available);
-        }
+        gsUploadToMemory(m_vram.data(), m_vram.size(), m_command, m_state, m_partialPixel.data(), pixelBytes);
+        m_partialPixelBytes = 0u;
+    }
+    if (m_state.direction == kHostToLocal && offset < sizeBytes)
+        offset += gsUploadToMemory(m_vram.data(), m_vram.size(), m_command, m_state, data + offset,
+                                   sizeBytes - offset);
+    if (m_state.direction == kHostToLocal && sizeBytes - offset < pixelBytes) {
+        m_partialPixelBytes = sizeBytes - offset;
+        std::copy_n(data + offset, m_partialPixelBytes, m_partialPixel.begin());
     }
 
-    while (offset < sizeBytes && m_state.direction == kHostToLocal) {
-        switch (dpsm) {
-        case GS_PSM_CT32:
-        case GS_PSM_Z32: {
-            if (!gatherPixel(4u))
-                break;
-            uint32_t value = 0u;
-            std::memcpy(&value, m_partialPixel.data(), sizeof(value));
-            m_partialPixelBytes = 0u;
-            m_vram.write(dpsm, dbp, dbw, m_state.x, m_state.y, value);
-            advance(1u);
-            wrote = true;
-            continue;
-        }
-        case GS_PSM_CT24:
-        case GS_PSM_Z24: {
-            if (!gatherPixel(3u))
-                break;
-            const uint32_t value = static_cast<uint32_t>(m_partialPixel[0]) |
-                                   (static_cast<uint32_t>(m_partialPixel[1]) << 8u) |
-                                   (static_cast<uint32_t>(m_partialPixel[2]) << 16u);
-            m_partialPixelBytes = 0u;
-            m_vram.write(dpsm, dbp, dbw, m_state.x, m_state.y, value);
-            advance(1u);
-            wrote = true;
-            continue;
-        }
-        case GS_PSM_CT16:
-        case GS_PSM_CT16S:
-        case GS_PSM_Z16:
-        case GS_PSM_Z16S: {
-            if (!gatherPixel(2u))
-                break;
-            uint16_t value = 0u;
-            std::memcpy(&value, m_partialPixel.data(), sizeof(value));
-            m_partialPixelBytes = 0u;
-            m_vram.write(dpsm, dbp, dbw, m_state.x, m_state.y, value);
-            advance(1u);
-            wrote = true;
-            continue;
-        }
-        case GS_PSM_T8:
-        case GS_PSM_T8H:
-            m_vram.write(dpsm, dbp, dbw, m_state.x, m_state.y, data[offset++]);
-            advance(1u);
-            wrote = true;
-            continue;
-        case GS_PSM_T4:
-        case GS_PSM_T4HL:
-        case GS_PSM_T4HH: {
-            const uint8_t packed = data[offset++];
-            const uint32_t firstPixel = m_state.copiedPixels;
-            m_vram.write(dpsm, dbp, dbw, dsax + (firstPixel % rrw),
-                         dsay + (firstPixel / rrw), packed & 0x0fu);
-            if (firstPixel + 1u < m_state.totalPixels) {
-                const uint32_t secondPixel = firstPixel + 1u;
-                m_vram.write(dpsm, dbp, dbw, dsax + (secondPixel % rrw),
-                             dsay + (secondPixel / rrw), (packed >> 4u) & 0x0fu);
-            }
-            advance(std::min<uint32_t>(2u, m_state.totalPixels - firstPixel));
-            wrote = true;
-            continue;
-        }
-        default:
-            break;
-        }
-        // Either the PSM is unsupported or this payload ended mid-pixel; the
-        // carry keeps the bytes and the destination position does not move.
-        break;
-    }
-
-    if (wrote && m_invalidate)
+    if (m_state.copiedPixels != before && m_invalidate)
         m_invalidate(destinationPages());
 
     // DQ8_GS_UPLOAD_TRACE=N reports how upload() is actually being fed: the

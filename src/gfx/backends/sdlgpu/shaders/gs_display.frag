@@ -3,19 +3,28 @@
 layout(set = 2, binding = 0) uniform sampler2D circuit1Texture;
 layout(set = 2, binding = 1) uniform sampler2D circuit2Texture;
 layout(set = 3, binding = 0) uniform DisplayParams {
-    uvec4 control; // scale, half-height source, fixed alpha, background blend
+    uvec4 control; // scale code, half-height source, fixed alpha, background blend
     uvec4 circuit1; // native origin x/y, scaled output width/height
     uvec4 circuit2;
     uvec4 format; // PSM1, PSM2, ALP, BGCOLOR
 } params;
 layout(location = 0) out vec4 outColor;
 
+// The texel of a circuit's target for one output pixel. Codes 14 and 15 are
+// the scales below one, three quarters and a half (GsScale::shaderCode).
+uvec2 sourceTexel(uvec2 pixel, uvec2 origin) {
+    uint code = params.control.x;
+    uint times = code == 14u ? 3u : code == 15u ? 1u : code;
+    uint over = code == 14u ? 4u : code == 15u ? 2u : 1u;
+    uint nativeY = ((2u * pixel.y + 1u) * over) / (2u * times);
+    uint sourceY = origin.y + (params.control.y != 0u ? nativeY / 2u : nativeY);
+    return uvec2((2u * origin.x * times + over - 1u) / (2u * over) + pixel.x,
+                 code >= 14u ? ((2u * sourceY + 1u) * times) / (2u * over)
+                             : sourceY * times + pixel.y % times);
+}
+
 ivec4 readCircuit(sampler2D source, uvec2 pixel, uvec4 circuit, uint psm) {
-    uint factor = params.control.x;
-    uint nativeY = pixel.y / factor;
-    uint sourceY = circuit.y + (params.control.y != 0u ? nativeY / 2u : nativeY);
-    uvec2 sourcePixel = uvec2(circuit.x * factor + pixel.x,
-                             sourceY * factor + pixel.y % factor);
+    uvec2 sourcePixel = sourceTexel(pixel, circuit.xy);
     if (any(greaterThanEqual(sourcePixel, uvec2(textureSize(source, 0)))))
         return ivec4(0);
     ivec4 color = ivec4(round(texelFetch(source, ivec2(sourcePixel), 0) * 255.0));

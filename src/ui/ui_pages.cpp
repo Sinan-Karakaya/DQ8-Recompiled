@@ -203,22 +203,47 @@ void Overlay::drawDisplayPage() {
     sectionHeader("Picture");
     if (beginSettings("picture")) {
         settingRow("Internal resolution",
-                   "Draws the game at a multiple of the PS2's own resolution. Above 1\xC3\x97 is slower for now.",
+                   "Draws the game at a multiple of the PS2's own resolution. Above 1\xC3\x97 is slower for now; below "
+                   "it is faster on a weak GPU, and blurrier.",
                    "Experimental");
-        const uint32_t active = m_backend.activeResolutionScale();
-        const uint32_t shown = m_pendingScale != 0u ? m_pendingScale : active;
+        const uint32_t shown = m_pendingPercent != 0u ? m_pendingPercent : m_backend.activeResolutionPercent();
+        const auto describe = [](char *out, size_t size, uint32_t percent, const char *note) {
+            std::snprintf(out, size, "%g%s   %u %s %u%s", percent / 100.0, kTimes, 512u * percent / 100u, kTimes,
+                          448u * percent / 100u, note);
+        };
         char preview[96];
-        std::snprintf(preview, sizeof(preview), "%u%s   %u %s %u%s", shown, kTimes, 512u * shown, kTimes, 448u * shown,
-                      m_pendingScale == 0u ? "" : pausing() ? "   when the game resumes" : "   applying...");
+        describe(preview, sizeof(preview), shown,
+                 m_pendingPercent == 0u ? "" : pausing() ? "   when the game resumes" : "   applying...");
         if (ImGui::BeginCombo("##scale", preview)) {
-            for (uint32_t scale = 1u; scale <= 8u; ++scale) {
+            for (const uint32_t percent : {50u, 75u, 100u, 200u, 300u, 400u, 500u, 600u, 700u, 800u}) {
                 char item[64];
-                std::snprintf(item, sizeof(item), "%u%s   %u %s %u%s", scale, kTimes, 512u * scale, kTimes,
-                              448u * scale, scale == 1u ? "   (PS2)" : "");
-                if (ImGui::Selectable(item, scale == shown))
-                    requestScale(scale);
+                describe(item, sizeof(item), percent, percent == 100u ? "   (PS2)" : "");
+                if (ImGui::Selectable(item, percent == shown))
+                    requestResolution(percent);
             }
             ImGui::EndCombo();
+        }
+
+        if (m_host.setShadows) {
+            settingRow("Shadows", "Those that characters and objects cast. Simple leaves their edges hard; Off is the "
+                                  "fastest, on a weak GPU above all.");
+            static constexpr const char *kShadows[] = {"Full", "Simple", "Off"};
+            int shadows = static_cast<int>(m_settings.shadows);
+            if (segmented("shadows", &shadows, kShadows, 3)) {
+                m_settings.shadows = static_cast<Shadows>(shadows);
+                m_host.setShadows(m_settings.shadows);
+                if (m_host.saveGameSetting)
+                    m_host.saveGameSetting("shadows", shadowsName(m_settings.shadows));
+                markDirty();
+            }
+        }
+
+        if (m_host.saveGameSetting) {
+            settingRow("Draw with", "The processor is slower in 3D scenes on most devices. Applied the next time the "
+                                    "game starts.");
+            static constexpr const char *kRenderers[] = {"Graphics chip", "Processor"};
+            if (segmented("renderer", &m_nextRenderer, kRenderers, 2))
+                m_host.saveGameSetting("renderer", m_nextRenderer == 0 ? "gpu" : "cpu");
         }
 
         const char *aspectHelp = "";
@@ -314,7 +339,7 @@ void Overlay::drawInterfacePage() {
         settingRow("Hide the idle mouse cursor");
         if (toggle("cursor", &m_settings.hideIdleCursor))
             markDirty();
-        settingRow("Back + Start opens the menu", "The Guide button (Xbox, PS, Home) always does.");
+        settingRow("Back + Start or Back + Y opens the menu", "The Guide button (Xbox, PS, Home) always does.");
         if (toggle("backstart", &m_settings.backStartOpensMenu))
             markDirty();
         endSettings();
@@ -608,7 +633,7 @@ void Overlay::drawAbout() {
             settingRow("Renderer");
             ImGui::Text("SDL GPU (%s)", m_backend.driverName().c_str());
             settingRow("Internal resolution");
-            ImGui::Text("%u%s", m_backend.activeResolutionScale(), kTimes);
+            ImGui::Text("%g%s", m_backend.activeResolutionPercent() / 100.0, kTimes);
             const int sdl = SDL_GetVersion();
             settingRow("Built with");
             ImGui::Text("SDL %d.%d.%d, Dear ImGui %s", SDL_VERSIONNUM_MAJOR(sdl), SDL_VERSIONNUM_MINOR(sdl),

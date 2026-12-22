@@ -15,6 +15,11 @@ inline constexpr uint32_t kSetScreenSize = 0x001680A0u;   // sb a0,-0x6F08(gp)
 inline constexpr uint32_t kApplyScreenSize = 0x00168040u; // lb a0,-0x6F08(gp); 0.75 / 0.5625
 inline constexpr int32_t kScreenSizeOffset = -0x6F08;
 inline constexpr uint32_t kVuBoundsComparisons[3] = {0x0013DFA0u, 0x0013DFF0u, 0x0013E040u};
+// The real-time shadows (shadows.cpp): the stage's begin and end, and what the
+// game draws in between.
+inline constexpr uint32_t kBeginShadows = 0x001481E0u;
+inline constexpr uint32_t kEndShadows = 0x001472B0u;
+inline constexpr uint32_t kShadowDraws[5] = {0x0016C7E0u, 0x0016C940u, 0x0016CAC0u, 0x001787D0u, 0x00288330u};
 // No PAL counterpart of the NTSC-U debug-printf wrapper was found; 0 = none.
 inline constexpr uint32_t kDebugPrintfWrapper = 0u;
 inline constexpr uint32_t kBattleLogWrapper = 0x003292F0u;
@@ -35,6 +40,9 @@ inline constexpr uint32_t kSetScreenSize = 0x00168FF0u;
 inline constexpr uint32_t kApplyScreenSize = 0x00168F90u;
 inline constexpr int32_t kScreenSizeOffset = -0x7014;
 inline constexpr uint32_t kVuBoundsComparisons[3] = {0x0013F660u, 0x0013F6B0u, 0x0013F700u};
+inline constexpr uint32_t kBeginShadows = 0u; // not located on this disc: no shadows option
+inline constexpr uint32_t kEndShadows = 0u;
+inline constexpr uint32_t kShadowDraws[5] = {};
 inline constexpr uint32_t kDebugPrintfWrapper = 0x00146E20u;
 inline constexpr uint32_t kBattleLogWrapper = 0x00321620u;
 inline constexpr uint32_t kOverlayArenaStart = 0x00461C80u;

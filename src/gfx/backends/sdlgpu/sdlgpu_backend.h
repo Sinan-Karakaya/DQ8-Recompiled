@@ -81,6 +81,9 @@ struct SdlGpuStats {
     uint64_t texelsExpanded = 0u;
     uint64_t texturePartialUpdates = 0u;
     uint64_t texelsUpdated = 0u;
+    // Changed textures found on the GPU already, and texels sent to it.
+    uint64_t textureContentHits = 0u;
+    uint64_t texelsUploaded = 0u;
     uint64_t texturesFromRenderTargets = 0u;
     // Textured draws that bound a live render target instead of rebuilding a
     // native-resolution copy of it.
@@ -136,15 +139,16 @@ public:
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
 
-    // Internal render resolution, as a multiple of the GS's own. Changing it
-    // discards every render target, so it is set once at startup in practice.
-    void setResolutionScale(uint32_t scale);
-    uint32_t resolutionScale() const;
+    // Internal render resolution, in percent of the GS's own: a multiple of 100
+    // up to 800, or 75 or 50 (others go to the nearest). Changing it discards
+    // every render target, so it is set once at startup in practice.
+    void setResolutionPercent(uint32_t percent);
+    uint32_t resolutionPercent() const;
     // A change while the game runs: the next PreparePresentation, which is
     // ordered with the GS work, resolves the targets and rebuilds them.
-    void requestResolutionScale(uint32_t scale);
-    // The scale in use; any thread, without the backend lock.
-    uint32_t activeResolutionScale() const;
+    void requestResolutionPercent(uint32_t percent);
+    // The one in use; any thread, without the backend lock.
+    uint32_t activeResolutionPercent() const;
 
     // Opens a window and claims it for the GPU device. Present() then composes
     // straight into the swapchain and reports BackendNative, so the frame never

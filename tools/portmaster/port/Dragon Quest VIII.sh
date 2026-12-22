@@ -23,18 +23,11 @@ GAMEDIR="/$directory/ports/dq8"
 cd "$GAMEDIR" || exit 1
 > "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
 
-# Settings: language=en|fr|es|de|it
-LANGUAGE=en
-[ -f "$GAMEDIR/dq8.conf" ] && LANGUAGE=$(sed -n 's/^language=//p' "$GAMEDIR/dq8.conf" | head -n 1)
-# show_fps=1 in dq8.conf: frame rate and speed in the top-left corner.
-SHOW_FPS=0
-[ -f "$GAMEDIR/dq8.conf" ] && SHOW_FPS=$(sed -n 's/^show_fps=//p' "$GAMEDIR/dq8.conf" | head -n 1)
-export DQ8_SHOW_FPS=${SHOW_FPS:-0}
-# frameskip= in dq8.conf: 0 draws every frame, auto skips one frame at a
-# time while the game runs behind, 1 or 2 always skip that many.
-FRAMESKIP=0
-[ -f "$GAMEDIR/dq8.conf" ] && FRAMESKIP=$(sed -n 's/^frameskip=//p' "$GAMEDIR/dq8.conf" | head -n 1)
-[ -n "$FRAMESKIP" ] && [ "$FRAMESKIP" != "0" ] && export PS2X_FRAMESKIP="$FRAMESKIP"
+# Settings (language, volume, picture, speed) live in dq8.conf and are changed
+# in the game: Select + Y opens the menu. Two drawing threads unless it says
+# otherwise: faster than 3 on the Smart Pro, where the game thread keeps a core.
+[ -f "$GAMEDIR/dq8.conf" ] || echo "language=en" > "$GAMEDIR/dq8.conf"
+grep -q '^gs_threads=' "$GAMEDIR/dq8.conf" || printf '\ngs_threads=2\n' >> "$GAMEDIR/dq8.conf"
 
 ISO=$(ls "$GAMEDIR"/game/*.iso "$GAMEDIR"/game/*.ISO 2>/dev/null | head -n 1)
 if [ -z "$ISO" ] || [ ! -f "$GAMEDIR/dq8" ]; then
@@ -45,6 +38,7 @@ fi
 
 # Copies over the network or from Windows can drop the executable bit.
 chmod +x "$GAMEDIR/dq8"
+[ -f "$GAMEDIR/dq8-gpu" ] && chmod +x "$GAMEDIR/dq8-gpu" && export DQ8_GPU_BUILD=1
 
 # The runtime reads the disc image directly; only the few files the game
 # opens by name are copied out, once.
@@ -55,11 +49,30 @@ fi
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export PS2X_FULLSCREEN=1
-# Draw on 2 threads next to the game's own (faster than 3 on the Smart Pro:
-# the game thread keeps a core).
-export DQ8_GS_THREADS=${DQ8_GS_THREADS:-2}
 
-$GPTOKEYB "dq8" &
-pm_platform_helper "$GAMEDIR/dq8"
-./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --language="$LANGUAGE"
+ARGS=("$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --config="$GAMEDIR/dq8.conf")
+
+# renderer=gpu in dq8.conf (the menu's "Draw with") starts the build with the
+# GPU renderer instead. If it cannot start, back to the processor for good.
+RENDERER=cpu
+[ -n "$DQ8_GPU_BUILD" ] && grep -q '^renderer=gpu' "$GAMEDIR/dq8.conf" && RENDERER=gpu
+if [ "$RENDERER" = gpu ]; then
+  $GPTOKEYB "dq8-gpu" &
+  pm_platform_helper "$GAMEDIR/dq8-gpu"
+  START=$SECONDS
+  (. "$GAMEDIR/gpu-env.sh"; exec ./dq8-gpu "${ARGS[@]}" --gs=sdlgpu)
+  STATUS=$?
+  # 130, 137 and 143 are the player quitting through PortMaster's hotkey.
+  case "$STATUS" in 0|130|137|143) STATUS="" ;; esac
+  if [ -n "$STATUS" ] && [ $((SECONDS - START)) -lt 30 ]; then
+    echo "The GPU renderer stopped at once (exit code $STATUS); drawing with the processor."
+    sed -i 's/^renderer=gpu.*/renderer=cpu/' "$GAMEDIR/dq8.conf"
+    RENDERER=cpu
+  fi
+fi
+if [ "$RENDERER" = cpu ]; then
+  $GPTOKEYB "dq8" &
+  pm_platform_helper "$GAMEDIR/dq8"
+  ./dq8 "${ARGS[@]}"
+fi
 pm_finish

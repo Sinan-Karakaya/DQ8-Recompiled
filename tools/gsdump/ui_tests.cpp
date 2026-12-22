@@ -41,7 +41,7 @@ void settingsRoundTrip() {
     settings.display.integerScale = true;
     settings.display.presentMode = SDL_GPU_PRESENTMODE_MAILBOX;
     settings.display.removeLineBlend = false; // the game's default is on
-    settings.resolutionScale = 3u;
+    settings.resolutionPercent = 75u;
     settings.volume = 42;
     settings.muted = true;
     settings.muteInBackground = true;
@@ -85,7 +85,7 @@ void malformedSettings() {
     ui::parseSettings("[display]\nscale = 99\naspect = sideways\n[sound]\nvolume = loud\n"
                       "[keyboard]\ncross.3 = key:A\nnothing.1 = key:A\n[mystery]\nkey = value\n",
                       settings);
-    require(settings.resolutionScale == 8u, "an out-of-range scale is clamped");
+    require(settings.resolutionPercent == 800u, "an out-of-range scale is clamped");
     require(settings.display.aspect == gfx::SdlGpuAspect::Auto, "an unknown aspect keeps the default");
     require(settings.volume == 100, "a non-numeric volume keeps the default");
     require(settings.pad.keyboard == gfx::PadConfig::defaults().keyboard, "bad binding keys change nothing");

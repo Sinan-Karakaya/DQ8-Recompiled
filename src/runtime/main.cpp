@@ -18,6 +18,8 @@
 #include "ps2_runtime.h"
 #include "ThreadPlacement.h"
 #include "disc_extract.h"
+#include "game_config.h"
+#include "game_menu.h"
 #include "perf_monitor.h"
 #include "game_addresses.h"
 #include "ps2_recompiled_functions.h"
@@ -28,11 +30,13 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "gfx/gsdump/gs_backend_trace.h"
 #include "screen_size.h"
+#include "shadows.h"
 #include "vu_bounds.h"
 #include "../../tools/runtime/render_cadence.h"
 
 #if defined(DQ8_HAS_SDLGPU)
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#include "gfx/backends/sdlgpu/sdlgpu_scale.h"
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
@@ -72,7 +76,7 @@ namespace
 
     std::unique_ptr<dq8::ui::Overlay> createMenu(PS2Runtime &runtime, dq8::gfx::SdlGpuBackend &backend,
                                                  dq8::ui::Settings settings, const std::string &settingsPath,
-                                                 bool sound)
+                                                 dq8::GameConfig *config, bool sound)
     {
         dq8::ui::HostServices host;
         host.version = DQ8_VERSION;
@@ -89,6 +93,19 @@ namespace
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         };
         host.guestFrame = [] { return ps2PadCurrentGuestFrame(); };
+        if (config)
+        {
+            host.saveGameSetting = [config](const char *key, const std::string &value) {
+                config->set(key, value);
+                config->save();
+            };
+        }
+        if (dq8::shadowOptionKnown())
+        {
+            host.setShadows = [](dq8::ui::Shadows shadows) {
+                dq8::setShadowMode(dq8::shadowModeOf(dq8::ui::shadowsName(shadows)));
+            };
+        }
         auto menu = std::make_unique<dq8::ui::Overlay>(backend, std::move(settings), settingsPath, std::move(host));
         std::string error;
         if (!menu->initialize(backend.window(), backend.windowTextureFormat(), error))
@@ -189,7 +206,8 @@ int main(int argc, char **argv)
     bool tracePrintf = false;
     bool sound = true;
     std::string rasterBackend = "sw";
-    uint32_t resolutionScale = 0u; // 0: the menu's saved setting
+    std::string configPath;
+    uint32_t resolutionPercent = 0u; // 0: the menu's saved setting
 
     for (int i = 1; i < argc; ++i)
     {
@@ -212,7 +230,7 @@ int main(int argc, char **argv)
         }
         else if (arg.rfind("--scale=", 0) == 0)
         {
-            resolutionScale = static_cast<uint32_t>(std::strtoul(arg.c_str() + 8, nullptr, 10));
+            resolutionPercent = static_cast<uint32_t>(std::strtod(arg.c_str() + 8, nullptr) * 100.0 + 0.5);
         }
         else if (arg.rfind("--iso=", 0) == 0)
         {
@@ -222,6 +240,10 @@ int main(int argc, char **argv)
         {
             // Console language read by the PAL disc (en, fr, es, de, it).
             setenv("PS2X_LANGUAGE", arg.c_str() + 11, 1);
+        }
+        else if (arg.rfind("--config=", 0) == 0)
+        {
+            configPath = arg.substr(9);
         }
         else if (arg.rfind("--cd-root=", 0) == 0)
         {
@@ -248,10 +270,12 @@ int main(int argc, char **argv)
                         "                   with --iso before it: copy the files opened by name\n"
                         "                   (ELF, modules, overlays) out of the image into DIR, then exit\n"
                         "  --gs=BACKEND     raster backend: sw (default) or sdlgpu\n"
-                        "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run\n"
+                        "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run:\n"
+                        "                   1 to 8, or 0.75 or 0.5 for a slow GPU\n"
                         "                   (default: the in-game menu's setting)\n"
                         "  --mute           run the sound driver without playing anything\n"
                         "  --language=xx    console language: en, fr, es, de, it (PAL disc)\n"
+                        "  --config=FILE    settings file of the built-in window's menu (Select + Y or F1)\n"
                         "  --trace-printf   restore retail debug logging through the guest formatter\n"
                         "                   Set PS2X_DECI2_LOG_LIMIT=0 to remove the log limit.\n",
                         kDefaultEntryPoint);
@@ -274,6 +298,10 @@ int main(int argc, char **argv)
 
     std::printf("DQ8Recomp %s -- loading %s, entry 0x%08X\n",
                DQ8_VERSION, elfPath.c_str(), entryPoint);
+
+    // Declared before the runtime, whose window writes it back as it closes.
+    dq8::GameConfig gameConfig(configPath);
+    dq8::applyGameConfig(gameConfig);
 
 #if defined(DQ8_GAME_PAL)
     // The PAL disc renders 512x512 for a TV to stretch to 4:3; show it that way
@@ -326,8 +354,12 @@ int main(int argc, char **argv)
             {
                 std::fprintf(stderr, "[dq8] could not read %s; using default settings\n", settingsPath.c_str());
             }
+            // dq8.conf, where the software renderer's menu can set it too.
+            if (const int percent = gameConfig.getInt("gpu_scale", 0); percent > 0)
+                settings.resolutionPercent = dq8::gfx::GsScale::fromPercent(static_cast<uint32_t>(percent)).percent();
+            dq8::ui::parseShadows(gameConfig.get("shadows"), settings.shadows);
             // --scale is for this run; the saved setting stays as it was.
-            sdlBackend->setResolutionScale(resolutionScale != 0u ? resolutionScale : settings.resolutionScale);
+            sdlBackend->setResolutionPercent(resolutionPercent != 0u ? resolutionPercent : settings.resolutionPercent);
             const auto [width, height] = initialWindowSize(settings);
             std::string windowError;
             // Allow renderer comparisons using the runtime's presenter.
@@ -346,12 +378,17 @@ int main(int argc, char **argv)
             else
             {
                 runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
-                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, sound);
+                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath,
+                                  configPath.empty() ? nullptr : &gameConfig, sound);
             }
         }
     }
     auto *sdlWindowBackend = sdlBackend.get();
 #endif
+
+    // The software renderer's window; another presenter brings its own menu.
+    if (!runtime.hasExternalPresenter())
+        dq8::installGameMenu(runtime, gameConfig, sound);
 
     if (!runtime.initialize("DQ8Recomp"))
     {
@@ -383,10 +420,10 @@ int main(int argc, char **argv)
         }
         else
         {
-            std::printf("[dq8] GS backend: sdlgpu (%s), video %s, internal scale %ux, %s\n",
+            std::printf("[dq8] GS backend: sdlgpu (%s), video %s, internal scale %u%%, %s\n",
                         sdlBackend->driverName().c_str(),
                         sdlBackend->videoDriverName().c_str(),
-                        sdlBackend->resolutionScale(),
+                        sdlBackend->resolutionPercent(),
                         sdlBackend->hasWindow()
                             ? "presenting natively (raylib not initialised)"
                             : "presenting through the runtime");
@@ -514,6 +551,13 @@ int main(int argc, char **argv)
 
     if (!std::getenv("DQ8_DISABLE_VU_BOUNDS_FIX") && !dq8::installVuBoundsComparisons(runtime))
         std::fprintf(stderr, "[dq8] VU bounds comparison repair could not be installed\n");
+
+    // Both menus have set the mode by now; DQ8_SHADOWS is for one run.
+    if (dq8::installShadowOption(runtime))
+    {
+        if (const char *shadows = std::getenv("DQ8_SHADOWS"))
+            dq8::setShadowMode(dq8::shadowModeOf(shadows));
+    }
 
     if (tracePrintf)
     {

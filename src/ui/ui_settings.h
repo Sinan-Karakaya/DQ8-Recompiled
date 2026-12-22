@@ -9,6 +9,8 @@
 
 namespace dq8::ui {
 
+// The game's real-time shadows; Simple leaves their edges hard.
+enum class Shadows : uint8_t { Full, Simple, Off };
 enum class Corner : uint8_t { TopLeft, TopRight, BottomLeft, BottomRight };
 
 struct Settings {
@@ -20,7 +22,8 @@ struct Settings {
     // Picture
     // The game drops the line blend; the renderer's default keeps it for the tools.
     gfx::SdlGpuDisplayOptions display{.removeLineBlend = true};
-    uint32_t resolutionScale = 1u;
+    uint32_t resolutionPercent = 100u; // of the PS2's own; 50, 75, 100, 200 ... 800
+    Shadows shadows = Shadows::Full;
 
     // Sound
     int volume = 100; // percent
@@ -53,5 +56,9 @@ std::string defaultSettingsPath();
 // A missing file leaves the defaults; returns false only when it cannot be read.
 bool loadSettings(const std::string &path, Settings &settings);
 bool saveSettings(const std::string &path, const Settings &settings);
+
+// "full", "simple" or "off", as in settings.ini and dq8.conf.
+const char *shadowsName(Shadows shadows);
+void parseShadows(const std::string &name, Shadows &shadows);
 
 } // namespace dq8::ui

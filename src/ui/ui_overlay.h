@@ -45,6 +45,10 @@ struct HostServices {
     // The guest's vsync clock, which DQ8_UI_SCRIPT is timed against, as
     // DQ8_PAD_SCRIPT is; presents are counted instead when it is empty.
     std::function<uint64_t()> guestFrame;
+    // Keeps a setting in the launcher's dq8.conf too, when there is one.
+    std::function<void(const char *key, const std::string &value)> saveGameSetting;
+    // Changes the game's shadows from its next picture on.
+    std::function<void(Shadows)> setShadows;
 };
 
 enum class SettingsPage : uint8_t { Display, Sound, Controls, Interface, Count };
@@ -153,7 +157,7 @@ private:
     void setPadConfig(const gfx::PadConfig &config);
     // Asks for an internal resolution and saves it. Asking for the active one
     // replaces a request still queued, which cancels it.
-    void requestScale(uint32_t scale);
+    void requestResolution(uint32_t percent);
     bool pausing() const;
     bool canPause() const { return static_cast<bool>(m_host.setPaused); }
     bool canChangeSpeed() const { return static_cast<bool>(m_host.setSpeed); }
@@ -188,8 +192,9 @@ private:
     int m_selectBindings = -1;
     gfx::PadInput m_hoveredInput = gfx::PadInput::Count;
     Capture m_capture;
-    uint32_t m_pendingScale = 0u;
+    uint32_t m_pendingPercent = 0u;
     double m_pendingScaleSince = 0.0;
+    int m_nextRenderer = 0; // for the next start: this one, or the software renderer
 
     std::vector<Toast> m_toasts;
     std::vector<std::pair<SDL_JoystickID, std::string>> m_controllerNames;

@@ -13,7 +13,7 @@ layout(set = 2, binding = 1) uniform sampler2D destination;
 // pixel's y in bits 12-23 and x in bits 0-11.
 layout(set = 2, binding = 2) uniform usampler2D mapping;
 layout(set = 3, binding = 0) uniform LocalCopyParams {
-    // x: resolution scale, yz: the bounding box's origin in GS pixels
+    // x: scale code (GsScale::shaderCode), yz: the bounding box's origin in GS pixels
     uvec4 control;
 } params;
 layout(location = 0) out vec4 outColor;
@@ -25,8 +25,12 @@ uvec4 bytesAt(sampler2D texture, ivec2 position) {
 void main() {
     uint scale = max(params.control.x, 1u);
     uvec2 physical = uvec2(gl_FragCoord.xy);
-    uvec2 pixel = physical / scale;
-    uvec2 plane = physical % scale;
+    // A reduced target has one physical pixel for several of the GS's: it
+    // takes what the GS pixel it stands for does.
+    bool reduced = scale >= 14u;
+    uvec2 pixel = !reduced ? physical / scale
+                : scale == 14u ? ((2u * physical + 1u) * 4u) / 6u : 2u * physical + 1u;
+    uvec2 plane = reduced ? uvec2(0u) : physical % scale;
     uvec4 entry = texelFetch(mapping, ivec2(pixel - params.control.yz), 0);
     uvec4 result = bytesAt(destination, ivec2(physical));
     for (int i = 0; i < 4; ++i) {
@@ -34,7 +38,9 @@ void main() {
         if ((code & 0x80000000u) == 0u)
             continue;
         uvec2 from = uvec2(code & 4095u, (code >> 12u) & 4095u);
-        result[i] = bytesAt(source, ivec2(from * scale + plane))[(code >> 24u) & 3u];
+        from = !reduced ? from * scale + plane
+             : scale == 14u ? ((2u * from + 1u) * 3u) >> 3u : (2u * from + 1u) >> 2u;
+        result[i] = bytesAt(source, ivec2(from))[(code >> 24u) & 3u];
     }
     outColor = vec4(result) / 255.0;
 }

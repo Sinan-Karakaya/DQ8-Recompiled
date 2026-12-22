@@ -4,6 +4,8 @@
 // stop. The commands are the names runStep() matches below.
 #include "ui/ui_overlay.h"
 
+#include "gfx/backends/sdlgpu/sdlgpu_scale.h"
+
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -125,7 +127,8 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         m_settings.display.integerScale = on;
         m_backend.setDisplayOptions(m_settings.display);
     } else if (command == "scale") {
-        requestScale(static_cast<uint32_t>(std::clamp(std::atoi(first.c_str()), 1, 8)));
+        requestResolution(gfx::GsScale::fromPercent(
+            static_cast<uint32_t>(std::clamp(std::atof(first.c_str()), 0.5, 8.0) * 100.0 + 0.5)).percent());
     } else if (command == "fps") {
         m_settings.showFps = on;
     } else if (command == "pause") {

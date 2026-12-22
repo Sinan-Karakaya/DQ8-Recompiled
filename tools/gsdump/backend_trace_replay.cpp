@@ -58,6 +58,8 @@ int main(int argc, char **argv) try {
         auto hardware = createSdlGpuBackend(error);
         if (!hardware) throw std::runtime_error(error);
         gpu = hardware.get();
+        if (const char *scale = std::getenv("DQ8_GS_REPLAY_SCALE"))
+            gpu->setResolutionPercent(static_cast<uint32_t>(std::strtod(scale, nullptr) * 100.0 + 0.5));
         backend = std::move(hardware);
 #else
         throw std::runtime_error("this build has no SDL GPU backend");
@@ -231,6 +233,9 @@ int main(int argc, char **argv) try {
             static_cast<unsigned long long>(s.renderPasses),
             static_cast<unsigned long long>(s.feedbackCopies),
             static_cast<unsigned long long>(s.gpuLocalCopies));
+        std::printf("textures: builds=%llu updates=%llu content-hits=%llu uploaded-ktexels=%llu\n",
+            static_cast<unsigned long long>(s.textureBuilds), static_cast<unsigned long long>(s.texturePartialUpdates),
+            static_cast<unsigned long long>(s.textureContentHits), static_cast<unsigned long long>(s.texelsUploaded / 1024u));
         std::printf("presents: native=%llu cpu-composed=%llu gpu-composed=%llu\n",
             static_cast<unsigned long long>(s.nativePresents),
             static_cast<unsigned long long>(s.composedPresents),

@@ -20,9 +20,9 @@ enum class ReplayBackend : uint8_t {
 struct ReplayOptions {
     // Which raster backend the frontend drives. Software is the reference.
     ReplayBackend backend = ReplayBackend::Software;
-    // Internal render resolution for the hardware backend, as a multiple of
+    // Internal render resolution for the hardware backend, in percent of
     // the GS's own. Ignored by the software backend, which has no such notion.
-    uint32_t resolutionScale = 1;
+    uint32_t resolutionPercent = 100;
     // Stop after this many VSyncs have been presented (0 = replay everything).
     uint32_t maxFrames = 0;
     // Replay the packet stream this many times, carrying GS local memory and
