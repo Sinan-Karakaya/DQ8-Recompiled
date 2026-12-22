@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -483,12 +484,104 @@ bool offsetPageMarkingCase() {
     return true;
 }
 
+void setThreads(const char *count) {
+#ifdef _WIN32
+    _putenv_s("DQ8_GS_THREADS", count);
+#else
+    setenv("DQ8_GS_THREADS", count, 1);
+#endif
+}
+
+// The CPU backend's raster threads against drawing on one: uploads that overlap
+// in different formats while the threads are busy (DQ8 puts its characters'
+// palettes over the end of a 4-bit texture), buffers drawn again with another
+// layout, and depth clears over textures in the top byte of a Z24 buffer.
+bool rasterThreadsCase() {
+    const auto render = [](const char *threads, uint32_t salt) {
+        setThreads(threads);
+        std::vector<uint8_t> vram = seedVram(salt);
+        GSCpuBackend cpu;
+        cpu.Initialize(vram.data(), kVramBytes);
+        const auto sprite = [&](uint32_t fbp, uint32_t fbw, uint8_t psm, float x0, float y0, float x1, float y1,
+                                uint8_t shade, uint32_t zbp, bool depth) {
+            GSPrimitiveBatch batch{};
+            batch.vertexCount = 2u;
+            GSVertex &a = batch.vertices[0], &b = batch.vertices[1];
+            a.x = x0; a.y = y0; b.x = x1; b.y = y1;
+            a.q = b.q = 1.0f;
+            a.z = b.z = shade * 0x10203u;
+            a.r = b.r = shade;
+            a.g = b.g = static_cast<uint8_t>(shade * 3u);
+            a.a = b.a = 0x80u;
+            batch.state.context.frame = {fbp, fbw, psm, 0u};
+            batch.state.context.zbuf = {zbp, GS_PSM_Z24, !depth};
+            batch.state.context.scissor = {0u, static_cast<uint16_t>(fbw * 64u - 1u), 0u, 447u};
+            batch.state.context.test = (1ull << 16u) | (1ull << 17u);
+            batch.state.prim.type = GS_PRIM_SPRITE;
+            batch.state.colclamp = 1u;
+            cpu.Submit(batch);
+        };
+        const auto upload = [&](const GSTransferCommand &command, size_t bytes, uint8_t seed) {
+            std::vector<uint8_t> payload(bytes);
+            for (size_t i = 0u; i < bytes; ++i)
+                payload[i] = static_cast<uint8_t>(i * 31u + (i >> 8u) + seed);
+            cpu.BeginTransfer(command);
+            cpu.UploadImage(payload.data(), static_cast<uint32_t>(bytes));
+        };
+        for (uint32_t round = 0u; round < 12u; ++round) {
+            const uint8_t shade = static_cast<uint8_t>(round * 17u + 5u);
+            // Keeps the threads busy, and the pages below in use.
+            for (uint32_t i = 0u; i < 6u; ++i)
+                sprite(0u, 8u, GS_PSM_CT32, 0.0f, 0.0f, 512.0f, 448.0f, static_cast<uint8_t>(shade + i), 240u, false);
+            sprite(352u, 8u, GS_PSM_CT32, 0.0f, 0.0f, 512.0f, 128.0f, shade, 240u, false);
+            upload(makeTransfer(0u, 0x2c00u, 8u, GS_PSM_T4, 0u, 0u, 512u, 320u), 512u * 320u / 2u, shade);
+            upload(makeTransfer(0u, 0x2d40u, 1u, GS_PSM_CT32, 0u, 0u, 64u, 64u), 64u * 64u * 4u, shade);
+            // The same pages as another buffer.
+            sprite(384u, 8u, GS_PSM_CT32, 0.0f, 0.0f, 512.0f, 256.0f, shade, 240u, false);
+            sprite(385u, 3u, GS_PSM_CT16, 0.0f, 0.0f, 192.0f, 256.0f, static_cast<uint8_t>(shade + 9u), 240u, false);
+            upload(makeTransfer(0u, 240u * 32u, 8u, GS_PSM_T8H, 0u, 0u, 256u, 256u), 256u * 256u, shade);
+            for (uint32_t x = 0u; x < 512u; x += 32u)
+                sprite(0u, 8u, GS_PSM_CT32, float(x), 0.0f, float(x + 32u), 448.0f, shade, 240u, true);
+        }
+        std::vector<uint8_t> result;
+        cpu.SnapshotVram(result);
+        return result;
+    };
+    bool ok = true;
+    for (uint32_t salt = 0u; ok && salt < 4u; ++salt) {
+        const std::vector<uint8_t> want = render("1", salt);
+        // The top bytes of the depth buffer still hold the texture.
+        dq8::gfx::GsVram vram;
+        std::vector<uint8_t> copy = want;
+        vram.attach(copy.data(), kVramBytes);
+        const uint8_t shade = static_cast<uint8_t>(11u * 17u + 5u);
+        for (uint32_t i = 0u; ok && i < 256u * 256u; ++i) {
+            const uint32_t texel = vram.read(GS_PSM_T8H, 240u * 32u, 8u, i % 256u, i / 256u);
+            if (texel != static_cast<uint8_t>(i * 31u + (i >> 8u) + shade)) {
+                std::fprintf(stderr, "FAIL: a depth clear changed the texture above it at %u,%u\n", i % 256u, i / 256u);
+                ok = false;
+            }
+        }
+        for (const char *threads : {"2", "3"}) {
+            const std::vector<uint8_t> got = render(threads, salt);
+            const auto at = std::mismatch(want.begin(), want.end(), got.begin());
+            if (ok && at.first != want.end()) {
+                std::fprintf(stderr, "FAIL: %s raster threads: byte 0x%zx got %02x want %02x\n", threads,
+                             static_cast<size_t>(at.first - want.begin()), *at.second, *at.first);
+                ok = false;
+            }
+        }
+    }
+    setThreads("1");
+    return ok;
+}
+
 } // namespace
 
 int main() {
     if (!hostToLocalCase() || !hostToLocalChunkedCase() || !hostToLocalOddWidthCase() || !payloadCarryCase() ||
         !ct24CarryCase() || !localToLocalCase() || !localToHostCase() ||
-        !pageMarkingCase() || !offsetPageMarkingCase())
+        !pageMarkingCase() || !offsetPageMarkingCase() || !rasterThreadsCase())
         return 1;
     std::printf("PASS: GS transfer engine matches the CPU oracle\n");
     return 0;

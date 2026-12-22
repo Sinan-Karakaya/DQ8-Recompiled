@@ -6,6 +6,7 @@
 #endif
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_threaded_backend.h"
+#include <algorithm>
 #include <chrono>
 #include <cfenv>
 #include <cstdlib>
@@ -78,7 +79,18 @@ int main(int argc, char **argv) try {
     const uint64_t probeDraw = probeValue ? std::stoull(probeValue) : std::numeric_limits<uint64_t>::max();
     uint64_t records = 0, draws = 0, frames = 0;
     double seconds = 0;
-    while (file.peek() != std::char_traits<char>::eof()) {
+    // DQ8_GS_REPLAY_REPEAT=n: n times over, for what takes a frame or two to
+    // settle. The frames go on counting.
+    const char *repeatValue = std::getenv("DQ8_GS_REPLAY_REPEAT");
+    int repeats = repeatValue ? std::max(std::atoi(repeatValue), 1) : 1;
+    const std::streampos firstRecord = file.tellg();
+    for (;;) {
+        if (file.peek() == std::char_traits<char>::eof()) {
+            if (--repeats == 0)
+                break;
+            file.clear();
+            file.seekg(firstRecord);
+        }
         GsTraceOp op;
         read(file, &op, sizeof(op));
         read(file, &size, sizeof(size));

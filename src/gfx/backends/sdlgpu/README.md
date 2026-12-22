@@ -3,6 +3,12 @@
 Implements the GS backend with SDL3 GPU. The game selects it with `--gs=sdlgpu`;
 `--scale=N` controls internal resolution.
 
+Below the GS's resolution only the 3D is drawn reduced. Where the 2D starts, the
+picture is enlarged once and the text, menus and the copy to the display are
+drawn at full size (`followPicture` in `sdlgpu_backend.cpp`). Text that has just
+appeared may take a frame or two to turn sharp. `DQ8_GFX_SHARP_2D=0` leaves
+everything reduced.
+
 | File | Responsibility |
 | --- | --- |
 | `sdlgpu_backend` | Draw dispatch, pipelines, and render-pass management |

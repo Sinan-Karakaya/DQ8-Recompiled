@@ -187,6 +187,58 @@ void GsTargetCache::destroySurface(GsSurface &surface) {
     if (surface.texture && m_device.valid())
         SDL_ReleaseGPUTexture(m_device.handle(), surface.texture);
     surface.texture = nullptr;
+    if (surface.otherTexture && m_device.valid())
+        SDL_ReleaseGPUTexture(m_device.handle(), surface.otherTexture);
+    surface.otherTexture = nullptr;
+}
+
+bool GsTargetCache::rescale(GsSurface &surface, GsScale scale, bool keepPixels, std::string &error) {
+    if (surface.scale == scale)
+        return true;
+    // Pixels local memory still owes it go in where they always would.
+    if (!surface.depth && !refresh(surface, error))
+        return false;
+    const bool undefined = surface.undefined;
+    SDL_GPUTexture *const kept = surface.otherScale == scale ? surface.otherTexture : nullptr;
+    if (!kept && surface.otherTexture)
+        SDL_ReleaseGPUTexture(m_device.handle(), surface.otherTexture);
+    const bool keptUndefined = !kept || surface.otherUndefined;
+    surface.otherTexture = surface.texture;
+    surface.otherScale = surface.scale;
+    surface.otherUndefined = undefined;
+    surface.texture = kept;
+    surface.scale = scale;
+    if (!kept && !makeTexture(surface, error)) {
+        // Stay as it was.
+        std::swap(surface.texture, surface.otherTexture);
+        std::swap(surface.scale, surface.otherScale);
+        return false;
+    }
+    surface.undefined = surface.depth ? keptUndefined : undefined;
+    return surface.depth || undefined || !keepPixels || fillFromOther(surface, error);
+}
+
+bool GsTargetCache::fillFromOther(GsSurface &surface, std::string &error) {
+    SDL_GPUCommandBuffer *commands = m_device.commands();
+    if (!commands) {
+        error = std::string("SDL_AcquireGPUCommandBuffer(rescale): ") + SDL_GetError();
+        return false;
+    }
+    SDL_GPUBlitInfo blit{};
+    blit.source.texture = surface.otherTexture;
+    blit.source.w = surface.otherScale.size(surface.width);
+    blit.source.h = surface.otherScale.size(surface.height);
+    blit.destination.texture = surface.texture;
+    blit.destination.w = surface.scale.size(surface.width);
+    blit.destination.h = surface.scale.size(surface.height);
+    blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    blit.filter = SDL_GPU_FILTER_LINEAR;
+    SDL_BlitGPUTexture(commands, &blit);
+    if (!m_device.finishCommands()) {
+        error = std::string("SDL_SubmitGPUCommandBuffer(rescale): ") + SDL_GetError();
+        return false;
+    }
+    return true;
 }
 
 void GsTargetCache::recomputePages(GsSurface &surface) {
@@ -200,10 +252,14 @@ bool GsTargetCache::createTexture(GsSurface &surface, std::string &error) {
         error = "SDL GPU device is not available";
         return false;
     }
-    if (surface.texture)
-        SDL_ReleaseGPUTexture(m_device.handle(), surface.texture);
-    surface.texture = nullptr;
+    destroySurface(surface);
+    if (!makeTexture(surface, error))
+        return false;
+    surface.undefined = true;
+    return true;
+}
 
+bool GsTargetCache::makeTexture(GsSurface &surface, std::string &error) {
     SDL_GPUTextureCreateInfo info{};
     info.type = SDL_GPU_TEXTURETYPE_2D;
     info.width = surface.scale.size(surface.width);
@@ -226,7 +282,6 @@ bool GsTargetCache::createTexture(GsSurface &surface, std::string &error) {
         error = std::string("SDL_CreateGPUTexture(render target): ") + SDL_GetError();
         return false;
     }
-    surface.undefined = true;
     return true;
 }
 

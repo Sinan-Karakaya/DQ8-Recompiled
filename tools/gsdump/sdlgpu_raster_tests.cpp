@@ -2243,6 +2243,89 @@ bool targetRowCase(Harness &harness) {
     return true;
 }
 
+// With the 3D reduced, the 2D drawn over it still gets every pixel, and so does
+// the copy that is displayed.
+bool sharp2dCase(Harness &harness) {
+    constexpr uint32_t kShownPage = kFramePage + 32u;
+    constexpr uint32_t kTexturePage = 200u;
+    constexpr uint32_t kSize = 16u;
+    harness.gpu->setResolutionPercent(50u);
+    harness.begin();
+    for (std::vector<uint8_t> *memory : {&harness.gpuVram, &harness.cpuVram}) {
+        dq8::gfx::GsVram writer;
+        writer.attach(memory->data(), kVramBytes);
+        for (uint32_t y = 0u; y < kSize; ++y)
+            for (uint32_t x = 0u; x < kSize; ++x)
+                writer.write(GS_PSM_CT32, kTexturePage << 5u, 1u, x, y,
+                             (x ^ y) & 1u ? rgba(250u, 240u, 230u, 0x80u) : rgba(5u, 6u, 7u, 0x80u));
+    }
+    auto body = baseState();
+    body.context.test = kDepthGEqual;
+    auto letter = baseState();
+    letter.prim.tme = true;
+    letter.prim.fst = true;
+    letter.context.tex0.tbp0 = kTexturePage << 5u;
+    letter.context.tex0.tbw = 1u;
+    letter.context.tex0.psm = GS_PSM_CT32;
+    letter.context.tex0.tw = letter.context.tex0.th = 4u;
+    letter.context.tex0.tcc = 1u;
+    letter.context.tex0.tfx = 1u;
+    auto copy = samplingState(kFramePage);
+    copy.linearFilter = false;
+    copy.context.frame.fbp = kShownPage;
+    copy.context.tex0.tfx = 1u;
+    const auto textured = [](const GSDrawState &state, float x, float y, float width, float height) {
+        auto batch = spriteBatch(state, x, y, x + width, y + height, rgba(0x80u, 0x80u, 0x80u, 0x80u));
+        batch.vertices[1].u = uint16_t(width * 16.0f);
+        batch.vertices[1].v = uint16_t(height * 16.0f);
+        return batch;
+    };
+    GSPresentationRequest request{};
+    request.pmode = 1u;
+    request.dispfb1 = kShownPage | (uint64_t(kFrameWidthBlocks) << 9u);
+    request.display1 = (uint64_t(kSurfaceWidth - 1u) << 32u) | (uint64_t(kSurfaceHeight - 1u) << 44u);
+
+    // The first frames teach it where the 2D starts; the last has none.
+    constexpr uint32_t kFrames = 6u;
+    for (uint32_t frame = 0u; frame < kFrames; ++frame) {
+        const bool text = frame < kFrames - 2u;
+        harness.submit(spriteBatch(baseState(), 0.0f, 0.0f, 128.0f, 64.0f, rgba(10u, 20u, 30u, 0x80u), 0u));
+        harness.submit(triangleBatch(body, 0.0f, 0.0f, 128.0f, 0.0f, 0.0f, 64.0f, rgba(90u, 60u, 200u, 0x80u)));
+        if (text)
+            for (uint32_t i = 0u; i < 4u; ++i)
+                harness.submit(textured(letter, 9.0f + 25.0f * i, 7.0f + 11.0f * i, 16.0f, 16.0f));
+        harness.submit(textured(copy, 0.0f, 0.0f, 128.0f, 64.0f));
+        const PresentationFrame shown = harness.gpu->Present(request);
+        if (reportBackendError(harness, "sharp 2D"))
+            return false;
+        if (frame == kFrames - 1u && shown.width != kSurfaceWidth / 2u) {
+            std::fprintf(stderr, "FAIL: sharp 2D: without any the picture is %u wide\n", shown.width);
+            return false;
+        }
+        if (frame != kFrames - 3u)
+            continue;
+        if (shown.width != kSurfaceWidth) {
+            std::fprintf(stderr, "FAIL: sharp 2D: shown at a width of %u\n", shown.width);
+            return false;
+        }
+        harness.finish();
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            for (uint32_t y = 7u + 11u * i; y < 23u + 11u * i; ++y) {
+                for (uint32_t x = 9u + 25u * i; x < 25u + 25u * i; ++x) {
+                    const uint32_t got = harness.reader.read(GS_PSM_CT32, kShownPage << 5u, kFrameWidthBlocks, x, y);
+                    const uint32_t want = harness.cpuReader.read(GS_PSM_CT32, kShownPage << 5u, kFrameWidthBlocks, x, y);
+                    if (got != want) {
+                        std::fprintf(stderr, "FAIL: sharp 2D: (%u,%u) got %08x want %08x\n", x, y, got, want);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionPercent(100u);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2303,6 +2386,7 @@ int main(int argc, char **argv) {
         {"blurLayersCase", [&] { return blurLayersCase(harness); }},
         {"layerCopiesCase", [&] { return layerCopiesCase(harness); }},
         {"targetRowCase", [&] { return targetRowCase(harness); }},
+        {"sharp2dCase", [&] { return sharp2dCase(harness); }},
     };
     int failed = 0;
     for (const auto &[name, run] : cases) {

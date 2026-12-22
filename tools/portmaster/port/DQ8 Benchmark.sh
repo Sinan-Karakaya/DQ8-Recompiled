@@ -169,13 +169,13 @@ SUMMARY=""
 # (PS2X_IOP_QUERY_RPC empty), "nodraw" to draw nothing at all, which
 # measures how fast the game logic alone can go, "geo" to run VIF1, VU1 and
 # the GIF on a thread of their own (PS2X_GEOMETRY_THREAD), "scale=N" for the GPU renderer's
-# resolution (0.75, 0.5). The same entry can be listed
+# resolution (0.75, 0.5), "shadows=simple" or "shadows=off". The same entry can be listed
 # more than once to repeat a run; each gets its own folder.
 RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""; SCALE=""; STATE=""; SAVE=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""; SCALE=""; STATE=""; SAVE=""; SHADOWS=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -194,6 +194,7 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       nodraw) NODRAW=1 ;;
       geo) GEO=1 ;;
       scale=*) SCALE="${OPT#scale=}" ;;
+      shadows=*) SHADOWS="${OPT#shadows=}" ;;
       *) SKIP="$OPT" ;;
     esac
   done
@@ -201,9 +202,9 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   # Without an adventure log only the boot is left to choose.
   if [ "$PLACE" = boot ] || [ "$SCENE" = prologue ]; then RUNSCENE="${PLACE:-$SCENE}"; fi
   [ -n "$STATE" ] && RUNSCENE="state $STATE${SAVE:+ and save}"
-  LABEL="$RUNSCENE, ${GPU:+GPU renderer${SCALE:+ at $SCALE}, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${GEO:+, geometry thread}${NODRAW:+, nothing drawn}"
+  LABEL="$RUNSCENE, ${GPU:+GPU renderer${SCALE:+ at $SCALE}, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${GEO:+, geometry thread}${SHADOWS:+, shadows $SHADOWS}${NODRAW:+, nothing drawn}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${PLACE:+-$PLACE}${STATE:+-state-$STATE${SAVE:+-save}}${GPU:+-gpu}${SCALE:+-scale$SCALE}${GEO:+-geo}${NODRAW:+-nodraw}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${PLACE:+-$PLACE}${STATE:+-state-$STATE${SAVE:+-save}}${GPU:+-gpu}${SCALE:+-scale$SCALE}${GEO:+-geo}${SHADOWS:+-shadows-$SHADOWS}${NODRAW:+-nodraw}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
@@ -213,6 +214,7 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   if [ -n "$AUDIO" ]; then export PS2X_AUDIO_DUMP="$RUN/audio.raw"; else unset PS2X_AUDIO_DUMP; fi
   if [ -n "$NOCACHE" ]; then export PS2X_IOP_QUERY_RPC=""; else unset PS2X_IOP_QUERY_RPC; fi
   if [ -n "$GEO" ]; then export PS2X_GEOMETRY_THREAD=1; else unset PS2X_GEOMETRY_THREAD; fi
+  if [ -n "$SHADOWS" ]; then export DQ8_SHADOWS="$SHADOWS"; else unset DQ8_SHADOWS; fi
   export DQ8_SKIP_MOVIES=1
   unset DQ8_PERF_STAGES
   STATEARG=""

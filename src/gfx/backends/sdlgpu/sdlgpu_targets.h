@@ -87,6 +87,10 @@ struct GsSurface {
     GsScale scale;
 
     SDL_GPUTexture *texture = nullptr;
+    // What it was held in at another scale, kept for the way back.
+    SDL_GPUTexture *otherTexture = nullptr;
+    GsScale otherScale;
+    bool otherUndefined = true;
 
     // Bounds of GPU writes; only ownedPages within these bounds may resolve.
     GsRegion gpuDirty;
@@ -142,6 +146,12 @@ public:
     GsTargetCache &operator=(const GsTargetCache &) = delete;
 
     void setScale(GsScale scale);
+    // Holds one surface at `scale` from now on, whatever new ones get. A colour
+    // surface keeps its picture, resampled, unless the caller sees to that
+    // (fillFromOther). A depth surface goes back to what it last had at that
+    // scale, or starts anew. No queued draw may use the surface.
+    bool rescale(GsSurface &surface, GsScale scale, bool keepPixels, std::string &error);
+    bool fillFromOther(GsSurface &surface, std::string &error);
     GsScale scale() const { return m_scale; }
 
     void reset();
@@ -249,6 +259,7 @@ private:
     bool resolveRegion(GsSurface &surface, GsRegion region, std::string &error);
     void writeResolved(GsSurface &surface, GsRegion region, const uint8_t *pixels);
     bool createTexture(GsSurface &surface, std::string &error);
+    bool makeTexture(GsSurface &surface, std::string &error);
     void destroySurface(GsSurface &surface);
     void recomputePages(GsSurface &surface);
 
