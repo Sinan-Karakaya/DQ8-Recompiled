@@ -41,7 +41,7 @@ Saves go to `ports/dq8/disc/mc0/`. Select + Y (F1 on a keyboard) pauses the game
 | `aspect` | `auto` (the game's own Normal / Wide Screen option), `4:3`, `16:9`, `stretch` |
 | `filter` | `smooth`, `sharp` |
 | `integer_scale` | `1` shows whole multiples of the picture only |
-| `frameskip` | `0` draws every frame; `auto` skips one at a time while the game runs behind; `1` or `2` always skip that many |
+| `frameskip` | `0` draws every frame; `auto` skips every other one while the game cannot keep up; `1` or `2` always skip that many. The game itself keeps its speed |
 | `shadows` | `full`; `simple` leaves their edges hard; `off` is the fastest |
 | `gs_threads` | `1` to `3` drawing threads (at the next start) |
 | `geometry_thread` | `1` runs the 3D geometry on its own core (at the next start; experimental) |

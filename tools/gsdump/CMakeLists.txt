@@ -49,6 +49,7 @@ add_executable(dq8-gsreplay
     # ps2xRuntime, compiled directly: the point of the harness is that our
     # frontend work and upstream's are the *same* code path.
     "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+    "${PS2X_RUNTIME}/src/lib/gs/frame_skip.cpp"
     "${PS2X_RUNTIME}/src/lib/host_options.cpp"
     "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp"
     # ps2_gs_memory.cpp comes in via dq8_gfx_gs, which also compiles it.
@@ -66,6 +67,7 @@ add_executable(dq8-gs-trace-replay backend_trace_replay.cpp guest_stubs.cpp
     "${PS2X_RUNTIME}/src/lib/gs/gs_threaded_backend.cpp"
     "${DQ8_ROOT}/src/gfx/gsdump/gs_frame_image.cpp"
     "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+    "${PS2X_RUNTIME}/src/lib/gs/frame_skip.cpp"
     "${PS2X_RUNTIME}/src/lib/host_options.cpp"
     "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp")
 target_include_directories(dq8-gs-trace-replay PRIVATE
@@ -76,6 +78,7 @@ target_link_libraries(dq8-gs-trace-replay PRIVATE dq8_gfx_gs)
 add_executable(dq8-gif-segment-tests gif_segment_tests.cpp
     guest_stubs.cpp
     "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+    "${PS2X_RUNTIME}/src/lib/gs/frame_skip.cpp"
     "${PS2X_RUNTIME}/src/lib/host_options.cpp"
     "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp")
 target_include_directories(dq8-gif-segment-tests PRIVATE "${PS2X_RUNTIME}/include")
@@ -118,6 +121,7 @@ endif()
 # Keep the runtime's existing warning policy when compiling its sources here.
 set_source_files_properties(
     "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+    "${PS2X_RUNTIME}/src/lib/gs/frame_skip.cpp"
     "${PS2X_RUNTIME}/src/lib/host_options.cpp"
     "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp"
     PROPERTIES COMPILE_OPTIONS "-w")
@@ -134,6 +138,7 @@ add_executable(dq8-gs-threaded-tests gs_threaded_tests.cpp
     guest_stubs.cpp
     "${PS2X_RUNTIME}/src/lib/gs/gs_threaded_backend.cpp"
     "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+    "${PS2X_RUNTIME}/src/lib/gs/frame_skip.cpp"
     "${PS2X_RUNTIME}/src/lib/host_options.cpp"
     "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp")
 target_include_directories(dq8-gs-threaded-tests PRIVATE "${PS2X_RUNTIME}/include")
@@ -167,6 +172,7 @@ if(TARGET dq8_gfx_sdlgpu)
         # The frontend defines the GIF packet timing counters the backend
         # reports; it is not otherwise used by these tests.
         "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+        "${PS2X_RUNTIME}/src/lib/gs/frame_skip.cpp"
         "${PS2X_RUNTIME}/src/lib/host_options.cpp"
     )
     target_include_directories(dq8-sdlgpu-raster-tests SYSTEM PRIVATE
@@ -203,6 +209,7 @@ if(TARGET dq8_ui)
         guest_stubs.cpp
         "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp"
         "${PS2X_RUNTIME}/src/lib/gs/gs_frontend.cpp"
+        "${PS2X_RUNTIME}/src/lib/gs/frame_skip.cpp"
         "${PS2X_RUNTIME}/src/lib/host_options.cpp"
     )
     target_include_directories(dq8-ui-preview SYSTEM PRIVATE
