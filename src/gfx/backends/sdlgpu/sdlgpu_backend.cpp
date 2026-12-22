@@ -26,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 // Debug accounting published by ps2xRuntime's GIF frontend (gs_frontend.cpp).
@@ -625,6 +626,32 @@ struct SdlGpuBackend::Impl {
     std::chrono::steady_clock::time_point titleSampleStart{};
 
     GsScale scale;
+
+    // Below the GS's resolution only the 3D is worth sparing: text and menus
+    // lose too much. DQ8 draws its picture into one buffer, 3D first and then
+    // the 2D, and copies it to the one displayed. So the picture goes back to
+    // full size where the 2D starts, and the copy takes the size of the
+    // picture. Where that is, the frame before tells: after its last draw with
+    // a depth test. A frame that turns out different only shows its text as
+    // blurred as its 3D once. DQ8_GFX_SHARP_2D=0 leaves everything reduced.
+    struct PictureFrame {
+        bool had3d = false;
+        uint32_t starts = 0u; // runs of 2D pieces that came after 3D
+        uint32_t pieces = 0u; // in the last one
+    };
+    bool sharp2d = [] {
+        const char *value = std::getenv("DQ8_GFX_SHARP_2D");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    bool displayKnown = false, pictureKnown = false;
+    uint32_t displayBase = 0u, pictureBase = 0u;
+    PictureFrame frameBefore, frameNow;
+    bool pictureShown = false; // copied to the display: the next draw starts a frame
+    bool after3d = false;
+    // Its reduced texture has yet to take over the picture, unless the draw
+    // about to be queued wipes it.
+    GsSurface *unfilled = nullptr;
+
     SdlGpuStats stats{};
     std::string lastError;
 
@@ -1330,6 +1357,75 @@ struct SdlGpuBackend::Impl {
         return recordSnapshot(surface, reads, padding, error);
     }
 
+    bool rescale(GsSurface &surface, GsScale wanted, bool wiped = false) {
+        std::string error;
+        if (!flushDraws())
+            return false;
+        const bool late = wiped && surface.cpuPatches.empty() && surface.needsUpload.empty() && !surface.undefined;
+        if (!targets->rescale(surface, wanted, !late, error))
+            return setError(std::move(error));
+        if (late)
+            unfilled = &surface;
+        return true;
+    }
+
+    // Before each draw while the 3D is reduced: gives the picture the size this
+    // draw should find.
+    void followPicture(const GSPrimitiveBatch &batch) {
+        const GSContext &context = batch.state.context;
+        const uint32_t base = context.frame.fbp << 5u;
+        const bool fromTarget = batch.state.prim.tme && !gsIsIndexedPsm(context.tex0.psm);
+        if (displayKnown && base == displayBase) {
+            GsSurface *const picture = fromTarget
+                ? targets->sampleCandidate(context.tex0.tbp0, context.tex0.psm, context.tex0.tbw) : nullptr;
+            if (!picture || picture->base == base)
+                return;
+            if (!pictureShown) {
+                frameBefore = frameNow;
+                frameNow = {};
+                pictureShown = true;
+                after3d = false;
+            }
+            pictureKnown = true;
+            pictureBase = picture->base;
+            GsSurface *const display = targets->findColorSurface(base, context.frame.psm);
+            if (display && display->scale != picture->scale)
+                rescale(*display, picture->scale);
+            return;
+        }
+        if (!pictureKnown || base != pictureBase)
+            return;
+        GsSurface *const picture = targets->findColorSurface(base, context.frame.psm);
+        if (!picture)
+            return;
+        if (pictureShown) {
+            pictureShown = false;
+            if (frameBefore.had3d && picture->scale != scale)
+                rescale(*picture, scale, true);
+        }
+        const GsTestState test = gsDecodeTest(context.test);
+        if (gsIsDepthPsm(context.zbuf.psm) && test.depthTestEnabled && test.depthTest > kDepthAlways) {
+            frameNow.had3d = after3d = true;
+            frameNow.pieces = 0u;
+            if (picture->scale != scale)
+                rescale(*picture, scale);
+            return;
+        }
+        // A piece of 2D: a sprite with a texture of its own, not a copy of
+        // something drawn.
+        if (!batch.state.prim.tme || batch.state.prim.type != GS_PRIM_SPRITE ||
+            (fromTarget && targets->sampleCandidate(context.tex0.tbp0, context.tex0.psm, context.tex0.tbw)))
+            return;
+        if (after3d) {
+            ++frameNow.starts;
+            after3d = false;
+        }
+        ++frameNow.pieces;
+        // The forest ends in a lone 6x6 sprite without any text.
+        if (picture->scale == scale && frameNow.starts >= frameBefore.starts && frameBefore.pieces > 2u)
+            rescale(*picture, GsScale{});
+    }
+
     void submit(const GSPrimitiveBatch &batch) {
         ++stats.primitivesSubmitted;
         noteTransferInterrupted();
@@ -1344,7 +1440,10 @@ struct SdlGpuBackend::Impl {
         if (!gsIsColorFramePsm(context.frame.psm))
             return;
 
-        const GsRegion written = drawnPixels(batch, targets->scale());
+        if (sharp2d && scale.reduced())
+            followPicture(batch);
+        const GsSurface *const existing = targets->findColorSurface(context.frame.fbp << 5u, context.frame.psm);
+        const GsRegion written = drawnPixels(batch, existing ? existing->scale : targets->scale());
         if (written.empty())
             return;
 
@@ -1388,6 +1487,18 @@ struct SdlGpuBackend::Impl {
             if (!depth) {
                 setError(std::move(error));
                 return;
+            }
+            if (depth->scale != color->scale) {
+                // Only the 2D over a full-size picture gets here, and it passes
+                // every test. What it would store is of use to nobody, but it
+                // may be wiping the depth for 3D still to come.
+                if (test.depthTest == kDepthAlways) {
+                    if (!frameNow.had3d)
+                        depth->undefined = true;
+                    depth = nullptr;
+                } else if (!rescale(*depth, color->scale)) {
+                    return;
+                }
             }
         }
 
@@ -2352,10 +2463,17 @@ struct SdlGpuBackend::Impl {
         batches.resize(out);
     }
 
+    // The picture gets its pixels back after all.
+    bool fillPicture() {
+        GsSurface *const surface = std::exchange(unfilled, nullptr);
+        std::string error;
+        return !surface || targets->fillFromOther(*surface, error) || setError(std::move(error));
+    }
+
     bool flushDraws() {
         if (batches.empty()) {
             vertices.clear();
-            return true;
+            return fillPicture();
         }
         if (!device.valid())
             return setError("SDL GPU device is not available");
@@ -2380,6 +2498,11 @@ struct SdlGpuBackend::Impl {
         gatherCounts();
         gatherBlurs();
         planPasses();
+        // The queue was empty when the picture lost its pixels.
+        if (unfilled && passes.front().color == unfilled && wipedFirst(passes.front()).contains(unfilled->wholeRegion()))
+            unfilled = nullptr;
+        if (!fillPicture())
+            return false;
         if (!gatherLayers())
             return false;
         uint32_t firstVertexByte = 0u;
@@ -3370,6 +3493,7 @@ struct SdlGpuBackend::Impl {
         std::vector<uint8_t> crt1;
         std::vector<uint8_t> crt2;
         PresentationFrame frame{};
+        GsScale scale; // of the frame
     };
 
     bool acquireGpuComposition(const GSPresentationRequest &request, const GsPmodeState &pmode,
@@ -3476,7 +3600,11 @@ struct SdlGpuBackend::Impl {
         if (circuit1.valid && circuit2.valid)
             ++stats.secondaryDisplayCircuits;
 
-        const GsScale factor = scale;
+        const GsDisplaySetup &shown = circuit1.valid ? circuit1 : circuit2;
+        displayKnown = true;
+        displayBase = shown.fbp << 5u;
+        const GsSurface *const shownSurface = targets->findColorSurface(displayBase, shown.psm);
+        const GsScale factor = stage.scale = shownSurface ? shownSurface->scale : scale;
         frame.mode = GSPresentationMode::HostPixels;
 
         if (circuit1.valid && circuit2.valid &&
@@ -3636,7 +3764,7 @@ struct SdlGpuBackend::Impl {
             const GsPmodeState &pmode = stage.pmode;
             const GsDisplaySetup &circuit1 = stage.circuit1;
             const GsDisplaySetup &circuit2 = stage.circuit2;
-            const GsScale factor = scale;
+            const GsScale factor = stage.scale;
 
             // Background, then circuit 2, then circuit 1 blended over the top.
             const uint8_t background[3] = {static_cast<uint8_t>(stage.bgcolor),
@@ -3815,6 +3943,7 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
         m_impl->textures = std::make_unique<GsTextureCache>(m_impl->device, m_impl->vram,
                                                             *m_impl->targets);
     m_impl->targets->setScale(m_impl->scale);
+    m_impl->unfilled = nullptr;
     m_impl->targets->reset();
     m_impl->textures->reset();
 }
@@ -3831,6 +3960,7 @@ void SdlGpuBackend::Reset() {
         m_impl->transfer->reset();
     if (m_impl->textures)
         m_impl->textures->reset();
+    m_impl->unfilled = nullptr;
     if (m_impl->targets)
         m_impl->targets->reset();
 }

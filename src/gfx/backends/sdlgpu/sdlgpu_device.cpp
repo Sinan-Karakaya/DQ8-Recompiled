@@ -556,7 +556,8 @@ void SdlGpuDevice::prepareKnownPipelines(GsScale scale) {
         // one would only make the start longer.
         const auto otherScale = [&](uint32_t shift) {
             const uint32_t code = (value[0] >> shift) & 15u;
-            return code != 0u && code != scale.shaderCode();
+            // A reduced picture has its 2D drawn at the GS's own size.
+            return code != 0u && code != scale.shaderCode() && !(scale.reduced() && code == 1u);
         };
         if (otherScale(GsShaderVariant::kSourceScaleShift) || otherScale(GsShaderVariant::kTargetScaleShift))
             continue;

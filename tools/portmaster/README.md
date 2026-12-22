@@ -46,7 +46,7 @@ Saves go to `ports/dq8/disc/mc0/`. Select + Y (F1 on a keyboard) pauses the game
 | `gs_threads` | `1` to `3` drawing threads (at the next start) |
 | `geometry_thread` | `1` runs the 3D geometry on its own core (at the next start; experimental) |
 | `renderer` | `cpu`; `gpu` starts `dq8-gpu` instead, when it is there (at the next start; experimental) |
-| `gpu_scale` | resolution of the GPU renderer in percent: `100`, `75`, `50` (at the next start) |
+| `gpu_scale` | resolution of the GPU renderer in percent: `100`, `75`, `50` (at the next start). Text and menus drawn over the 3D keep all their pixels |
 
 `dq8-gpu` is the same program built with the SDL GPU renderer
 (`DQ8_GFX_ENABLE_SDLGPU=ON` and SDL3), stripped and copied next to `dq8`. Its
