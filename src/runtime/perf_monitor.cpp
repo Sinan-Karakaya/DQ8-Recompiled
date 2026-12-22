@@ -6,6 +6,7 @@
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_frame_stats.h"
 #include "runtime/ps2_geometry_stats.h"
+#include "runtime/ps2_save_state.h"
 
 #include <algorithm>
 #include <atomic>
@@ -641,6 +642,7 @@ void beginMeasurementLocked(Clock::time_point now, uint64_t vsync)
         logLine("[perf] %s: writing reports and exiting", why);
         finishLocked();
     }
+    ps2x::save::finish(); // a state may still be on its way to the disk
     std::fflush(nullptr);
     _exit(0);
 }
