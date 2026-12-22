@@ -81,6 +81,9 @@ struct SdlGpuStats {
     uint64_t texelsExpanded = 0u;
     uint64_t texturePartialUpdates = 0u;
     uint64_t texelsUpdated = 0u;
+    // Changed textures found on the GPU already, and texels sent to it.
+    uint64_t textureContentHits = 0u;
+    uint64_t texelsUploaded = 0u;
     uint64_t texturesFromRenderTargets = 0u;
     // Textured draws that bound a live render target instead of rebuilding a
     // native-resolution copy of it.

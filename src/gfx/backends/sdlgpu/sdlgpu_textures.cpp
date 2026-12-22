@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace dq8::gfx {
 
@@ -18,6 +19,12 @@ namespace {
 // A GS scene addresses far fewer distinct textures than this; the cap exists
 // so a pathological stream cannot exhaust GPU memory.
 constexpr size_t kMaxEntries = 2048u;
+
+// Shared contents no address shows are kept this many frames, and this many
+// bytes of them, for the address that shows them next.
+constexpr uint64_t kIdleFrames = 300u;
+constexpr uint64_t kMaxIdleBytes = 64u << 20u;
+constexpr size_t kMaxSeenContents = 8192u;
 
 uint32_t rgba5551To8888(uint32_t value) {
     const uint32_t r = (value & 0x1fu) << 3u;
@@ -161,19 +168,24 @@ uint64_t hashStep(uint64_t hash, uint64_t value) {
     return hash;
 }
 
-// The same FNV-1a over a byte string, one machine word at a time. The
-// per-pixel hashStep it replaces cost eight multiply-xor rounds per texel,
-// which at 512x448 was a third of what expansion cost.
+// 64x64 to 128 bit multiply folded in half: every input bit reaches every
+// output bit, which a shared texture's name needs.
+uint64_t foldMultiply(uint64_t a, uint64_t b) {
+    const unsigned __int128 product = static_cast<unsigned __int128>(a) * b;
+    return static_cast<uint64_t>(product) ^ static_cast<uint64_t>(product >> 64u);
+}
+
 uint64_t hashBytes(uint64_t hash, const uint8_t *data, size_t size) {
+    constexpr uint64_t kA = 0xa0761d6478bd642full, kB = 0xe7037ed1a0b428dbull;
     size_t i = 0;
-    for (; i + 8u <= size; i += 8u) {
-        uint64_t word;
-        std::memcpy(&word, data + i, sizeof(word));
-        hash = (hash ^ word) * 1099511628211ull;
+    for (; i + 16u <= size; i += 16u) {
+        uint64_t words[2];
+        std::memcpy(words, data + i, sizeof(words));
+        hash = foldMultiply(words[0] ^ kA, words[1] ^ hash);
     }
-    for (; i < size; ++i)
-        hash = (hash ^ data[i]) * 1099511628211ull;
-    return hash;
+    uint64_t tail[2] = {};
+    std::memcpy(tail, data + i, size - i);
+    return foldMultiply(foldMultiply(tail[0] ^ kA, tail[1] ^ hash) ^ kB, size ^ kB);
 }
 
 } // namespace
@@ -195,6 +207,10 @@ size_t GsTextureKeyHash::operator()(const GsTextureKey &key) const {
     return static_cast<size_t>(hash);
 }
 
+size_t GsTextureContentKeyHash::operator()(const GsTextureContentKey &key) const {
+    return static_cast<size_t>(foldMultiply(key.identity.texels ^ key.texa, key.identity.clut ^ kHashSeed));
+}
+
 GsTextureCache::GsTextureCache(SdlGpuDevice &device, GsVram &vram, GsTargetCache &targets)
     : m_device(device), m_vram(vram), m_targets(targets) {}
 
@@ -206,11 +222,48 @@ void GsTextureCache::reset() {
     if (m_device.valid()) {
         for (auto &[key, entry] : m_entries) {
             (void)key;
-            if (entry.texture)
-                SDL_ReleaseGPUTexture(m_device.handle(), entry.texture);
+            if (entry.own)
+                SDL_ReleaseGPUTexture(m_device.handle(), entry.own);
+        }
+        for (auto &[key, content] : m_contents) {
+            (void)key;
+            SDL_ReleaseGPUTexture(m_device.handle(), content.texture);
         }
     }
     m_entries.clear();
+    m_contents.clear();
+}
+
+void GsTextureCache::endFrame() {
+    ++m_frame;
+    if (m_frame % 32u != 0u)
+        return;
+    const auto stale = [&](uint64_t frame) { return frame + kIdleFrames < m_frame; };
+    for (auto &[key, entry] : m_entries) {
+        (void)key;
+        if (entry.own && entry.content && stale(entry.ownFrame)) {
+            SDL_ReleaseGPUTexture(m_device.handle(), entry.own);
+            entry.own = nullptr;
+            entry.renderable = false;
+        }
+    }
+    uint64_t idleBytes = 0u;
+    std::vector<std::pair<uint64_t, GsTextureContentKey>> idle;
+    for (const auto &[key, content] : m_contents) {
+        if (content.users != 0u)
+            continue;
+        idleBytes += content.bytes;
+        idle.emplace_back(content.usedFrame, key);
+    }
+    std::sort(idle.begin(), idle.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    for (const auto &[frame, key] : idle) {
+        if (!stale(frame) && idleBytes <= kMaxIdleBytes)
+            break;
+        const auto found = m_contents.find(key);
+        idleBytes -= found->second.bytes;
+        SDL_ReleaseGPUTexture(m_device.handle(), found->second.texture);
+        m_contents.erase(found);
+    }
 }
 
 void GsTextureCache::invalidate(const GsPageSet &pages, InvalidationSource source, uint32_t lanes) {
@@ -285,60 +338,64 @@ GsTextureKey GsTextureCache::keyFor(const GSDrawState &state) {
     return key;
 }
 
-bool GsTextureCache::changeAffectsQueue(const GSDrawState &state, uint64_t queue) const {
-    const auto found = m_entries.find(keyFor(state));
-    return found != m_entries.end() && found->second.usedQueue == queue &&
-           (found->second.dirtyPages.any() || !found->second.dirty.empty() || found->second.clutDirty);
+bool GsTextureCache::changeAffectsQueue(const GSDrawState &state, uint64_t queue, std::string &error) {
+    const GsTextureKey key = keyFor(state);
+    const auto found = m_entries.find(key);
+    if (found == m_entries.end() || found->second.ownQueue != queue)
+        return false;
+    // Another shared texture in its place leaves the one the queue holds alone.
+    bool settled = false;
+    return !findDirty(key, found->second, error) || !share(key, found->second, settled, error) || !settled;
+}
+
+// Turns the pages written since the last use into the texels to refresh.
+bool GsTextureCache::findDirty(const GsTextureKey &key, Entry &entry, std::string &error) {
+    if (entry.dirtyPages.any()) {
+        entry.dirty.merge(regionForPages(key, entry.dirtyPages));
+        entry.dirtyPages.reset();
+    }
+    if (entry.clutDirty) {
+        if (!resolveSource(key, {}, error))
+            return false;
+        refreshClut(key, entry);
+    }
+    return true;
 }
 
 SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, uint64_t queue, std::string &error) {
     const GsTextureKey key = keyFor(state);
 
     ++m_stats.lookups;
-    if (auto found = m_entries.find(key); found != m_entries.end()) {
+    auto found = m_entries.find(key);
+    if (found != m_entries.end()) {
         ++m_stats.hits;
-        if (found->second.dirtyPages.any()) {
-            found->second.dirty.merge(regionForPages(key, found->second.dirtyPages));
-            found->second.dirtyPages.reset();
-        }
-        if (found->second.clutDirty) {
-            if (!resolveSource(key, {}, error)) return nullptr;
-            refreshClut(key, found->second);
-        }
-        if (!found->second.dirty.empty() && !update(key, found->second, error))
+        if (!findDirty(key, found->second, error) || !update(key, found->second, error))
             return nullptr;
-        found->second.usedSerial = m_device.serial();
-        found->second.usedQueue = queue;
-        return found->second.texture;
+    } else {
+        if (m_entries.size() >= kMaxEntries) {
+            reset();
+            ++m_stats.evictions;
+        }
+        Entry entry{};
+        if (!build(key, entry, error))
+            return nullptr;
+        markTexelPages(key, entry.texelPages);
+        markClutPages(key, entry.clutPages);
+        found = m_entries.emplace(key, std::move(entry)).first;
     }
 
-    if (m_entries.size() >= kMaxEntries) {
-        reset();
-        ++m_stats.evictions;
+    Entry &entry = found->second;
+    if (entry.content) {
+        entry.content->usedFrame = m_frame;
+        return entry.content->texture;
     }
-
-    Entry entry{};
-    if (!build(key, entry, error))
-        return nullptr;
-    markSourcePages(key, entry.pages);
-    markTexelPages(key, entry.texelPages);
-    markClutPages(key, entry.clutPages);
-    entry.usedSerial = m_device.serial();
-    entry.usedQueue = queue;
-    SDL_GPUTexture *texture = entry.texture;
-    m_entries.emplace(key, std::move(entry));
-    return texture;
+    entry.ownFrame = m_frame;
+    entry.ownSerial = m_device.serial();
+    entry.ownQueue = queue;
+    return entry.own;
 }
 
-// Expands one texel rectangle into m_staging as tightly packed RGBA8 rows of
-// region.width() pixels, and returns the hash of the raw texels it read.
-//
-// Three fast paths carry everything DQ8 draws during boot: CT32/Z32 store
-// straight into staging (the raw word is the RGBA byte sequence), P8 resolves
-// the palette once and indexes it per texel, and the P8H/P4H* family reads
-// its row through the CT32 layout and shifts the index out of each word. The
-// per-pixel path below remains for every other PSM; it is correct for all of
-// them and none of them is hot on this game.
+// The palette as final RGBA, looked up once per texel.
 void GsTextureCache::buildPalette(const GsTextureKey &key) {
     const TexaState texa = unpackTexa(key.texa);
     const uint32_t clutWidth = std::max<uint32_t>(key.texclut & 0xffu, 1u);
@@ -366,136 +423,82 @@ void GsTextureCache::buildPalette(const GsTextureKey &key) {
     }
 }
 
-uint64_t GsTextureCache::expand(const GsTextureKey &key, const GsRegion &region) {
-    const TexaState texa = unpackTexa(key.texa);
-    const uint32_t clutWidth = std::max<uint32_t>(key.texclut & 0xffu, 1u);
-    const uint32_t clutOriginU = (key.texclut >> 8u) & 0xffu;
-    const uint32_t clutOriginV = (key.texclut >> 16u) & 0xffffu;
-    const bool indexed = gsIsIndexedPsm(key.psm);
-    const uint32_t regionWidth = region.width();
-    const uint32_t regionHeight = region.height();
+// Reads the raw texels of one rectangle into m_raw, tightly packed: a byte per
+// texel for indices, else a word. Returns their hash, which is the texture's
+// identity when the rectangle is all of it.
+//
+// CT32/Z32, T8 and the indices inside a 32-bit layout (T8H, T4HL, T4HH) are
+// read a row at a time; they carry nearly everything DQ8 draws.
+uint64_t GsTextureCache::readTexels(const GsTextureKey &key, const GsRegion &region) {
+    const uint32_t width = region.width();
     const uint32_t psm = key.psm & 0x3fu;
-
-    m_staging.resize(static_cast<size_t>(regionWidth) * regionHeight * 4u);
-    uint64_t texelHash =
-        hashStep(hashStep(hashStep(kHashSeed, key.width), key.height), key.psm);
-
-    // The palette resolved to final RGBA once per expand, so the texel loop is
-    // a load and a store. A per-pixel swizzled palette read here was the
-    // single most expensive thing in the old loop.
-    if (indexed)
-        buildPalette(key);
-
-    const bool rowIsWords = psm == GS_PSM_CT32 || psm == GS_PSM_Z32 ||
-                            psm == GS_PSM_T8H || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH;
-    m_rawRow.resize(static_cast<size_t>(regionWidth) * (rowIsWords ? 4u : 1u));
-    m_idxRow.resize(regionWidth);
-
+    const bool indexed = gsIsIndexedPsm(key.psm);
+    m_raw.resize(static_cast<size_t>(width) * region.height() * (indexed ? 1u : 4u));
+    uint8_t *row = m_raw.data();
     for (uint32_t y = region.y0; y < region.y1; ++y) {
-        uint8_t *row =
-            m_staging.data() + static_cast<size_t>(y - region.y0) * regionWidth * 4u;
         switch (psm) {
         case GS_PSM_CT32:
-        case GS_PSM_Z32: {
-            // The raw word is the RGBA byte sequence; TEXA does not apply.
-            const auto readRow = psm == GS_PSM_Z32 ? GSMem::ReadRowZ32 : GSMem::ReadRowCT32;
-            readRow(m_vram.data(), key.tbp0, key.tbw, region.x0, y, regionWidth, row);
-            texelHash = hashBytes(texelHash, row, static_cast<size_t>(regionWidth) * 4u);
-            continue;
-        }
-        case GS_PSM_T8: {
-            uint8_t *raw = m_rawRow.data();
-            GSMem::ReadRowP8(m_vram.data(), key.tbp0, key.tbw, region.x0, y,
-                             regionWidth, raw);
-            texelHash = hashBytes(texelHash, raw, regionWidth);
-            for (uint32_t x = 0u; x < regionWidth; ++x)
-                std::memcpy(row + static_cast<size_t>(x) * 4u, &m_clutRgba[raw[x]], 4u);
-            continue;
-        }
+            GSMem::ReadRowCT32(m_vram.data(), key.tbp0, key.tbw, region.x0, y, width, row);
+            break;
+        case GS_PSM_Z32:
+            GSMem::ReadRowZ32(m_vram.data(), key.tbp0, key.tbw, region.x0, y, width, row);
+            break;
+        case GS_PSM_T8:
+            GSMem::ReadRowP8(m_vram.data(), key.tbp0, key.tbw, region.x0, y, width, row);
+            break;
         case GS_PSM_T8H:
         case GS_PSM_T4HL:
         case GS_PSM_T4HH: {
-            // Indices ride in a 32-bit layout: read the row as CT32 words and
-            // shift each index out. All the index bits are inside the pixel's
-            // own word, so the +3-byte read offset the per-pixel path uses is
-            // not needed here.
-            uint32_t *words = reinterpret_cast<uint32_t *>(m_rawRow.data());
-            uint8_t *raw = m_idxRow.data();
-            GSMem::ReadRowCT32(m_vram.data(), key.tbp0, key.tbw, region.x0, y,
-                               regionWidth, reinterpret_cast<uint8_t *>(words));
+            m_words.resize(width);
+            GSMem::ReadRowCT32(m_vram.data(), key.tbp0, key.tbw, region.x0, y, width,
+                               reinterpret_cast<uint8_t *>(m_words.data()));
             const uint32_t shift = psm == GS_PSM_T4HH ? 28u : 24u;
             const uint32_t mask = psm == GS_PSM_T8H ? 0xffu : 0x0fu;
-            for (uint32_t x = 0u; x < regionWidth; ++x)
-                raw[x] = static_cast<uint8_t>((words[x] >> shift) & mask);
-            if (psm == GS_PSM_T8H) {
-                texelHash = hashBytes(texelHash, raw, regionWidth);
-            } else {
-                // Two nibbles per byte, low first, so the packed stream stays
-                // the hash input.
-                const uint32_t pairs = (regionWidth + 1u) / 2u;
-                for (uint32_t p = 0u; p < pairs; ++p)
-                    raw[p] = static_cast<uint8_t>(raw[p * 2u] |
-                                                  ((p * 2u + 1u < regionWidth
-                                                        ? raw[p * 2u + 1u]
-                                                        : 0u)
-                                                   << 4u));
-                texelHash = hashBytes(texelHash, raw, pairs);
-            }
-            for (uint32_t x = 0u; x < regionWidth; ++x) {
-                const uint32_t index = (words[x] >> shift) & mask;
-                std::memcpy(row + static_cast<size_t>(x) * 4u, &m_clutRgba[index], 4u);
-            }
-            continue;
-        }
-        default:
+            for (uint32_t x = 0u; x < width; ++x)
+                row[x] = static_cast<uint8_t>((m_words[x] >> shift) & mask);
             break;
         }
-
-        // Formats with no fast path: one swizzled read and one hash word per
-        // pixel, exactly as before.
-        for (uint32_t x = region.x0; x < region.x1; ++x) {
-            const uint32_t raw = m_vram.read(key.psm, key.tbp0, key.tbw, x, y);
-            texelHash = hashStep(texelHash, raw);
-            uint32_t color = 0u;
-
-            if (indexed) {
-                const uint32_t clutIndex =
-                    resolveClutIndex(raw, key.cpsm, key.csm, key.csa, key.psm);
-                const uint32_t clutX = clutOriginU + (clutIndex & 0x0fu);
-                const uint32_t clutY = clutOriginV + (clutIndex >> 4u);
-                const uint32_t entryValue =
-                    m_vram.read(key.cpsm, key.cbp, clutWidth, clutX, clutY);
-                switch (key.cpsm & 0x3fu) {
-                case GS_PSM_CT16:
-                case GS_PSM_CT16S:
-                    color = applyTexa(texa, key.cpsm, rgba5551To8888(entryValue));
-                    break;
-                default:
-                    color = applyTexa(texa, key.cpsm, entryValue);
-                    break;
-                }
-            } else {
-                switch (psm) {
-                case GS_PSM_CT16:
-                case GS_PSM_CT16S:
-                case GS_PSM_Z16:
-                case GS_PSM_Z16S:
-                    color = applyTexa(texa, GS_PSM_CT16, rgba5551To8888(raw));
-                    break;
-                default:
-                    color = applyTexa(texa, key.psm, raw);
-                    break;
-                }
+        default:
+            for (uint32_t x = 0u; x < width; ++x) {
+                const uint32_t raw = m_vram.read(key.psm, key.tbp0, key.tbw, region.x0 + x, y);
+                if (indexed)
+                    row[x] = static_cast<uint8_t>(raw);
+                else
+                    std::memcpy(row + static_cast<size_t>(x) * 4u, &raw, 4u);
             }
-
-            const size_t offset = static_cast<size_t>(x - region.x0) * 4u;
-            row[offset] = static_cast<uint8_t>(color);
-            row[offset + 1u] = static_cast<uint8_t>(color >> 8u);
-            row[offset + 2u] = static_cast<uint8_t>(color >> 16u);
-            row[offset + 3u] = static_cast<uint8_t>(color >> 24u);
+            break;
         }
+        row += static_cast<size_t>(width) * (indexed ? 1u : 4u);
     }
-    return texelHash;
+    // Dimensions and format go in too: the same bytes read as 64x64 and as
+    // 128x128 are different pictures.
+    const uint64_t shape = hashStep(hashStep(hashStep(kHashSeed, key.width), key.height), key.psm);
+    return hashBytes(shape, m_raw.data(), m_raw.size());
+}
+
+// Expands the texels readTexels left in m_raw to RGBA8 at `out`.
+void GsTextureCache::expand(const GsTextureKey &key, uint8_t *out) {
+    if (gsIsIndexedPsm(key.psm)) {
+        buildPalette(key);
+        for (size_t i = 0u; i < m_raw.size(); ++i)
+            std::memcpy(out + i * 4u, &m_clutRgba[m_raw[i]], 4u);
+        return;
+    }
+    const uint32_t psm = key.psm & 0x3fu;
+    // The raw word is the RGBA byte sequence; TEXA does not apply.
+    if (psm == GS_PSM_CT32 || psm == GS_PSM_Z32) {
+        std::memcpy(out, m_raw.data(), m_raw.size());
+        return;
+    }
+    const TexaState texa = unpackTexa(key.texa);
+    const bool sixteenBit = psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S;
+    for (size_t i = 0u; i < m_raw.size(); i += 4u) {
+        uint32_t raw;
+        std::memcpy(&raw, m_raw.data() + i, 4u);
+        const uint32_t color = sixteenBit ? applyTexa(texa, GS_PSM_CT16, rgba5551To8888(raw))
+                                          : applyTexa(texa, key.psm, raw);
+        std::memcpy(out + i, &color, 4u);
+    }
 }
 
 // Which texels of a texture a set of local-memory pages covers. Same geometry
@@ -529,11 +532,11 @@ GsRegion GsTextureCache::regionForPages(const GsTextureKey &key,
     return region;
 }
 
-// Copies m_staging into one rectangle of a texture. `early`: nothing recorded
+// Expands m_raw into one rectangle of a texture. `early`: nothing recorded
 // since the last submission reads the texture, so the copy can go before all of
 // it instead of splitting it.
-bool GsTextureCache::uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, bool early,
-                                  std::string &error) {
+bool GsTextureCache::uploadRegion(const GsTextureKey &key, SDL_GPUTexture *texture, const GsRegion &region,
+                                  bool early, std::string &error) {
     const uint32_t width = region.width();
     const uint32_t height = region.height();
     const uint32_t bytes = width * height * 4u;
@@ -543,7 +546,7 @@ bool GsTextureCache::uploadRegion(SDL_GPUTexture *texture, const GsRegion &regio
         error = std::string("upload staging(texture cache): ") + SDL_GetError();
         return false;
     }
-    std::memcpy(staging.data, m_staging.data(), bytes);
+    expand(key, staging.data);
     m_device.endStaging(staging);
 
     SDL_GPUCommandBuffer *commands = early ? nullptr : m_device.commands();
@@ -568,6 +571,7 @@ bool GsTextureCache::uploadRegion(SDL_GPUTexture *texture, const GsRegion &regio
     // cycle stays false: a cycled destination would come back with its
     // untouched texels undefined, which a partial update must not do.
     SDL_UploadToGPUTexture(copy, &source, &destination, false);
+    m_stats.texelsUploaded += static_cast<uint64_t>(width) * height;
     if (!early)
         SDL_EndGPUCopyPass(copy);
     m_device.releaseStaging(staging);
@@ -682,24 +686,16 @@ bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsR
     buildPalette(key);
 
     if (!entry.renderable) {
-        SDL_GPUTextureCreateInfo info{};
-        info.type = SDL_GPU_TEXTURETYPE_2D;
-        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        info.width = key.width;
-        info.height = key.height;
-        info.layer_count_or_depth = 1u;
-        info.num_levels = 1u;
-        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-        SDL_GPUTexture *texture = SDL_CreateGPUTexture(m_device.handle(), &info);
-        if (!texture) {
-            error = std::string("SDL_CreateGPUTexture(indexed from target): ") + SDL_GetError();
+        SDL_GPUTexture *texture = createTexture(
+            key, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, error);
+        if (!texture)
             return false;
-        }
-        if (entry.texture)
-            SDL_ReleaseGPUTexture(m_device.handle(), entry.texture);
-        entry.texture = texture;
+        if (entry.own)
+            SDL_ReleaseGPUTexture(m_device.handle(), entry.own);
+        entry.own = texture;
         entry.renderable = true;
+        region = {0u, 0u, key.width, key.height};
+    } else if (entry.content) {
         region = {0u, 0u, key.width, key.height};
     }
 
@@ -707,9 +703,10 @@ bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsR
     const std::array<uint32_t, 4> pages{key.tbp0 >> 5u, std::max<uint32_t>(key.tbw >> 1u, 1u),
                                         target->base >> 5u,
                                         target->bufferWidth | (target->scale.shaderCode() << 16u)};
-    if (!m_device.expandIndexed8(target->texture, m_clutRgba.data(), entry.texture, key.width,
+    if (!m_device.expandIndexed8(target->texture, m_clutRgba.data(), entry.own, key.width,
                                  key.height, rect, pages, error))
         return false;
+    setContent(entry, nullptr);
     ++m_stats.expandedFromTargets;
     handled = true;
     checkAgainstCpu(key, entry, region);
@@ -725,71 +722,142 @@ void GsTextureCache::checkAgainstCpu(const GsTextureKey &key, Entry &entry, cons
         return;
     std::vector<uint8_t> gpu;
     std::string error;
-    if (!m_device.submitCommands() || !m_device.downloadTexture(entry.texture, key.width, key.height, gpu, error) ||
+    if (!m_device.submitCommands() || !m_device.downloadTexture(entry.own, key.width, key.height, gpu, error) ||
         !resolveSource(key, region, error)) {
         std::fprintf(stderr, "[texture-check] %s\n", error.c_str());
         return;
     }
-    expand(key, region);
+    readTexels(key, region);
+    std::vector<uint8_t> cpu(size_t(region.width()) * region.height() * 4u);
+    expand(key, cpu.data());
     uint64_t differing = 0u;
     for (uint32_t y = region.y0; y < region.y1; ++y)
         for (uint32_t x = region.x0; x < region.x1; ++x)
             differing += std::memcmp(gpu.data() + (size_t(y) * key.width + x) * 4u,
-                                     m_staging.data() + (size_t(y - region.y0) * region.width() + (x - region.x0)) * 4u,
+                                     cpu.data() + (size_t(y - region.y0) * region.width() + (x - region.x0)) * 4u,
                                      4u) != 0;
     std::fprintf(stderr, "[texture-check] tbp=%05x %ux%u from target: %llu of %llu texels differ\n", key.tbp0,
                  key.width, key.height, static_cast<unsigned long long>(differing),
                  static_cast<unsigned long long>(region.width()) * region.height());
 }
 
-bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &error) {
-    const GsRegion region = entry.dirty;
-    if (region.empty() || !entry.texture)
-        return true;
+SDL_GPUTexture *GsTextureCache::createTexture(const GsTextureKey &key, SDL_GPUTextureUsageFlags usage,
+                                              std::string &error) {
+    SDL_GPUTextureCreateInfo info{};
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    info.width = key.width;
+    info.height = key.height;
+    info.layer_count_or_depth = 1u;
+    info.num_levels = 1u;
+    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    info.usage = usage;
+    SDL_GPUTexture *texture = SDL_CreateGPUTexture(m_device.handle(), &info);
+    if (!texture)
+        error = std::string("SDL_CreateGPUTexture(texture cache): ") + SDL_GetError();
+    return texture;
+}
 
-    bool expanded = false;
-    if (!expandFromTarget(key, entry, region, expanded, error))
+void GsTextureCache::setContent(Entry &entry, Content *content) {
+    if (entry.content)
+        --entry.content->users;
+    entry.content = content;
+    if (content)
+        ++content->users;
+}
+
+// Gives the entry the texture that already shows what local memory now holds
+// for it, or makes one when this content is back for the second time: DQ8 pages
+// the same textures in and out of a few addresses every frame. Contents seen
+// once stay with their entry, so a movie does not leave a texture per frame.
+// `settled`: the entry is up to date. If not and the whole texture was read,
+// m_raw holds it and entry.identity names it.
+bool GsTextureCache::share(const GsTextureKey &key, Entry &entry, bool &settled, std::string &error) {
+    settled = entry.dirty.empty();
+    m_rawWhole = false;
+    const GsRegion whole{0u, 0u, key.width, key.height};
+    if (settled || (!entry.content && !(entry.dirty == whole)))
+        return true;
+    // What a render target holds changes too often, and is dearer to read.
+    GsPageSet pages;
+    markTexelPages(key, pages);
+    if (m_targets.ownsAny(pages, gsByteLanes(key.psm)))
+        return true;
+    if (!resolveSource(key, whole, error))
         return false;
-    if (expanded) {
+
+    const uint64_t texels = readTexels(key, whole);
+    m_rawWhole = true;
+    settled = !entry.content && entry.own && !entry.clutUploadPending && texels == entry.identity.texels;
+    entry.identity.texels = texels;
+    if (!settled) {
+        const GsTextureContentKey name{entry.identity, key.texa};
+        auto found = m_contents.find(name);
+        if (found != m_contents.end()) {
+            ++m_stats.contentHits;
+        } else {
+            if (m_seen.size() >= kMaxSeenContents)
+                m_seen.clear();
+            if (m_seen.insert(GsTextureContentKeyHash{}(name)).second)
+                return true;
+            Content content{};
+            content.texture = createTexture(key, SDL_GPU_TEXTUREUSAGE_SAMPLER, error);
+            if (!content.texture)
+                return false;
+            if (!uploadRegion(key, content.texture, whole, true, error)) {
+                SDL_ReleaseGPUTexture(m_device.handle(), content.texture);
+                return false;
+            }
+            content.bytes = static_cast<uint64_t>(key.width) * key.height * 4u;
+            found = m_contents.emplace(name, content).first;
+        }
+        setContent(entry, &found->second);
+        settled = true;
+    }
+    entry.clutUploadPending = false;
+    entry.dirty.clear();
+    return true;
+}
+
+bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &error) {
+    if (entry.dirty.empty())
+        return true;
+    ++m_stats.partialUpdates;
+    m_stats.texelsUpdated += static_cast<uint64_t>(entry.dirty.width()) * entry.dirty.height();
+
+    bool settled = false;
+    if (!share(key, entry, settled, error))
+        return false;
+    if (settled)
+        return true;
+    if (!expandFromTarget(key, entry, entry.dirty, settled, error))
+        return false;
+    if (settled) {
         entry.identity.texels = 0u;
         entry.clutUploadPending = false;
         entry.dirty.clear();
-        ++m_stats.partialUpdates;
-        m_stats.texelsUpdated += static_cast<uint64_t>(region.width()) * region.height();
         return true;
     }
 
-    if (!resolveSource(key, region, error)) {
-        return false;
+    const GsRegion whole{0u, 0u, key.width, key.height};
+    const GsRegion region = entry.own && !entry.content ? entry.dirty : whole;
+    if (!m_rawWhole) {
+        if (!resolveSource(key, region, error))
+            return false;
+        const uint64_t texels = readTexels(key, region);
+        // A patched texture has no name: finding it would mean reading all of it.
+        entry.identity.texels = region == whole ? texels : 0u;
     }
-
-    const bool wholeTexture = region.x0 == 0u && region.y0 == 0u &&
-                              region.x1 >= key.width && region.y1 >= key.height;
-    const uint64_t texelHash = expand(key, region);
-    // A whole-texture re-expand whose raw texels hash to what we already hold,
-    // with no palette change waiting, is the title screen re-uploading its own
-    // UI: the GPU texture is already right, so skip the transfer entirely.
-    const bool unchanged = wholeTexture && !entry.clutUploadPending &&
-                           texelHash == entry.identity.texels;
-    if (!unchanged) {
-        if (!uploadRegion(entry.texture, region, entry.usedSerial != m_device.serial(), error))
+    if (!entry.own) {
+        entry.own = createTexture(key, SDL_GPU_TEXTUREUSAGE_SAMPLER, error);
+        if (!entry.own)
             return false;
     }
-
-    // The stored hash described the whole texture before this patch. A whole-
-    // texture expand re-derived it; a partial one would leave it wrong, and
-    // rehashing would mean reading every texel, so the identity is cleared
-    // rather than left wrong -- nothing should match a partially updated
-    // texture against a replacement pack.
-    if (wholeTexture) {
-        entry.identity.texels = texelHash;
-        entry.clutUploadPending = false;
-    } else {
-        entry.identity.texels = 0u;
-    }
+    if (!uploadRegion(key, entry.own, region, entry.ownSerial != m_device.serial(), error))
+        return false;
+    setContent(entry, nullptr);
+    entry.clutUploadPending = false;
     entry.dirty.clear();
-    ++m_stats.partialUpdates;
-    m_stats.texelsUpdated += static_cast<uint64_t>(region.width()) * region.height();
     return true;
 }
 
@@ -808,64 +876,29 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
     if (m_targets.ownsAny(sourcePages))
         ++m_stats.renderTargetSources;
 
-    bool expanded = false;
-    if (!expandFromTarget(key, entry, {0u, 0u, key.width, key.height}, expanded, error))
-        return false;
-    if (expanded) {
-        entry.identity = {};
-        entry.identity.clut = hashClutWindow(key);
-        ++m_stats.builds;
-        return true;
-    }
-
-    if (!resolveSource(key, {0u, 0u, key.width, key.height}, error)) {
-        return false;
-    }
-
-    const uint32_t width = key.width;
-    const uint32_t height = key.height;
-    m_staging.resize(static_cast<size_t>(width) * height * 4u);
-
-    const bool indexed = gsIsIndexedPsm(key.psm);
-
-    // Identity, computed off the same reads the expansion does. Dimensions and
-    // format go into the texel hash because the same bytes read as 64x64 and as
-    // 128x128 are different pictures.
-    entry.identity = {};
-    if (indexed) {
-        // Only the palette window this texture can actually reach: CSA lets
-        // many 4-bit textures share one CLUT, and folding in the whole thing
-        // would make them all move together.
+    // Only the palette window this texture can actually reach: CSA lets many
+    // 4-bit textures share one CLUT, and folding in the whole thing would make
+    // them all move together.
+    if (gsIsIndexedPsm(key.psm)) {
+        if (!resolveSource(key, {}, error))
+            return false;
         entry.identity.clut = hashClutWindow(key);
     }
-
-    entry.identity.texels = expand(key, {0u, 0u, width, height});
-    dumpTexture(key, entry.identity, m_staging, m_stats.builds);
-
-    SDL_GPUDevice *device = m_device.handle();
-    SDL_GPUTextureCreateInfo info{};
-    info.type = SDL_GPU_TEXTURETYPE_2D;
-    info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    info.width = width;
-    info.height = height;
-    info.layer_count_or_depth = 1u;
-    info.num_levels = 1u;
-    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    entry.texture = SDL_CreateGPUTexture(device, &info);
-    if (!entry.texture) {
-        error = std::string("SDL_CreateGPUTexture(texture cache): ") + SDL_GetError();
+    entry.dirty = {0u, 0u, key.width, key.height};
+    if (!update(key, entry, error)) {
+        if (entry.own)
+            SDL_ReleaseGPUTexture(m_device.handle(), entry.own);
         return false;
     }
-
-    if (!uploadRegion(entry.texture, {0u, 0u, width, height}, true, error)) {
-        SDL_ReleaseGPUTexture(device, entry.texture);
-        entry.texture = nullptr;
-        return false;
+    if (m_rawWhole && std::getenv("DQ8_GFX_DUMP_TEXTURES")) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(key.width) * key.height * 4u);
+        expand(key, rgba.data());
+        dumpTexture(key, entry.identity, rgba, m_stats.builds);
     }
-
+    --m_stats.partialUpdates;
+    m_stats.texelsUpdated -= static_cast<uint64_t>(key.width) * key.height;
     ++m_stats.builds;
-    m_stats.texelsExpanded += static_cast<uint64_t>(width) * height;
+    m_stats.texelsExpanded += static_cast<uint64_t>(key.width) * key.height;
     return true;
 }
 

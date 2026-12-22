@@ -45,6 +45,8 @@ struct GsRegion {
     uint32_t width() const { return empty() ? 0u : x1 - x0; }
     uint32_t height() const { return empty() ? 0u : y1 - y0; }
 
+    bool operator==(const GsRegion &other) const = default;
+
     void clear() { x0 = y0 = x1 = y1 = 0u; }
 
     void merge(const GsRegion &other) {

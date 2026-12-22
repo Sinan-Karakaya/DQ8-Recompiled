@@ -176,7 +176,12 @@ if(TARGET dq8_gfx_sdlgpu)
     target_link_libraries(dq8-sdlgpu-raster-tests PRIVATE
         dq8_gfx_sdlgpu dq8_gfx_gs Threads::Threads)
     add_test(NAME sdlgpu-raster COMMAND dq8-sdlgpu-raster-tests)
-    add_executable(dq8-movie-upload-tests movie_upload_tests.cpp)
+    add_executable(dq8-movie-upload-tests movie_upload_tests.cpp guest_stubs.cpp
+        "${PS2X_RUNTIME}/src/lib/host_options.cpp"
+        "${PS2X_RUNTIME}/src/lib/gs/gs_cpu_backend.cpp")
+    target_include_directories(dq8-movie-upload-tests PRIVATE
+        "${PS2X_RUNTIME}/include"
+        "${PS2X_RUNTIME}/include/runtime")
     target_link_libraries(dq8-movie-upload-tests PRIVATE dq8_gfx_sdlgpu)
     add_test(NAME movie-upload COMMAND dq8-movie-upload-tests)
     # Headless: the backend needs no window, only a GPU device.

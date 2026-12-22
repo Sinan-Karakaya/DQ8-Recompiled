@@ -1611,14 +1611,14 @@ struct SdlGpuBackend::Impl {
                 // And a full cache clears itself on the next miss, which would
                 // leave every queued batch holding a released texture.
                 // Nor may a texture the queue holds take new contents.
+                std::string textureError;
                 if (!batches.empty() &&
-                    (textures->evictionImminent() || textures->changeAffectsQueue(state, queueSerial) ||
-                     pendingDrawsTouch(textures->sourcePagesFor(state)))) {
+                    (textures->evictionImminent() || pendingDrawsTouch(textures->sourcePagesFor(state)) ||
+                     textures->changeAffectsQueue(state, queueSerial, textureError))) {
                     if (!flushDraws())
                         return;
                 }
 
-                std::string textureError;
                 texture = textures->acquire(state, queueSerial, textureError);
                 if (!texture && !textureError.empty())
                     setError(std::move(textureError));
@@ -3587,6 +3587,8 @@ GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequ
         if (m_impl->device.valid() && !m_impl->device.submitCommands())
             m_impl->setError(std::string("SDL_SubmitGPUCommandBuffer(frame): ") + SDL_GetError());
         m_impl->device.keepPipelines();
+        if (m_impl->textures && m_impl->batches.empty())
+            m_impl->textures->endFrame();
         if (!m_impl->lastError.empty())
             throw std::runtime_error(m_impl->lastError);
     }
@@ -3889,6 +3891,10 @@ SdlGpuStats SdlGpuBackend::stats() const {
         result.textureInvalidations = cache.invalidations;
         result.textureEvictions = cache.evictions;
         result.texelsExpanded = cache.texelsExpanded;
+        result.texturePartialUpdates = cache.partialUpdates;
+        result.texelsUpdated = cache.texelsUpdated;
+        result.textureContentHits = cache.contentHits;
+        result.texelsUploaded = cache.texelsUploaded;
         result.texturesFromRenderTargets = cache.renderTargetSources;
     }
     result.pipelinesCreated = m_impl->device.pipelineCount();
