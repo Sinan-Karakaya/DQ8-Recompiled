@@ -97,7 +97,12 @@ public:
 
     // Returns the GPU texture for this draw state's TEX0/TEXA/TEXCLUT, building
     // it from local memory on a miss. Null on failure, with `error` filled.
-    SDL_GPUTexture *acquire(const GSDrawState &state, std::string &error);
+    // `queue`: the caller's queue of draws the texture is for.
+    SDL_GPUTexture *acquire(const GSDrawState &state, uint64_t queue, std::string &error);
+
+    // True when acquiring this texture would change one that draws in the
+    // given queue already hold.
+    bool changeAffectsQueue(const GSDrawState &state, uint64_t queue) const;
 
     // Why a range of local memory stopped being trustworthy. Kept apart
     // because the two have very different fixes: a host write really did
@@ -106,7 +111,7 @@ public:
     enum class InvalidationSource { HostWrite, Draw };
 
     // Marks entries stale; repeated tile writes coalesce until the next acquire.
-    void invalidate(const GsPageSet &pages, InvalidationSource source);
+    void invalidate(const GsPageSet &pages, InvalidationSource source, uint32_t lanes = kGsAllBytes);
 
     const GsTextureCacheStats &stats() const { return m_stats; }
     void resetStats() { m_stats = {}; }
@@ -147,6 +152,10 @@ private:
         // change (it hashes indices), so this is what stops an unchanged-
         // indices texture from skipping an upload it needs.
         bool clutUploadPending = false;
+        // SdlGpuDevice::serial() when a draw last took the texture.
+        uint64_t usedSerial = 0u;
+        // The queue that draw went to.
+        uint64_t usedQueue = 0u;
         // Created as a colour target too, so it can be built on the GPU.
         bool renderable = false;
     };
@@ -174,13 +183,7 @@ private:
     // the raw texels it read, which is the whole texture's identity only when
     // the region is the whole texture.
     uint64_t expand(const GsTextureKey &key, const GsRegion &region);
-    bool uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
-    // Transfer buffers come from a fence-guarded pool: the movie path uploads
-    // dozens of regions a frame, and creating a fresh buffer per region spent
-    // a quarter of the EE thread inside the driver's allocator.
-    SDL_GPUTransferBuffer *takeUploadBuffer(size_t bytes);
-    void recycleUploadBuffer(SDL_GPUTransferBuffer *buffer, SDL_GPUFence *fence);
-    void releaseUploadPool();
+    bool uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, bool early, std::string &error);
     void markSourcePages(const GsTextureKey &key, GsPageSet &pages) const;
     void markTexelPages(const GsTextureKey &key, GsPageSet &pages) const;
     void markClutPages(const GsTextureKey &key, GsPageSet &pages) const;
@@ -205,15 +208,6 @@ private:
     std::vector<uint8_t> m_idxRow;
     std::vector<uint32_t> m_clutRgba;
 
-    struct UploadBuffer {
-        SDL_GPUTransferBuffer *buffer = nullptr;
-        // Non-null while a submitted command buffer may still read the buffer.
-        SDL_GPUFence *fence = nullptr;
-        size_t bytes = 0u;
-    };
-    std::vector<UploadBuffer> m_uploadPool;
-    // Next slot to wait for once the pool is full (oldest first).
-    size_t m_uploadNext = 0u;
     GsTextureCacheStats m_stats{};
 };
 

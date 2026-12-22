@@ -15,6 +15,7 @@
 #pragma once
 
 #include "gfx/gs/gs_vram.h"
+#include "runtime/gs/gs_types.h"
 
 #include <SDL3/SDL_gpu.h>
 
@@ -110,6 +111,25 @@ struct GsTargetCacheStats {
     uint64_t refreshedPixels = 0u;
 };
 
+// Which bytes of each 32-bit word an access through a format touches. DQ8 shows
+// its picture from a CT24 buffer and keeps T8H textures in the bytes the
+// picture leaves free, so sharing a page does not mean sharing contents.
+enum GsByteLanes : uint32_t {
+    kGsColorBytes = 0x7u,
+    kGsHighByte = 0x8u,
+    kGsAllBytes = 0xfu,
+};
+inline uint32_t gsByteLanes(uint32_t psm) {
+    switch (psm) {
+    case GS_PSM_CT24:
+    case GS_PSM_Z24: return kGsColorBytes;
+    case GS_PSM_T8H:
+    case GS_PSM_T4HL:
+    case GS_PSM_T4HH: return kGsHighByte;
+    default: return kGsAllBytes;
+    }
+}
+
 class GsTargetCache {
 public:
     GsTargetCache(SdlGpuDevice &device, GsVram &vram);
@@ -134,15 +154,17 @@ public:
                        std::string &error);
 
     // Makes local memory current for every surface overlapping `pages`.
-    bool resolve(const GsPageSet &pages, std::string &error);
+    // `lanes`: the bytes of each word the caller is about to read.
+    bool resolve(const GsPageSet &pages, std::string &error, uint32_t lanes = kGsAllBytes);
     // Before a host write to `pages`: brings back what the GPU owns there
-    // and the write will not replace. `covered` are pages it writes whole.
+    // and the write will not replace. `covered` are pages it writes whole, in
+    // the bytes `psm` stores.
     bool resolveForHostWrite(const GsPageSet &pages, std::string &error,
-                             const GsPageSet &covered = {});
+                             const GsPageSet &covered = {}, uint32_t psm = GS_PSM_CT32);
     bool resolveAll(std::string &error);
 
     // Records that local memory changed under `pages`.
-    void invalidate(const GsPageSet &pages, bool preserveOwned = false);
+    void invalidate(const GsPageSet &pages, bool preserveOwned = false, uint32_t lanes = kGsAllBytes);
 
     // CT32 uploads can patch resident native targets across pitch changes.
     bool canPatchHostWrite(const GsPageSet &pages) const;
@@ -155,13 +177,23 @@ public:
     void patchHostWrite(const GsPageSet &pages, uint32_t base, uint32_t bw,
                         uint32_t x, uint32_t y, uint32_t width,
                         uint32_t firstPixel, uint32_t endPixel);
+    // The same for a write of whole 256-byte blocks in a 4, 8 or 16-bit format,
+    // complete in one go. `covered` are the pages it writes whole.
+    bool canPatchHostBlocks(const GsPageSet &pages, uint32_t psm, uint32_t base, uint32_t bw,
+                            const GsRegion &written) const;
+    void patchHostBlocks(const GsPageSet &pages, const GsPageSet &covered, uint32_t psm,
+                         uint32_t base, uint32_t bw, const GsRegion &written);
+    // Adds the pages holding a block of the region that the CPU has not
+    // written whole since the GPU last drew there.
+    void markReadBlocks(GsPageSet &pages, uint32_t psm, uint32_t base, uint32_t bw,
+                        const GsRegion &region) const;
     // Add only pages whose requested CT32 words are not already CPU-current.
     void markReadPagesCt32(GsPageSet &pages, uint32_t base, uint32_t bw,
                            const GsRegion &region) const;
 
     // True when a colour surface holds pixels for `pages` that local memory
     // does not, i.e. reading those pages would need a resolve first.
-    bool ownsAny(const GsPageSet &pages) const;
+    bool ownsAny(const GsPageSet &pages, uint32_t lanes = kGsAllBytes) const;
 
     // Brings a surface's texture up to date with local memory if needed.
     bool refresh(GsSurface &surface, std::string &error);
@@ -232,8 +264,6 @@ private:
     struct CpuWords { uint64_t generation = 0u; uint64_t mask = 0u; };
     std::array<uint64_t, kGsPageCount> m_pageGeneration{};
     std::array<CpuWords, kGsVramBytes / 256u> m_cpuWords{};
-    SDL_GPUTransferBuffer *m_upload = nullptr;
-    uint32_t m_uploadCapacity = 0u;
     GsTargetCacheStats m_stats{};
 };
 

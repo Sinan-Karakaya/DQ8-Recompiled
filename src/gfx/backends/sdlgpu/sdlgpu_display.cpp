@@ -191,7 +191,7 @@ bool SdlGpuDevice::drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit
                                SDL_GPUTexture *destination, uint32_t width, uint32_t height,
                                const GsDisplayUniforms &uniforms, SDL_GPUFence *&completed,
                                std::string &error) {
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(m_device);
+    SDL_GPUCommandBuffer *commands = this->commands();
     if (!commands) {
         error = std::string("SDL_AcquireGPUCommandBuffer(display): ") + SDL_GetError();
         return false;
@@ -203,7 +203,6 @@ bool SdlGpuDevice::drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit
     SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &target, 1u, nullptr);
     if (!pass) {
         error = std::string("SDL_BeginGPURenderPass(display): ") + SDL_GetError();
-        SDL_CancelGPUCommandBuffer(commands);
         return false;
     }
     SDL_BindGPUGraphicsPipeline(pass, m_displayPipeline);
@@ -214,8 +213,7 @@ bool SdlGpuDevice::drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit
     SDL_PushGPUFragmentUniformData(commands, 0u, &uniforms, sizeof(uniforms));
     SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
     SDL_EndGPURenderPass(pass);
-    completed = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    if (!completed) {
+    if (!submitCommands(&completed)) {
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(display): ") + SDL_GetError();
         return false;
     }
@@ -269,11 +267,10 @@ bool SdlGpuDevice::testDisplayComposition(std::string &detail) {
         release();
         return false;
     }
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(m_device);
+    SDL_GPUCommandBuffer *commands = this->commands();
     SDL_GPUCopyPass *copy = commands ? SDL_BeginGPUCopyPass(commands) : nullptr;
     if (!copy) {
         detail = std::string("upload pass: ") + SDL_GetError();
-        if (commands) SDL_CancelGPUCommandBuffer(commands);
         release();
         return false;
     }
@@ -291,7 +288,7 @@ bool SdlGpuDevice::testDisplayComposition(std::string &detail) {
         SDL_UploadToGPUTexture(copy, &source, &region, false);
     }
     SDL_EndGPUCopyPass(copy);
-    SDL_SubmitGPUCommandBuffer(commands);
+    finishCommands();
 
     GsDisplayUniforms uniforms{};
     uniforms.control[0] = 1u;

@@ -97,9 +97,28 @@ inline constexpr uint32_t kFragFlagLinear = 1u << 5u;
 inline constexpr uint32_t kFragFlagNativeGrid = 1u << 6u;
 inline constexpr uint32_t kFragTargetScaleShift = 24u;
 
+// What the specialised fragment shader is compiled for: the answers to every
+// question the general one asks at run time. One word, laid out as gs_draw.frag
+// takes it apart; 0 is the general shader.
+struct GsShaderVariant {
+    static constexpr uint32_t kAlphaTestShift = 7u;
+    static constexpr uint32_t kTextureFunctionShift = 10u;
+    static constexpr uint32_t kWrapShift = 12u;
+    static constexpr uint32_t kSourceScaleShift = 16u;
+    static constexpr uint32_t kSourceFormatShift = 20u;
+    static constexpr uint32_t kTargetScaleShift = 22u;
+    static constexpr uint32_t kHardwareSampling = 1u << 26u;
+    static constexpr uint32_t kSpecialised = 1u << 31u;
+};
+
+// The variant a draw with these uniforms needs. Draws that differ only in
+// something their shader never looks at get the same one.
+uint32_t gsShaderVariant(const GsFragmentUniforms &uniforms, bool hardwareSampling);
+
 struct GsPipelineKey {
     uint32_t colorFormat = 0u;
     uint32_t depthFormat = 0u;
+    uint32_t shaderVariant = 0u;
     uint8_t hasDepth = 0u;
     uint8_t depthCompare = 0u;
     uint8_t depthWrite = 0u;
@@ -134,9 +153,52 @@ public:
     // Depth format chosen at creation from what the device actually supports.
     SDL_GPUTextureFormat depthFormat() const { return m_depthFormat; }
 
+    // The renderer's work for a frame goes into one command buffer, submitted
+    // when the frame is presented or its results are read back: a submission
+    // costs a small device milliseconds. Every call below belongs to the
+    // thread holding the backend's lock; the window thread records and
+    // submits its own buffers.
+    //
+    // The open buffer, acquired on first use. Null on failure (SDL_GetError).
+    SDL_GPUCommandBuffer *commands();
+    // A copy pass whose uploads all happen before anything in commands(), for
+    // data the work recorded so far does not use. It needs no gap between
+    // render passes.
+    SDL_GPUCopyPass *earlyUploads();
+    // The next render pass begun on commands() draws only inside this
+    // rectangle of its targets (physical pixels), so a tile-based GPU need not
+    // load and store the rest. Without the project's SDL it covers them all.
+    void limitNextPass(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
+    // Ends one operation in commands(). Submits when much is already queued,
+    // or always with DQ8_GFX_SUBMIT_EACH=1.
+    bool finishCommands();
+    // Submits everything recorded. `fence`, when given, completes with it.
+    bool submitCommands(SDL_GPUFence **fence = nullptr);
+    // Changes at each submission: a texture last used under another serial is
+    // not read by any work still open.
+    uint64_t serial() const { return m_serial; }
+
+    // Room for an upload, from one buffer shared by all of them. Write the
+    // data, call endStaging, record the copies, then releaseStaging.
+    struct Staging {
+        SDL_GPUTransferBuffer *buffer = nullptr;
+        uint32_t offset = 0u;
+        uint8_t *data = nullptr;
+    };
+    bool beginStaging(uint32_t bytes, Staging &staging);
+    void endStaging(const Staging &staging);
+    void releaseStaging(const Staging &staging);
+
     // Pipelines are created on demand and live for the device's lifetime;
     // the set of distinct GS states a game uses is small and bounded.
     SDL_GPUGraphicsPipeline *pipeline(const GsPipelineKey &key, std::string &error);
+    // Compiling one can take a small GPU's driver most of a second, in the
+    // middle of a scene. With DQ8_GFX_PIPELINE_DIR set, that directory keeps
+    // pipelines.txt, the pipelines any run has needed, which create() makes
+    // before the game starts, and (with the project's SDL) pipelines.bin, the
+    // driver's compiled code. Call once per frame: saves the latter a few
+    // seconds after the last new pipeline.
+    void keepPipelines();
 
     // Reinterprets identical GS pages between CT32 and CT16 views, of
     // width x height GS pixels at `scale` physical pixels each.
@@ -176,6 +238,14 @@ public:
     // the fragment shader, which needs raw texel fetches, so the sampler's own
     // parameters never vary.
     SDL_GPUSampler *sampler() const { return m_sampler; }
+    // Bilinear, wrapping each axis by repetition or at the edge.
+    SDL_GPUSampler *filteringSampler(bool repeatU, bool repeatV) const {
+        return m_filteringSamplers[(repeatU ? 1u : 0u) | (repeatV ? 2u : 0u)];
+    }
+    // False: the general shader draws everything (Metal, DQ8_GFX_SHADER=general,
+    // or a driver that rejected a specialised one).
+    bool specialisedShaders() const { return m_specialisedShaders; }
+    uint64_t submissions() const { return m_submissions; }
 
     size_t pipelineCount() const { return m_pipelines.size() + (m_reinterpretPipeline ? 1u : 0u) + (m_displayPipeline ? 1u : 0u); }
     bool framebufferFetch() const { return m_framebufferFetch; }
@@ -185,6 +255,20 @@ private:
     SDL_GPUShader *m_vertexShader = nullptr;
     SDL_GPUShader *m_fragmentShader = nullptr;
     SDL_GPUSampler *m_sampler = nullptr;
+    std::array<SDL_GPUSampler *, 4> m_filteringSamplers{};
+    bool m_specialisedShaders = false;
+    std::unordered_map<uint32_t, SDL_GPUShader *> m_variantShaders;
+    SDL_GPUShader *variantShader(uint32_t variant, std::string &error);
+
+    SDL_GPUCommandBuffer *m_commands = nullptr;
+    SDL_GPUCommandBuffer *m_earlyCommands = nullptr;
+    SDL_GPUCopyPass *m_earlyPass = nullptr;
+    uint32_t m_operations = 0u;
+    uint64_t m_stagedBytes = 0u;
+    uint64_t m_serial = 1u;
+    uint64_t m_submissions = 0u;
+    SDL_GPUTransferBuffer *m_staging = nullptr;
+    uint32_t m_stagingOffset = 0u;
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     bool m_framebufferFetch = false;
     bool createIndex8(std::string &error);
@@ -217,6 +301,12 @@ private:
     uint32_t m_localCopyMappingWidth = 0u;
     uint32_t m_localCopyMappingHeight = 0u;
     std::unordered_map<GsPipelineKey, SDL_GPUGraphicsPipeline *, GsPipelineKeyHash> m_pipelines;
+    void prepareKnownPipelines();
+    void notePipeline(const GsPipelineKey &key);
+    void savePipelineCache();
+    std::string m_pipelineList;
+    bool m_preparingPipelines = false;
+    uint32_t m_framesToPipelineSave = 0u;
 };
 
 } // namespace dq8::gfx

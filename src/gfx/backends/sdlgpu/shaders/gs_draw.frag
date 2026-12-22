@@ -12,12 +12,26 @@
 // SDL3 GPU's SPIR-V binding convention: fragment textures live in set 2 and
 // fragment uniform buffers in set 3.
 
+// DQ8_SPECIALIZED builds the variant the backend turns into one small shader
+// per kind of draw: what `control` and `misc` say at run time below is fixed
+// by the constant kVariant, so the driver drops every branch a draw does not
+// take. On a small mobile GPU the general shader is about three times slower.
+#ifdef DQ8_SPECIALIZED
+#define COLOR_PRECISION mediump
+// Every vertex has w = 1, so plain interpolation is linear in screen space.
+layout(location = 0) in highp vec2 vTexCoord;
+layout(location = 1) in highp float vQ;
+layout(location = 2) in COLOR_PRECISION vec4 vColor;
+layout(location = 3) in COLOR_PRECISION float vFog;
+#else
+#define COLOR_PRECISION
 layout(location = 0) noperspective in vec2 vTexCoord;
 layout(location = 1) noperspective in float vQ;
 layout(location = 2) noperspective in vec4 vColor;
 layout(location = 3) noperspective in float vFog;
+#endif
 
-layout(set = 2, binding = 0) uniform sampler2D gsTexture;
+layout(set = 2, binding = 0) uniform COLOR_PRECISION sampler2D gsTexture;
 #ifdef DQ8_FRAMEBUFFER_FETCH
 layout(input_attachment_index = 0, set = 2, binding = 1) uniform subpassInput gsDestination;
 #endif
@@ -45,7 +59,7 @@ layout(set = 3, binding = 0) uniform FragmentParams {
     uvec4 blend;
 } params;
 
-layout(location = 0) out vec4 outColor;
+layout(location = 0) out COLOR_PRECISION vec4 outColor;
 
 const uint FLAG_TME = 1u << 0u;
 const uint FLAG_FST = 1u << 1u;
@@ -54,6 +68,30 @@ const uint FLAG_FGE = 1u << 3u;
 const uint FLAG_ATE = 1u << 4u;
 const uint FLAG_LINEAR = 1u << 5u;
 const uint FLAG_NATIVE_GRID = 1u << 6u;
+
+#ifdef DQ8_SPECIALIZED
+// Laid out by GsShaderVariant (sdlgpu_device.h).
+layout(constant_id = 0) const uint kVariant = 0u;
+const uint CONTROL = kVariant & 127u;
+const uint ALPHA_TEST = (kVariant >> 7u) & 7u;
+const uint TEXTURE_FUNCTION = (kVariant >> 10u) & 3u;
+const uint WRAP_MODES = (kVariant >> 12u) & 15u;
+const int SOURCE_SCALE = int((kVariant >> 16u) & 15u);
+const uint SOURCE_FORMAT = (kVariant >> 20u) & 3u;
+const int TARGET_SCALE = int((kVariant >> 22u) & 15u);
+// The bound sampler wraps and filters bilinearly (see hardwareSampler in
+// sdlgpu_backend.cpp for when that gives what the GS does).
+const bool HARDWARE_SAMPLING = ((kVariant >> 26u) & 1u) != 0u;
+#else
+#define CONTROL params.control.x
+#define ALPHA_TEST params.control.y
+#define TEXTURE_FUNCTION params.control.z
+#define WRAP_MODES params.control.w
+#define SOURCE_SCALE max(int(params.misc.y), 1)
+#define SOURCE_FORMAT uint(params.misc.z)
+#define TARGET_SCALE int((params.control.x >> 24u) & 15u)
+const bool HARDWARE_SAMPLING = false;
+#endif
 
 const uint WRAP_REPEAT = 0u;
 const uint WRAP_CLAMP = 1u;
@@ -95,16 +133,16 @@ int wrapAxis(int texel, uint mode, int size, int regionMin, int regionMax) {
 // plane separate. Negative when unused.
 vec2 g_plane = vec2(-1.0);
 
-vec4 fetchTexelAt(ivec2 texel, vec2 subTexel) {
+COLOR_PRECISION vec4 fetchTexelAt(ivec2 texel, vec2 subTexel) {
     const ivec2 size = ivec2(params.textureSize.xy);
-    const uint wrapU = params.control.w & 3u;
-    const uint wrapV = (params.control.w >> 2u) & 3u;
+    const uint wrapU = WRAP_MODES & 3u;
+    const uint wrapV = (WRAP_MODES >> 2u) & 3u;
     const ivec4 region = ivec4(params.region);
     ivec2 wrapped = ivec2(wrapAxis(texel.x, wrapU, size.x, region.x, region.y),
                           wrapAxis(texel.y, wrapV, size.y, region.z, region.w));
     wrapped = clamp(wrapped, ivec2(0), size - 1);
 
-    const int scale = max(int(params.misc.y), 1);
+    const int scale = SOURCE_SCALE;
     ivec2 physical = wrapped * scale;
     if (scale > 1)
         physical += g_plane.x >= 0.0 ? ivec2(g_plane)
@@ -113,8 +151,8 @@ vec4 fetchTexelAt(ivec2 texel, vec2 subTexel) {
     // GS's last sample may reach a texel beyond the target, which the CPU
     // side does not pad when the GS itself never reads it.
     const ivec2 bound = min(size * scale, textureSize(gsTexture, 0)) - 1;
-    vec4 color = texelFetch(gsTexture, clamp(physical, ivec2(0), bound), 0);
-    const uint format = uint(params.misc.z);
+    COLOR_PRECISION vec4 color = texelFetch(gsTexture, clamp(physical, ivec2(0), bound), 0);
+    const uint format = SOURCE_FORMAT;
     if (format != 0u) {
         uvec4 raw = uvec4(round(color * 255.0));
         const uint texa = uint(params.misc.w);
@@ -129,7 +167,7 @@ vec4 fetchTexelAt(ivec2 texel, vec2 subTexel) {
     return color;
 }
 
-vec4 fetchTexel(ivec2 texel) {
+COLOR_PRECISION vec4 fetchTexel(ivec2 texel) {
     // Centre of the GS texel: the right point for a corner of a bilinear tap.
     return fetchTexelAt(texel, vec2(0.5));
 }
@@ -142,9 +180,9 @@ vec4 fetchTexel(ivec2 texel) {
 // precision, so no coordinate the GS could produce rounds differently.
 const float POINT_SAMPLE_BIAS = 1.0 / 256.0;
 
-vec4 sampleTexture() {
+COLOR_PRECISION vec4 sampleTexture() {
     vec2 texel;
-    if ((params.control.x & FLAG_FST) != 0u) {
+    if ((CONTROL & FLAG_FST) != 0u) {
         // UV is already in texels, at 1/16 precision.
         texel = vTexCoord;
     } else {
@@ -154,7 +192,15 @@ vec4 sampleTexture() {
         texel = (vTexCoord / q) * params.textureSize.xy;
     }
 
-    if ((params.control.x & FLAG_NATIVE_GRID) != 0u) {
+    if (HARDWARE_SAMPLING) {
+        // One filtered read in place of four plain ones; the 1/16 texel steps
+        // of a UV draw are explained at the bilinear path below.
+        if ((CONTROL & FLAG_FST) != 0u)
+            texel = floor((texel - 0.5) * 16.0 + 0.002) / 16.0 + 0.5;
+        return texture(gsTexture, texel * params.textureSize.zw);
+    }
+
+    if ((CONTROL & FLAG_NATIVE_GRID) != 0u) {
         // Move the coordinate to where the GS samples this native pixel:
         // GS pixel p covers host pixels [p*scale, (p+1)*scale) and is sampled
         // at the centre of the first. UVs are affine in a UV draw, so the
@@ -162,16 +208,16 @@ vec4 sampleTexture() {
         // Integer arithmetic: a float divide by 3 lands just under a whole
         // number (600 / 3 -> 199.99998), so mod() returned 3 for plane 0 and
         // every copy at an odd scale read the next GS pixel there.
-        const int scale = int((params.control.x >> 24u) & 15u);
+        const int scale = TARGET_SCALE;
         const ivec2 host = ivec2(gl_FragCoord.xy);
         const ivec2 plane = host % scale;
         const vec2 offset = -vec2(plane);
         texel += dFdx(texel) * offset.x + dFdy(texel) * offset.y;
-        if (int(params.misc.y) == scale)
+        if (SOURCE_SCALE == scale)
             g_plane = vec2(plane);
     }
 
-    if ((params.control.x & FLAG_LINEAR) == 0u) {
+    if ((CONTROL & FLAG_LINEAR) == 0u) {
         const vec2 base = floor(texel + POINT_SAMPLE_BIAS);
         return fetchTexelAt(ivec2(base), texel - base);
     }
@@ -181,7 +227,7 @@ vec4 sampleTexture() {
     // instead brings every copy of the frame back down to native detail, and
     // DQ8 copies the whole frame to its display buffer bilinearly. Native-grid
     // copies keep their sub-sample plane and stay on the GS path below.
-    const int sourceScale = max(int(params.misc.y), 1);
+    const int sourceScale = SOURCE_SCALE;
     if (sourceScale > 1 && g_plane.x < 0.0) {
         const vec2 physical = texel * float(sourceScale) - 0.5;
         const ivec2 first = ivec2(floor(physical));
@@ -206,14 +252,14 @@ vec4 sampleTexture() {
     // alpha by copying CT16 halves with coordinates that drift by up to 1/16
     // texel, and a float weight of a few percent on the next row flips the
     // 1-bit alpha it carries. UV (2D) draws only; 3D keeps full precision.
-    if ((params.control.x & FLAG_FST) != 0u)
+    if ((CONTROL & FLAG_FST) != 0u)
         base = floor(base * 16.0 + 0.002) / 16.0;
-    const vec2 fraction = fract(base);
+    const COLOR_PRECISION vec2 fraction = fract(base);
     const ivec2 corner = ivec2(floor(base));
-    const vec4 c00 = fetchTexel(corner);
-    const vec4 c10 = fetchTexel(corner + ivec2(1, 0));
-    const vec4 c01 = fetchTexel(corner + ivec2(0, 1));
-    const vec4 c11 = fetchTexel(corner + ivec2(1, 1));
+    const COLOR_PRECISION vec4 c00 = fetchTexel(corner);
+    const COLOR_PRECISION vec4 c10 = fetchTexel(corner + ivec2(1, 0));
+    const COLOR_PRECISION vec4 c01 = fetchTexel(corner + ivec2(0, 1));
+    const COLOR_PRECISION vec4 c11 = fetchTexel(corner + ivec2(1, 1));
     return mix(mix(c00, c10, fraction.x), mix(c01, c11, fraction.x), fraction.y);
 }
 
@@ -221,12 +267,12 @@ vec4 sampleTexture() {
 // 0x80 is unity. Both operands arrive here divided by 255, which leaves the
 // product short by exactly 255/128 -- not 2, which would over-brighten every
 // textured pixel by one part in 255.
-const float TFX_SCALE = 255.0 / 128.0;
+const COLOR_PRECISION float TFX_SCALE = 255.0 / 128.0;
 
-vec4 applyTextureFunction(vec4 texel, vec4 vertexColor) {
-    const uint tfx = params.control.z;
-    const bool useTextureAlpha = (params.control.x & FLAG_TCC) != 0u;
-    vec4 result;
+COLOR_PRECISION vec4 applyTextureFunction(COLOR_PRECISION vec4 texel, COLOR_PRECISION vec4 vertexColor) {
+    const uint tfx = TEXTURE_FUNCTION;
+    const bool useTextureAlpha = (CONTROL & FLAG_TCC) != 0u;
+    COLOR_PRECISION vec4 result;
 
     if (tfx == TFX_DECAL) {
         result.rgb = texel.rgb;
@@ -244,14 +290,31 @@ vec4 applyTextureFunction(vec4 texel, vec4 vertexColor) {
     return clamp(result, 0.0, 1.0);
 }
 
-bool alphaTestPasses(float alpha) {
-    if ((params.control.x & FLAG_ATE) == 0u)
+bool alphaTestPasses(COLOR_PRECISION float alpha) {
+    if ((CONTROL & FLAG_ATE) == 0u)
         return true;
 
+#ifdef DQ8_SPECIALIZED
+    // The comparison below without leaving the 0..1 range: `reference` is
+    // where rounding to 0..255 starts giving the GS's reference value.
+    const COLOR_PRECISION float reference = params.fog.w - 0.5 / 255.0;
+    const COLOR_PRECISION float next = params.fog.w + 0.5 / 255.0;
+    switch (ALPHA_TEST) {
+    case ATST_NEVER: return false;
+    case ATST_ALWAYS: return true;
+    case ATST_LESS: return alpha < reference;
+    case ATST_LEQUAL: return alpha < next;
+    case ATST_EQUAL: return alpha >= reference && alpha < next;
+    case ATST_GEQUAL: return alpha >= reference;
+    case ATST_GREATER: return alpha >= next;
+    case ATST_NOTEQUAL: return alpha < reference || alpha >= next;
+    }
+    return true;
+#else
     // Compared as the GS does, on 0..255 integers.
     const int value = int(round(alpha * 255.0));
     const int reference = int(round(params.fog.w * 255.0));
-    switch (params.control.y) {
+    switch (ALPHA_TEST) {
     case ATST_NEVER: return false;
     case ATST_ALWAYS: return true;
     case ATST_LESS: return value < reference;
@@ -262,6 +325,7 @@ bool alphaTestPasses(float alpha) {
     case ATST_NOTEQUAL: return value != reference;
     }
     return true;
+#endif
 }
 
 #ifdef DQ8_FRAMEBUFFER_FETCH
@@ -308,15 +372,17 @@ vec4 blendPixel(vec4 color) {
 #endif
 
 void main() {
-    vec4 color = vColor;
-    if ((params.control.x & FLAG_TME) != 0u)
+    COLOR_PRECISION vec4 color = vColor;
+    if ((CONTROL & FLAG_TME) != 0u)
         color = applyTextureFunction(sampleTexture(), vColor);
 
     if (!alphaTestPasses(color.a))
         discard;
 
-    if ((params.control.x & FLAG_FGE) != 0u)
-        color.rgb = mix(params.fog.rgb, color.rgb, vFog);
+    if ((CONTROL & FLAG_FGE) != 0u) {
+        const COLOR_PRECISION vec3 fogColor = params.fog.rgb;
+        color.rgb = mix(fogColor, color.rgb, vFog);
+    }
 
     // The GS blend factor is A/128, not A/255. Fixed-function blending reads
     // the emitted alpha, so the scale is folded in here; params.misc.x is 1.0
@@ -324,6 +390,7 @@ void main() {
 #ifdef DQ8_FRAMEBUFFER_FETCH
     outColor = blendPixel(color);
 #else
-    outColor = vec4(color.rgb, min(color.a * params.misc.x, 1.0));
+    const COLOR_PRECISION float alphaScale = params.misc.x;
+    outColor = vec4(color.rgb, min(color.a * alphaScale, 1.0));
 #endif
 }

@@ -211,16 +211,15 @@ void GsTextureCache::reset() {
         }
     }
     m_entries.clear();
-    releaseUploadPool();
 }
 
-void GsTextureCache::invalidate(const GsPageSet &pages, InvalidationSource source) {
+void GsTextureCache::invalidate(const GsPageSet &pages, InvalidationSource source, uint32_t lanes) {
     (void)source;
     // Mapping pages to texels belongs at consumption, not at each of the
     // movie's 896 tiny writes. Bitsets merge those writes without a page walk.
     for (auto &[key, entry] : m_entries) {
-        (void)key;
-        entry.dirtyPages |= entry.texelPages & pages;
+        if ((gsByteLanes(key.psm) & lanes) != 0u)
+            entry.dirtyPages |= entry.texelPages & pages;
         entry.clutDirty = entry.clutDirty || (entry.clutPages & pages).any();
     }
 }
@@ -286,7 +285,13 @@ GsTextureKey GsTextureCache::keyFor(const GSDrawState &state) {
     return key;
 }
 
-SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &error) {
+bool GsTextureCache::changeAffectsQueue(const GSDrawState &state, uint64_t queue) const {
+    const auto found = m_entries.find(keyFor(state));
+    return found != m_entries.end() && found->second.usedQueue == queue &&
+           (found->second.dirtyPages.any() || !found->second.dirty.empty() || found->second.clutDirty);
+}
+
+SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, uint64_t queue, std::string &error) {
     const GsTextureKey key = keyFor(state);
 
     ++m_stats.lookups;
@@ -302,6 +307,8 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
         }
         if (!found->second.dirty.empty() && !update(key, found->second, error))
             return nullptr;
+        found->second.usedSerial = m_device.serial();
+        found->second.usedQueue = queue;
         return found->second.texture;
     }
 
@@ -316,6 +323,8 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, std::string &e
     markSourcePages(key, entry.pages);
     markTexelPages(key, entry.texelPages);
     markClutPages(key, entry.clutPages);
+    entry.usedSerial = m_device.serial();
+    entry.usedQueue = queue;
     SDL_GPUTexture *texture = entry.texture;
     m_entries.emplace(key, std::move(entry));
     return texture;
@@ -520,116 +529,33 @@ GsRegion GsTextureCache::regionForPages(const GsTextureKey &key,
     return region;
 }
 
-// Transfer buffers come back once their fence completes. Reaping happens on
-// take; the common case never waits because by the time a buffer is wanted
-// again the previous upload has long finished.
-SDL_GPUTransferBuffer *GsTextureCache::takeUploadBuffer(size_t bytes) {
-    SDL_GPUDevice *device = m_device.handle();
-    for (UploadBuffer &slot : m_uploadPool) {
-        if (slot.fence != nullptr && SDL_QueryGPUFence(device, slot.fence)) {
-            SDL_ReleaseGPUFence(device, slot.fence);
-            slot.fence = nullptr;
-        }
-    }
-    for (UploadBuffer &slot : m_uploadPool) {
-        if (slot.fence == nullptr && slot.bytes >= bytes)
-            return slot.buffer;
-    }
-
-    // Sizes rounded up to a power of two (64 KiB at least), so a buffer
-    // left by one texture fits the next ones.
-    size_t rounded = 64u * 1024u;
-    while (rounded < bytes)
-        rounded *= 2u;
-
-    // A bounded pool. Each transfer buffer is its own device allocation (one
-    // mapping or more in the driver), and when the GPU runs behind, a pool
-    // that grows for every busy slot reaches tens of thousands of them in a
-    // heavy scene (DQ8's forest: the process ran out of mappings and the
-    // driver crashed). At the cap, wait for the oldest upload instead.
-    constexpr size_t kMaxUploadBuffers = 64u;
-    if (m_uploadPool.size() >= kMaxUploadBuffers) {
-        UploadBuffer &oldest = m_uploadPool[m_uploadNext % m_uploadPool.size()];
-        m_uploadNext = (m_uploadNext + 1u) % m_uploadPool.size();
-        if (oldest.fence != nullptr) {
-            SDL_WaitForGPUFences(device, true, &oldest.fence, 1u);
-            SDL_ReleaseGPUFence(device, oldest.fence);
-            oldest.fence = nullptr;
-        }
-        if (oldest.bytes >= bytes)
-            return oldest.buffer;
-        SDL_ReleaseGPUTransferBuffer(device, oldest.buffer);
-        SDL_GPUTransferBufferCreateInfo transferInfo{};
-        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        transferInfo.size = static_cast<uint32_t>(rounded);
-        oldest.buffer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-        oldest.bytes = oldest.buffer ? rounded : 0u;
-        return oldest.buffer;
-    }
-
-    SDL_GPUTransferBufferCreateInfo transferInfo{};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = static_cast<uint32_t>(rounded);
-    SDL_GPUTransferBuffer *buffer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-    if (buffer)
-        m_uploadPool.push_back(UploadBuffer{buffer, nullptr, rounded});
-    return buffer;
-}
-
-void GsTextureCache::recycleUploadBuffer(SDL_GPUTransferBuffer *buffer, SDL_GPUFence *fence) {
-    for (UploadBuffer &slot : m_uploadPool) {
-        if (slot.buffer == buffer) {
-            slot.fence = fence;
-            return;
-        }
-    }
-}
-
-void GsTextureCache::releaseUploadPool() {
-    if (!m_device.valid())
-        return;
-    SDL_GPUDevice *device = m_device.handle();
-    for (UploadBuffer &slot : m_uploadPool) {
-        if (slot.fence != nullptr)
-            SDL_ReleaseGPUFence(device, slot.fence);
-        SDL_ReleaseGPUTransferBuffer(device, slot.buffer);
-    }
-    m_uploadPool.clear();
-}
-
-bool GsTextureCache::uploadRegion(SDL_GPUTexture *texture, const GsRegion &region,
+// Copies m_staging into one rectangle of a texture. `early`: nothing recorded
+// since the last submission reads the texture, so the copy can go before all of
+// it instead of splitting it.
+bool GsTextureCache::uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, bool early,
                                   std::string &error) {
-    SDL_GPUDevice *device = m_device.handle();
     const uint32_t width = region.width();
     const uint32_t height = region.height();
-    const size_t bytes = static_cast<size_t>(width) * height * 4u;
+    const uint32_t bytes = width * height * 4u;
 
-    SDL_GPUTransferBuffer *upload = takeUploadBuffer(bytes);
-    if (!upload) {
-        error = std::string("SDL_CreateGPUTransferBuffer(texture cache): ") + SDL_GetError();
+    SdlGpuDevice::Staging staging;
+    if (!m_device.beginStaging(bytes, staging)) {
+        error = std::string("upload staging(texture cache): ") + SDL_GetError();
         return false;
     }
-    void *mapped = SDL_MapGPUTransferBuffer(device, upload, false);
-    if (!mapped) {
-        error = std::string("SDL_MapGPUTransferBuffer(texture cache): ") + SDL_GetError();
-        return false;
-    }
-    std::memcpy(mapped, m_staging.data(), bytes);
-    SDL_UnmapGPUTransferBuffer(device, upload);
+    std::memcpy(staging.data, m_staging.data(), bytes);
+    m_device.endStaging(staging);
 
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device);
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(texture cache): ") + SDL_GetError();
-        return false;
-    }
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
+    SDL_GPUCommandBuffer *commands = early ? nullptr : m_device.commands();
+    SDL_GPUCopyPass *copy = early ? m_device.earlyUploads() : commands ? SDL_BeginGPUCopyPass(commands) : nullptr;
     if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(texture cache): ") + SDL_GetError();
-        SDL_CancelGPUCommandBuffer(commands);
+        error = std::string("copy pass(texture cache): ") + SDL_GetError();
+        m_device.releaseStaging(staging);
         return false;
     }
     SDL_GPUTextureTransferInfo source{};
-    source.transfer_buffer = upload;
+    source.transfer_buffer = staging.buffer;
+    source.offset = staging.offset;
     source.pixels_per_row = width;
     source.rows_per_layer = height;
     SDL_GPUTextureRegion destination{};
@@ -640,13 +566,14 @@ bool GsTextureCache::uploadRegion(SDL_GPUTexture *texture, const GsRegion &regio
     destination.h = height;
     destination.d = 1u;
     // cycle stays false: a cycled destination would come back with its
-    // untouched texels undefined, which a partial update must not do. The
-    // buffer side is guarded by the pool fence instead.
+    // untouched texels undefined, which a partial update must not do.
     SDL_UploadToGPUTexture(copy, &source, &destination, false);
-    SDL_EndGPUCopyPass(copy);
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    if (fence != nullptr) {
-        recycleUploadBuffer(upload, fence);
+    if (!early)
+        SDL_EndGPUCopyPass(copy);
+    m_device.releaseStaging(staging);
+    if (!m_device.finishCommands()) {
+        error = std::string("SDL_SubmitGPUCommandBuffer(texture cache): ") + SDL_GetError();
+        return false;
     }
     return true;
 }
@@ -696,17 +623,23 @@ void GsTextureCache::refreshClut(const GsTextureKey &key, Entry &entry) {
 bool GsTextureCache::resolveSource(const GsTextureKey &key, const GsRegion &region,
                                   std::string &error) {
     GsPageSet conservative;
-    markSourcePages(key, conservative);
-    if (!m_targets.ownsAny(conservative)) return true;
+    markTexelPages(key, conservative);
+    const uint32_t lanes = gsByteLanes(key.psm);
+    const bool texelsOwned = m_targets.ownsAny(conservative, lanes);
+    conservative.reset();
+    markClutPages(key, conservative);
+    if (!texelsOwned && !m_targets.ownsAny(conservative)) return true;
 
     GsPageSet pages;
     if (key.psm == GS_PSM_CT32 || key.psm == GS_PSM_CT24 ||
         key.psm == GS_PSM_T8H || key.psm == GS_PSM_T4HL || key.psm == GS_PSM_T4HH) {
         m_targets.markReadPagesCt32(pages, key.tbp0, key.tbw, region);
     } else if (!region.empty()) {
-        gsMarkPages(pages, key.tbp0, key.tbw, key.psm,
-                    region.width(), region.height(), region.x0, region.y0);
+        m_targets.markReadBlocks(pages, key.psm, key.tbp0, key.tbw, region);
     }
+    if (texelsOwned && !m_targets.resolve(pages, error, lanes))
+        return false;
+    pages.reset();
     markClutReads(key, pages);
     return m_targets.resolve(pages, error);
 }
@@ -792,7 +725,7 @@ void GsTextureCache::checkAgainstCpu(const GsTextureKey &key, Entry &entry, cons
         return;
     std::vector<uint8_t> gpu;
     std::string error;
-    if (!m_device.downloadTexture(entry.texture, key.width, key.height, gpu, error) ||
+    if (!m_device.submitCommands() || !m_device.downloadTexture(entry.texture, key.width, key.height, gpu, error) ||
         !resolveSource(key, region, error)) {
         std::fprintf(stderr, "[texture-check] %s\n", error.c_str());
         return;
@@ -839,7 +772,7 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
     const bool unchanged = wholeTexture && !entry.clutUploadPending &&
                            texelHash == entry.identity.texels;
     if (!unchanged) {
-        if (!uploadRegion(entry.texture, region, error))
+        if (!uploadRegion(entry.texture, region, entry.usedSerial != m_device.serial(), error))
             return false;
     }
 
@@ -925,52 +858,10 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
         return false;
     }
 
-    SDL_GPUTransferBuffer *upload = takeUploadBuffer(m_staging.size());
-    if (!upload) {
-        error = std::string("SDL_CreateGPUTransferBuffer(texture cache): ") + SDL_GetError();
+    if (!uploadRegion(entry.texture, {0u, 0u, width, height}, true, error)) {
         SDL_ReleaseGPUTexture(device, entry.texture);
         entry.texture = nullptr;
         return false;
-    }
-    void *mapped = SDL_MapGPUTransferBuffer(device, upload, false);
-    if (!mapped) {
-        error = std::string("SDL_MapGPUTransferBuffer(texture cache): ") + SDL_GetError();
-        SDL_ReleaseGPUTexture(device, entry.texture);
-        entry.texture = nullptr;
-        return false;
-    }
-    std::memcpy(mapped, m_staging.data(), m_staging.size());
-    SDL_UnmapGPUTransferBuffer(device, upload);
-
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device);
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(texture cache): ") + SDL_GetError();
-        SDL_ReleaseGPUTexture(device, entry.texture);
-        entry.texture = nullptr;
-        return false;
-    }
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(texture cache): ") + SDL_GetError();
-        SDL_CancelGPUCommandBuffer(commands);
-        SDL_ReleaseGPUTexture(device, entry.texture);
-        entry.texture = nullptr;
-        return false;
-    }
-    SDL_GPUTextureTransferInfo source{};
-    source.transfer_buffer = upload;
-    source.pixels_per_row = width;
-    source.rows_per_layer = height;
-    SDL_GPUTextureRegion region{};
-    region.texture = entry.texture;
-    region.w = width;
-    region.h = height;
-    region.d = 1u;
-    SDL_UploadToGPUTexture(copy, &source, &region, false);
-    SDL_EndGPUCopyPass(copy);
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    if (fence != nullptr) {
-        recycleUploadBuffer(upload, fence);
     }
 
     ++m_stats.builds;
