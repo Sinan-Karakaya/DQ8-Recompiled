@@ -16,6 +16,9 @@ namespace dq8::perf
 //                          tools/perf/symbolize_profile.py
 //   DQ8_MEASURE_FROM_VSYNC=<n>  profile, and report the speed, only from this
 //                          guest vsync on (skips boot and logos)
+//   DQ8_PERF_STAGES=<name>=<first>-<last>,...  also report these stretches of
+//                          guest vsyncs on their own (the opening movie, the
+//                          title...), with the longest time a picture stayed
 //   DQ8_EXIT_AT_VSYNC=<n>  write the reports and quit when the guest reaches
 //                          this vsync: every device measures the same stretch
 //   DQ8_EXIT_AFTER=<secs>  write the reports and quit after this long anyway

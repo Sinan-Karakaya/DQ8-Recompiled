@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -165,6 +166,25 @@ struct Config
     // than seconds makes every device measure the same stretch of the game.
     uint64_t measureFromVsync = 0u;
     uint64_t exitAtVsync = 0u;
+    std::string stages;
+};
+
+// A named stretch of guest vsyncs to report on its own (DQ8_PERF_STAGES).
+struct Stage
+{
+    enum State
+    {
+        Waiting,
+        Running,
+        Done
+    };
+
+    std::string name;
+    uint64_t first = 0u, last = 0u;
+    State state = Waiting;
+    Clock::time_point start, lastFrame;
+    uint64_t startVsync = 0u, startFrames = 0u, frames = 0u;
+    double longestGap = 0.0;
 };
 
 struct Interval
@@ -607,8 +627,69 @@ void beginMeasurementLocked(Clock::time_point now, uint64_t vsync)
     _exit(0);
 }
 
+// The stretches DQ8_PERF_STAGES names, each reported when the guest leaves it.
+std::vector<Stage> parseStages(const std::string &text)
+{
+    std::vector<Stage> stages;
+    std::istringstream list(text);
+    for (std::string item; std::getline(list, item, ',');)
+    {
+        const size_t equals = item.find('=');
+        unsigned long long first = 0u, last = 0u;
+        if (equals == std::string::npos ||
+            std::sscanf(item.c_str() + equals + 1u, "%llu-%llu", &first, &last) != 2 || first >= last)
+        {
+            std::fprintf(stderr, "[perf] DQ8_PERF_STAGES: \"%s\" is not name=first-last\n", item.c_str());
+            continue;
+        }
+        Stage stage;
+        stage.name = item.substr(0u, equals);
+        stage.first = first;
+        stage.last = last;
+        stages.push_back(std::move(stage));
+    }
+    return stages;
+}
+
+void updateStages(std::vector<Stage> &stages, Clock::time_point now, uint64_t vsync, uint64_t frames)
+{
+    for (Stage &stage : stages)
+    {
+        if (stage.state == Stage::Done || vsync < stage.first)
+            continue;
+        if (stage.state == Stage::Waiting)
+        {
+            stage.state = Stage::Running;
+            stage.start = stage.lastFrame = now;
+            stage.startVsync = vsync;
+            stage.startFrames = stage.frames = frames;
+        }
+        // How long the same picture stayed on screen.
+        if (frames != stage.frames || vsync >= stage.last)
+        {
+            const double gap = secondsBetween(stage.lastFrame, now);
+            stage.longestGap = std::max(stage.longestGap, gap);
+            stage.lastFrame = now;
+            stage.frames = frames;
+        }
+        if (vsync < stage.last)
+            continue;
+        stage.state = Stage::Done;
+        const double seconds = secondsBetween(stage.start, now);
+        const double vsyncRate = seconds > 0.0 ? static_cast<double>(vsync - stage.startVsync) / seconds : 0.0;
+        const double frameRate = seconds > 0.0 ? static_cast<double>(frames - stage.startFrames) / seconds : 0.0;
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        logLine("[perf] STAGE %s: vsync %llu-%llu took %.1f s: %.1f%% of full speed, %.2f frames/s, "
+                "longest time without a new frame %.0f ms",
+                stage.name.c_str(), static_cast<unsigned long long>(stage.startVsync),
+                static_cast<unsigned long long>(vsync), seconds, 100.0 * vsyncRate / g_config.vblankHz, frameRate,
+                1000.0 * stage.longestGap);
+    }
+}
+
 void monitorLoop()
 {
+    std::vector<Stage> stages = parseStages(g_config.stages);
     GSRegisters &gs = g_runtime->memory().gs();
     const auto interval = std::chrono::duration<double>(g_config.interval);
     auto lastReport = Clock::now();
@@ -646,6 +727,8 @@ void monitorLoop()
             std::lock_guard<std::mutex> lock(g_stateMutex);
             beginMeasurementLocked(now, currentVsync);
         }
+        if (!stages.empty())
+            updateStages(stages, now, currentVsync, framesShown());
         if (g_config.exitAtVsync != 0u && currentVsync >= g_config.exitAtVsync)
             finishAndExit("DQ8_EXIT_AT_VSYNC reached");
         if (g_config.exitAfter > 0.0 && secondsBetween(g_startTime, now) >= g_config.exitAfter)
@@ -718,6 +801,7 @@ void start(PS2Runtime &runtime)
     config.vblankHz = envNumber("PS2X_VBLANK_HZ", ps2x::videoFieldRate().pal ? 50.0 : 60.0);
     config.measureFromVsync = static_cast<uint64_t>(envNumber("DQ8_MEASURE_FROM_VSYNC", 0.0));
     config.exitAtVsync = static_cast<uint64_t>(envNumber("DQ8_EXIT_AT_VSYNC", 0.0));
+    config.stages = envString("DQ8_PERF_STAGES");
     if (config.perfLogPath.empty() && config.profilePath.empty() && config.exitAfter <= 0.0 &&
         config.exitAtVsync == 0u)
         return;
