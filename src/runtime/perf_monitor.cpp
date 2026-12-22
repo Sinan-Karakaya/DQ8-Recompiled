@@ -5,6 +5,7 @@
 
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_frame_stats.h"
+#include "runtime/ps2_geometry_stats.h"
 
 #include <algorithm>
 #include <atomic>
@@ -586,6 +587,23 @@ void reportInterval(double span, uint64_t vsyncs, uint64_t frames, const std::ma
             processPercent, systemPercent, cpuFrequencies().c_str(), maxTemperature(),
             static_cast<unsigned long long>(residentBytes() >> 20));
     g_intervals.push_back(Interval{elapsed, span, vsyncs, frames});
+
+    // The geometry thread, when it is on: whether it or the game is the slow
+    // side ("queue full"), and how often the game had to wait for it.
+    static Ps2GeometryStats s_geometry;
+    const Ps2GeometryStats geometry = ps2GeometryStats();
+    if (geometry.jobs > s_geometry.jobs)
+    {
+        const auto percent = [&](uint64_t now, uint64_t start) { return 100.0 * static_cast<double>(now - start) / (1e9 * span); };
+        logLine("[perf]   geometry thread: %.0f lists/s, %.1f MB/s, busy %.0f%%; game waited %.0f%% (queue full), "
+                "%.0f%% (%.1f waits/s for it to finish)",
+                static_cast<double>(geometry.jobs - s_geometry.jobs) / span,
+                static_cast<double>(geometry.bytes - s_geometry.bytes) / (1e6 * span),
+                percent(geometry.busyNanos, s_geometry.busyNanos), percent(geometry.fullNanos, s_geometry.fullNanos),
+                percent(geometry.drainNanos, s_geometry.drainNanos),
+                static_cast<double>(geometry.drains - s_geometry.drains) / span);
+    }
+    s_geometry = geometry;
 }
 
 uint64_t framesShown()
