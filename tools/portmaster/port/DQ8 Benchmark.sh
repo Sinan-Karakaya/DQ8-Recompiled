@@ -295,7 +295,8 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   SUMMARY="$SUMMARY
 == $LABEL
 $(grep -E "RESULT|STAGE" "$RUN/perf.log")
-$(grep "cpu:" "$RUN/perf.log" | tail -n 3)"
+$(grep "cpu:" "$RUN/perf.log" | tail -n 3)
+$(grep "geometry thread:" "$RUN/perf.log" | tail -n 1)"
 done
 {
   echo "Package: $VERSION"
