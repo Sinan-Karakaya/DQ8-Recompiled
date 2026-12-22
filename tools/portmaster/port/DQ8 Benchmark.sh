@@ -4,14 +4,18 @@
 #   - with an adventure log on the memory card: loads it and measures the
 #     prologue in Trodain castle, the real-time 3D engine (scene "prologue");
 #     a "2:ingame" entry in bench/env.sh measures the mouse in the forest
-#     after it instead (scene "ingame", heavy 3D)
+#     after it instead (scene "ingame", heavy 3D), "2:boot" the start of the
+#     game as you see it (logos, opening movie, title) and "2:menu" the
+#     adventure log screen
 #   - without one: measures the opening movie on the title screen ("movie")
 # Results go to ports/dq8/bench/<date-time>/:
-#   perf.log     speed every 10 s; the RESULT line is the score
+#   perf.log     speed every 10 s; the RESULT line is the score, the STAGE
+#                lines the parts of a boot or menu run
 #   profile.txt  where the CPU time went (read it with
 #                tools/perf/symbolize_profile.py and the unstripped binary)
 #   device.txt   CPU, clocks, memory and graphics drivers of this device
 #   shots/       a screenshot every 300 guest frames, to check what ran
+# and bench/resumen.txt has the scores of the last test, short enough to paste.
 # Your saves are not touched: it runs on a copy of a memory card, the one in
 # ports/dq8/bench/mc0-prologue if present (so every device loads the same log),
 # else yours.
@@ -148,7 +152,9 @@ SUMMARY=""
 # Each DQ8_BENCH_THREADS entry is a raster thread count, optionally followed
 # by settings after colons: "gpu" to draw with the GPU renderer (dq8-gpu,
 # Vulkan), "ingame" for the in-game scene (the mouse in the
-# forest, after the prologue; needs the prologue card), a frame skip ("2:auto", "2:1", "2:skip=auto"),
+# forest, after the prologue; needs the prologue card), "boot" for the logos,
+# the opening movie and the title, "menu" for the adventure log screen (it
+# needs the card too), a frame skip ("2:auto", "2:1", "2:skip=auto"),
 # "pin=N" to give the game thread CPU N to itself (PS2X_GAME_CPU) and
 # "nice=N" for its priority (PS2X_GAME_NICE) and "audio" to record what the
 # game played (audio.raw, 48 kHz stereo s16), "nocache" to answer the music
@@ -160,7 +166,7 @@ RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; INGAME=""; GPU=""; NODRAW=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -172,17 +178,18 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       skip=*) SKIP="${OPT#skip=}" ;;
       audio) AUDIO=1 ;;
       nocache) NOCACHE=1 ;;
-      ingame) INGAME=1 ;;
+      ingame|boot|menu) PLACE="$OPT" ;;
       gpu) GPU=1 ;;
       nodraw) NODRAW=1 ;;
       *) SKIP="$OPT" ;;
     esac
   done
   RUNSCENE="$SCENE"
-  [ -n "$INGAME" ] && [ "$SCENE" = prologue ] && RUNSCENE=ingame
+  # Without an adventure log only the boot is left to choose.
+  if [ "$PLACE" = boot ] || [ "$SCENE" = prologue ]; then RUNSCENE="${PLACE:-$SCENE}"; fi
   LABEL="$RUNSCENE, ${GPU:+GPU renderer, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${NODRAW:+, nothing drawn}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${INGAME:+-ingame}${GPU:+-gpu}${NODRAW:+-nodraw}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${PLACE:+-$PLACE}${GPU:+-gpu}${NODRAW:+-nodraw}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
@@ -191,7 +198,21 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   # "audio": keep what the game played as raw 48 kHz stereo s16 (audio.raw).
   if [ -n "$AUDIO" ]; then export PS2X_AUDIO_DUMP="$RUN/audio.raw"; else unset PS2X_AUDIO_DUMP; fi
   if [ -n "$NOCACHE" ]; then export PS2X_IOP_QUERY_RPC=""; else unset PS2X_IOP_QUERY_RPC; fi
-  if [ "$RUNSCENE" = ingame ]; then
+  export DQ8_SKIP_MOVIES=1
+  unset DQ8_PERF_STAGES
+  if [ "$RUNSCENE" = boot ]; then
+    # Nobody touches the console: logos, the whole opening movie and the
+    # title screen, all drawn.
+    export DQ8_PAD_SCRIPT="" DQ8_SKIP_MOVIES=0
+    export DQ8_GS_DRAW_FROM_VSYNC=0 DQ8_MEASURE_FROM_VSYNC=400 DQ8_EXIT_AT_VSYNC=2860
+    export DQ8_PERF_STAGES="logos=400-1100,movie=1200-2300,title=2350-2850"
+  elif [ "$RUNSCENE" = menu ]; then
+    # Start at the title, Continue, card slot 1, and stay in the list of
+    # adventure logs.
+    export DQ8_PAD_SCRIPT="320 CROSS 6; 400 CROSS 6; 480 CROSS 6; 560 CROSS 6; 640 CROSS 6; 720 CROSS 6; 800 CROSS 6; 1000 START 6; 1300 CROSS 6; 1500 CROSS 6; 1700 CROSS 6"
+    export DQ8_GS_DRAW_FROM_VSYNC=0 DQ8_MEASURE_FROM_VSYNC=1800 DQ8_EXIT_AT_VSYNC=2560
+    export DQ8_PERF_STAGES="menu=1800-2550"
+  elif [ "$RUNSCENE" = ingame ]; then
     # "ingame": the same log, then CROSS every 100 frames through the rest of
     # the prologue until the mouse in the forest, the first heavy 3D scene.
     # Nothing is drawn until just before it, so the way there only costs
@@ -201,7 +222,7 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
     while [ "$F" -le 6000 ]; do PRESSES="$PRESSES; $F CROSS 6"; F=$((F + 100)); done
     export DQ8_PAD_SCRIPT="$PROLOGUE_PRESSES$PRESSES"
     export DQ8_GS_DRAW_FROM_VSYNC=5700 DQ8_MEASURE_FROM_VSYNC=5800 DQ8_EXIT_AT_VSYNC=6000
-  elif [ "$SCENE" = prologue ]; then
+  elif [ "$RUNSCENE" = prologue ]; then
     export DQ8_PAD_SCRIPT="$PROLOGUE_PRESSES"
     export DQ8_GS_DRAW_FROM_VSYNC=2150 DQ8_MEASURE_FROM_VSYNC=2200 DQ8_EXIT_AT_VSYNC=3400
   fi
@@ -265,8 +286,17 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   wait "$DQ8_PID"
   echo "dq8 with $LABEL: exit code $?"
   SUMMARY="$SUMMARY
-$LABEL: $(grep RESULT "$RUN/perf.log")"
+== $LABEL
+$(grep -E "RESULT|STAGE" "$RUN/perf.log")
+$(grep "cpu:" "$RUN/perf.log" | tail -n 3)"
 done
-echo "scene $SCENE:$SUMMARY"
+{
+  echo "Package: $VERSION"
+  date
+  for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    echo "cpu $(cat "$p/scaling_governor" 2>/dev/null), up to $(cat "$p/scaling_max_freq" 2>/dev/null) kHz"
+  done
+  echo "scene $SCENE:$SUMMARY"
+} | tee "$GAMEDIR/bench/resumen.txt"
 sync
 pm_finish
