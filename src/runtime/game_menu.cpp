@@ -1,6 +1,7 @@
 #include "game_menu.h"
 
 #include "game_config.h"
+#include "shadows.h"
 
 #include "ps2_runtime.h"
 #include "raylib.h"
@@ -276,6 +277,24 @@ private:
         skip.apply = [](const std::string &value) { ps2x::hostOptions().frameSkip = frameSkipOf(value); };
         m_rows.push_back(std::move(skip));
 
+        if (shadowOptionKnown()) {
+            Row shadows;
+            shadows.page = 2;
+            shadows.label = {"Shadows", "Ombres", "Sombras", "Schatten", "Ombre"};
+            shadows.help = {"Simple leaves their edges hard; Off is the fastest.",
+                            "Simples : bords nets ; Aucune : le plus rapide.",
+                            "Sencillas deja los bordes duros; sin sombras es lo más rápido.",
+                            "Einfach: harte Kanten; Aus ist am schnellsten.",
+                            "Semplici: bordi netti; senza ombre è il più veloce."};
+            shadows.key = "shadows";
+            shadows.fallback = "full";
+            shadows.choices = {{"full", {"Full", "Complètes", "Completas", "Voll", "Complete"}},
+                               {"simple", {"Simple", "Simples", "Sencillas", "Einfach", "Semplici"}},
+                               {"off", {"Off", "Aucune", "Apagadas", "Aus", "Spente"}}};
+            shadows.apply = [](const std::string &value) { setShadowMode(shadowModeOf(value)); };
+            m_rows.push_back(std::move(shadows));
+        }
+
         Row threads;
         threads.page = 2;
         threads.label = {"Drawing threads", "Threads de dessin", "Hilos de dibujo", "Zeichen-Threads",
@@ -503,7 +522,12 @@ private:
         loadFont(static_cast<int>(unit));
         DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, 130});
         const float panelWidth = std::min(screenWidth - unit, unit * 26.0f);
-        const float panelHeight = unit * 15.0f;
+        // Room for the fullest page, so that the panel keeps its size.
+        size_t mostRows = 5u;
+        for (int page = 0; page < static_cast<int>(kPages.size()); ++page)
+            mostRows = std::max<size_t>(mostRows, std::count_if(m_rows.begin(), m_rows.end(),
+                                                                [page](const Row &row) { return row.page == page; }));
+        const float panelHeight = unit * std::min(19.5f, 6.8f + 1.65f * static_cast<float>(mostRows));
         const Rectangle panel{std::floor((screenWidth - panelWidth) * 0.5f),
                               std::floor((screenHeight - panelHeight) * 0.5f), panelWidth, panelHeight};
         const float roundness = unit * 0.8f / panelHeight;

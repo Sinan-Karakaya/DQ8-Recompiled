@@ -33,6 +33,8 @@ constexpr Named<SDL_GPUPresentMode> kPresentModes[] = {
     {SDL_GPU_PRESENTMODE_IMMEDIATE, "immediate"}};
 constexpr Named<ControllerSelection> kSelections[] = {
     {ControllerSelection::Any, "any"}, {ControllerSelection::One, "one"}, {ControllerSelection::None, "none"}};
+constexpr Named<Shadows> kShadows[] = {
+    {Shadows::Full, "full"}, {Shadows::Simple, "simple"}, {Shadows::Off, "off"}};
 constexpr Named<Corner> kCorners[] = {
     {Corner::TopLeft, "top-left"}, {Corner::TopRight, "top-right"},
     {Corner::BottomLeft, "bottom-left"}, {Corner::BottomRight, "bottom-right"}};
@@ -103,6 +105,7 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "height") parseNumber(value, s.windowHeight, 0, 16384);
     } else if (section == "display") {
         if (key == "scale") parseScale(value, s.resolutionPercent);
+        else if (key == "shadows") parseNamed(kShadows, value, s.shadows);
         else if (key == "aspect") parseNamed(kAspects, value, s.display.aspect);
         else if (key == "filter") parseNamed(kFilters, value, s.display.filter);
         else if (key == "integer_scale") parseBool(value, s.display.integerScale);
@@ -146,13 +149,16 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
 }
 } // namespace
 
+const char *shadowsName(Shadows shadows) { return nameOf(kShadows, shadows); }
+void parseShadows(const std::string &name, Shadows &shadows) { parseNamed(kShadows, name, shadows); }
+
 std::string serializeSettings(const Settings &s) {
     std::ostringstream out;
     const auto flag = [](bool value) { return value ? "1" : "0"; };
     out << "; DQ8Recomp settings, written by the in-game menu (F1).\n\n"
         << "[window]\nfullscreen = " << flag(s.fullscreen) << "\nwidth = " << s.windowWidth
         << "\nheight = " << s.windowHeight << "\n\n"
-        << "[display]\nscale = " << s.resolutionPercent / 100.0 << "\naspect = " << nameOf(kAspects, s.display.aspect)
+        << "[display]\nscale = " << s.resolutionPercent / 100.0 << "\nshadows = " << nameOf(kShadows, s.shadows) << "\naspect = " << nameOf(kAspects, s.display.aspect)
         << "\nfilter = " << nameOf(kFilters, s.display.filter)
         << "\ninteger_scale = " << flag(s.display.integerScale)
         << "\nremove_line_blend = " << flag(s.display.removeLineBlend)

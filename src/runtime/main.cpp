@@ -30,6 +30,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "gfx/gsdump/gs_backend_trace.h"
 #include "screen_size.h"
+#include "shadows.h"
 #include "vu_bounds.h"
 #include "../../tools/runtime/render_cadence.h"
 
@@ -97,6 +98,12 @@ namespace
             host.saveGameSetting = [config](const char *key, const std::string &value) {
                 config->set(key, value);
                 config->save();
+            };
+        }
+        if (dq8::shadowOptionKnown())
+        {
+            host.setShadows = [](dq8::ui::Shadows shadows) {
+                dq8::setShadowMode(dq8::shadowModeOf(dq8::ui::shadowsName(shadows)));
             };
         }
         auto menu = std::make_unique<dq8::ui::Overlay>(backend, std::move(settings), settingsPath, std::move(host));
@@ -350,6 +357,7 @@ int main(int argc, char **argv)
             // dq8.conf, where the software renderer's menu can set it too.
             if (const int percent = gameConfig.getInt("gpu_scale", 0); percent > 0)
                 settings.resolutionPercent = dq8::gfx::GsScale::fromPercent(static_cast<uint32_t>(percent)).percent();
+            dq8::ui::parseShadows(gameConfig.get("shadows"), settings.shadows);
             // --scale is for this run; the saved setting stays as it was.
             sdlBackend->setResolutionPercent(resolutionPercent != 0u ? resolutionPercent : settings.resolutionPercent);
             const auto [width, height] = initialWindowSize(settings);
@@ -543,6 +551,13 @@ int main(int argc, char **argv)
 
     if (!std::getenv("DQ8_DISABLE_VU_BOUNDS_FIX") && !dq8::installVuBoundsComparisons(runtime))
         std::fprintf(stderr, "[dq8] VU bounds comparison repair could not be installed\n");
+
+    // Both menus have set the mode by now; DQ8_SHADOWS is for one run.
+    if (dq8::installShadowOption(runtime))
+    {
+        if (const char *shadows = std::getenv("DQ8_SHADOWS"))
+            dq8::setShadowMode(dq8::shadowModeOf(shadows));
+    }
 
     if (tracePrintf)
     {

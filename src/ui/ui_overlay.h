@@ -47,6 +47,8 @@ struct HostServices {
     std::function<uint64_t()> guestFrame;
     // Keeps a setting in the launcher's dq8.conf too, when there is one.
     std::function<void(const char *key, const std::string &value)> saveGameSetting;
+    // Changes the game's shadows from its next picture on.
+    std::function<void(Shadows)> setShadows;
 };
 
 enum class SettingsPage : uint8_t { Display, Sound, Controls, Interface, Count };

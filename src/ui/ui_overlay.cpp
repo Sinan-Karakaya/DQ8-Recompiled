@@ -102,6 +102,8 @@ void Overlay::applySettings() {
     m_backend.padInput().setConfig(m_settings.pad);
     if (m_window && m_window == m_backend.window() && m_settings.fullscreen)
         SDL_SetWindowFullscreen(m_window, true);
+    if (m_host.setShadows)
+        m_host.setShadows(m_settings.shadows);
     applyVolume();
     applyPause();
 }

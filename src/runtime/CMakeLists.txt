@@ -19,7 +19,7 @@ option(DQ8_LINK_OVERLAYS
     OFF)
 
 if(DQ8_LINK_GENERATED)
-    target_sources(dq8 PRIVATE screen_size.cpp vu_bounds.cpp perf_monitor.cpp game_config.cpp game_menu.cpp)
+    target_sources(dq8 PRIVATE screen_size.cpp shadows.cpp vu_bounds.cpp perf_monitor.cpp game_config.cpp game_menu.cpp)
     # The menu's font, Dear ImGui's Roboto Medium (Apache 2.0), compiled in.
     # Without the submodule the menu uses raylib's own.
     set(DQ8_MENU_FONT "${CMAKE_SOURCE_DIR}/thirdparty/imgui/misc/fonts/Roboto-Medium.ttf")

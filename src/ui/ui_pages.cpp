@@ -224,6 +224,20 @@ void Overlay::drawDisplayPage() {
             ImGui::EndCombo();
         }
 
+        if (m_host.setShadows) {
+            settingRow("Shadows", "Those that characters and objects cast. Simple leaves their edges hard; Off is the "
+                                  "fastest, on a weak GPU above all.");
+            static constexpr const char *kShadows[] = {"Full", "Simple", "Off"};
+            int shadows = static_cast<int>(m_settings.shadows);
+            if (segmented("shadows", &shadows, kShadows, 3)) {
+                m_settings.shadows = static_cast<Shadows>(shadows);
+                m_host.setShadows(m_settings.shadows);
+                if (m_host.saveGameSetting)
+                    m_host.saveGameSetting("shadows", shadowsName(m_settings.shadows));
+                markDirty();
+            }
+        }
+
         if (m_host.saveGameSetting) {
             settingRow("Draw with", "The processor is slower in 3D scenes on most devices. Applied the next time the "
                                     "game starts.");
