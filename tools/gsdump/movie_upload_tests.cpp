@@ -37,6 +37,9 @@ void tile(GsTransferEngine &transfers, uint32_t x, uint32_t y, uint32_t color) {
 
 bool pixelsMatch(SdlGpuDevice &device, SDL_GPUTexture *texture, GsVram &vram,
                  uint32_t base) {
+    // The uploads wait in the frame's own command buffer.
+    if (!device.submitCommands())
+        return false;
     SDL_GPUTransferBufferCreateInfo info{};
     info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
     info.size = 512 * 512 * 4;
@@ -87,12 +90,12 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
     });
     std::string error;
     auto state = textureState();
-    if (!textures.acquire(state, error))
+    if (!textures.acquire(state, 0u, error))
         return false;
     if (!benchmarkOnly) {
         textures.resetStats();
         tile(transfers, 496, 432, 0x80654321);
-        auto *texture = textures.acquire(state, error);
+        auto *texture = textures.acquire(state, 0u, error);
         if (!texture || !pixelsMatch(device, texture, vram, 0))
             return false;
         if (textures.stats().texelsUpdated != 64 * 32) {
@@ -103,17 +106,17 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
         // GS texture bases may begin within a page, including the end of VRAM.
         for (uint32_t base : {31u, 16383u}) {
             auto alias = textureState(base);
-            if (!textures.acquire(alias, error))
+            if (!textures.acquire(alias, 0u, error))
                 return false;
             tile(transfers, 0, 32, 0x80abcdef + base);
-            texture = textures.acquire(alias, error);
+            texture = textures.acquire(alias, 0u, error);
             if (!texture || !pixelsMatch(device, texture, vram, base))
                 return false;
         }
     }
     // Multiple cached views model the overlapping movie and title textures.
     for (uint32_t i = 0; i < 32; ++i)
-        if (!textures.acquire(textureState(i * 32), error))
+        if (!textures.acquire(textureState(i * 32), 0u, error))
             return false;
     textures.resetStats();
     constexpr int frames = 30;
@@ -122,7 +125,7 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
         for (uint32_t x = 0; x < 512; x += 16)
             for (uint32_t y = 0; y < 448; y += 16)
                 tile(transfers, x, y, 0x80000000 | (frame << 16) | (x << 8) | y);
-        if (!textures.acquire(state, error))
+        if (!textures.acquire(state, 0u, error))
             return false;
     }
     SDL_WaitForGPUIdle(device.handle());
@@ -131,7 +134,7 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
     std::printf("Movie upload: %.3f ms/frame (%d frames, 896 tiles/frame, 32 cached views), builds=%llu updates=%llu\n",
                 ms / frames, frames, static_cast<unsigned long long>(textures.stats().builds),
                 static_cast<unsigned long long>(textures.stats().partialUpdates));
-    return pixelsMatch(device, textures.acquire(state, error), vram, 0);
+    return pixelsMatch(device, textures.acquire(state, 0u, error), vram, 0);
 }
 }
 

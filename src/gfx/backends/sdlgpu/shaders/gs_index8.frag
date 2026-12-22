@@ -11,7 +11,7 @@ layout(set = 2, binding = 1) uniform sampler2D palette;
 layout(set = 2, binding = 2) uniform sampler2D placement;
 layout(set = 3, binding = 0) uniform Index8Params {
     // x: texture base page, y: texture pages per row,
-    // z: target base page, w: target pages per row | resolution scale << 16
+    // z: target base page, w: target pages per row | scale code << 16
     uvec4 pages;
 } params;
 layout(location = 0) out vec4 outColor;
@@ -26,11 +26,17 @@ void main() {
     uint relative = (page + 512u - params.pages.z) & 511u;
     uint pagesPerRow = params.pages.w & 65535u;
     // An upscaled target is read at each GS pixel's sample point, the first
-    // physical pixel of its block.
+    // physical pixel of its block; a reduced one (GsScale::shaderCode) at the
+    // physical pixel holding it.
     uint scale = max(params.pages.w >> 16u, 1u);
     uvec2 origin = uvec2((relative % pagesPerRow) * 64u, (relative / pagesPerRow) * 32u);
     uvec4 place = bytesAt(placement, ivec2(p & uvec2(127u, 63u)));
-    uvec4 pixel = bytesAt(target, ivec2((origin + place.xy) * scale));
+    uvec2 position = origin + place.xy;
+    if (scale >= 14u)
+        position = scale == 14u ? ((2u * position + 1u) * 3u) >> 3u : (2u * position + 1u) >> 2u;
+    else
+        position *= scale;
+    uvec4 pixel = bytesAt(target, ivec2(position));
     uint index = pixel[place.z];
     outColor = texelFetch(palette, ivec2(index, 0), 0);
 }

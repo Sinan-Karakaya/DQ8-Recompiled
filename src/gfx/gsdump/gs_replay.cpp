@@ -155,7 +155,7 @@ bool replayDump(const GsDumpFile &dump, const ReplayOptions &options,
             error = "SDL GPU backend unavailable: " + backendError;
             return false;
         }
-        backend->setResolutionScale(options.resolutionScale);
+        backend->setResolutionPercent(options.resolutionPercent);
         hardware = backend.get();
         installBackend(std::move(backend));
     } else {
@@ -313,7 +313,7 @@ bool replayDump(const GsDumpFile &dump, const ReplayOptions &options,
         char report[1536];
         std::snprintf(
             report, sizeof(report),
-            "SDL GPU (%s, scale %ux): primitives=%llu drawn=%llu triangles=%llu "
+            "SDL GPU (%s, scale %u%%): primitives=%llu drawn=%llu triangles=%llu "
             "batches=%llu passes=%llu draws=%llu avg-triangles=%.1f pipelines=%llu\n"
             "  surfaces=%llu resolves=%llu (%llu px) refreshes=%llu (%llu px)\n"
             "  textures: lookups=%llu hits=%llu (%.0f%%) builds=%llu texels=%llu "
@@ -323,7 +323,7 @@ bool replayDump(const GsDumpFile &dump, const ReplayOptions &options,
             "dest-alpha-factors=%llu partial-masks=%llu dest-alpha-tests=%llu "
             "afail-modes=%llu no-colclamp=%llu textured=%llu untranslated-textures=%llu "
             "second-circuit=%llu widened-alpha-replays=%llu interrupted-covered-transfers=%llu",
-            hardware->driverName().c_str(), hardware->resolutionScale(),
+            hardware->driverName().c_str(), hardware->resolutionPercent(),
             static_cast<unsigned long long>(gpu.primitivesSubmitted),
             static_cast<unsigned long long>(gpu.primitivesDrawn),
             static_cast<unsigned long long>(gpu.trianglesDrawn),

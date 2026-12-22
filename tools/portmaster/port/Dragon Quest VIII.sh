@@ -38,6 +38,7 @@ fi
 
 # Copies over the network or from Windows can drop the executable bit.
 chmod +x "$GAMEDIR/dq8"
+[ -f "$GAMEDIR/dq8-gpu" ] && chmod +x "$GAMEDIR/dq8-gpu" && export DQ8_GPU_BUILD=1
 
 # The runtime reads the disc image directly; only the few files the game
 # opens by name are copied out, once.
@@ -49,7 +50,29 @@ export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export PS2X_FULLSCREEN=1
 
-$GPTOKEYB "dq8" &
-pm_platform_helper "$GAMEDIR/dq8"
-./dq8 "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --config="$GAMEDIR/dq8.conf"
+ARGS=("$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --config="$GAMEDIR/dq8.conf")
+
+# renderer=gpu in dq8.conf (the menu's "Draw with") starts the build with the
+# GPU renderer instead. If it cannot start, back to the processor for good.
+RENDERER=cpu
+[ -n "$DQ8_GPU_BUILD" ] && grep -q '^renderer=gpu' "$GAMEDIR/dq8.conf" && RENDERER=gpu
+if [ "$RENDERER" = gpu ]; then
+  $GPTOKEYB "dq8-gpu" &
+  pm_platform_helper "$GAMEDIR/dq8-gpu"
+  START=$SECONDS
+  (. "$GAMEDIR/gpu-env.sh"; exec ./dq8-gpu "${ARGS[@]}" --gs=sdlgpu)
+  STATUS=$?
+  # 130, 137 and 143 are the player quitting through PortMaster's hotkey.
+  case "$STATUS" in 0|130|137|143) STATUS="" ;; esac
+  if [ -n "$STATUS" ] && [ $((SECONDS - START)) -lt 30 ]; then
+    echo "The GPU renderer stopped at once (exit code $STATUS); drawing with the processor."
+    sed -i 's/^renderer=gpu.*/renderer=cpu/' "$GAMEDIR/dq8.conf"
+    RENDERER=cpu
+  fi
+fi
+if [ "$RENDERER" = cpu ]; then
+  $GPTOKEYB "dq8" &
+  pm_platform_helper "$GAMEDIR/dq8"
+  ./dq8 "${ARGS[@]}"
+fi
 pm_finish

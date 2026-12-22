@@ -58,6 +58,8 @@ int main(int argc, char **argv) try {
         auto hardware = createSdlGpuBackend(error);
         if (!hardware) throw std::runtime_error(error);
         gpu = hardware.get();
+        if (const char *scale = std::getenv("DQ8_GS_REPLAY_SCALE"))
+            gpu->setResolutionPercent(static_cast<uint32_t>(std::strtod(scale, nullptr) * 100.0 + 0.5));
         backend = std::move(hardware);
 #else
         throw std::runtime_error("this build has no SDL GPU backend");

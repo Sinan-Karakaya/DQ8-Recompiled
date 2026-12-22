@@ -234,7 +234,7 @@ GsRegion opaqueSpriteBounds(const GSPrimitiveBatch &batch, const GsSurface &surf
                             const GsTestState &test) {
     const auto &state = batch.state;
     const auto &context = state.context;
-    if (surface.scale != 1u || surface.psm != GS_PSM_CT32 ||
+    if (!surface.scale.native() || surface.psm != GS_PSM_CT32 ||
         state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u ||
         state.prim.tme || state.prim.abe ||
         context.frame.fbmsk != 0u || test.destinationAlphaTestEnabled ||
@@ -277,8 +277,9 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
     }
     // How the fragment shader samples at a scale above 1: a draw on the
     // native grid samples each GS pixel at its own position, as the GS does;
-    // any other bilinear draw filters the target's physical texels.
-    const double scale = std::max(surface.scale, 1u);
+    // any other bilinear draw filters the target's physical texels. A reduced
+    // target is judged by what the GS samples: its own samples lie between.
+    const double scale = surface.scale.whole();
     const uint32_t framePsm = state.context.frame.psm;
     const bool nativeGrid = scale > 1.0 &&
         (!state.linearFilter || framePsm == GS_PSM_CT16 || framePsm == GS_PSM_CT16S);
@@ -372,12 +373,12 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
     return fitsU && fitsV;
 }
 
-// The pixels a draw can write: exact for a sprite at scale 1, where the vertex
+// The pixels a draw can write: exact for a sprite up to scale 1, where the vertex
 // shader's half-pixel shift covers [ceil(x0), ceil(x1)) as samplesFitSurface
 // assumes, and padded like primitiveBounds otherwise.
-GsRegion drawnPixels(const GSPrimitiveBatch &batch, uint32_t scale) {
+GsRegion drawnPixels(const GSPrimitiveBatch &batch, GsScale scale) {
     const GSContext &context = batch.state.context;
-    if (scale != 1u || batch.state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u)
+    if (scale.whole() > 1u || batch.state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u)
         return primitiveBounds(batch);
     const double offsetX = context.xyoffset.ofx / 16.0, offsetY = context.xyoffset.ofy / 16.0;
     const double x0 = batch.vertices[0].x - offsetX, x1 = batch.vertices[1].x - offsetX;
@@ -385,9 +386,16 @@ GsRegion drawnPixels(const GSPrimitiveBatch &batch, uint32_t scale) {
     for (double value : {x0, x1, y0, y1})
         if (!std::isfinite(value))
             return primitiveBounds(batch);
-    auto span = [](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
-        first = static_cast<uint32_t>(std::clamp(std::ceil(std::min(a, b)), double(low), double(high)));
-        end = static_cast<uint32_t>(std::clamp(std::ceil(std::max(a, b)), double(low), double(high)));
+    auto span = [scale](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
+        // In a reduced target, the GS pixels held by the ones it covers.
+        const auto covered = [scale, low, high](double edge) {
+            if (scale.reduced())
+                edge = scale.firstHeld(static_cast<uint32_t>(
+                    std::ceil(std::max((std::clamp(edge, -1.0, 4096.0) + 0.5) * scale.factor() - 0.5, 0.0))));
+            return static_cast<uint32_t>(std::clamp(std::ceil(edge), double(low), double(high)));
+        };
+        first = covered(std::min(a, b));
+        end = covered(std::max(a, b));
     };
     GsRegion region;
     span(x0, x1, context.scissor.x0, context.scissor.x1 + 1u, region.x0, region.x1);
@@ -590,8 +598,9 @@ struct SdlGpuBackend::Impl {
     };
     std::vector<CaptureRequest> captureRequests;
     std::string lastWindowError;
+    // In percent of the GS's own resolution.
     std::atomic<uint32_t> requestedScale{0u};
-    std::atomic<uint32_t> activeScale{1u};
+    std::atomic<uint32_t> activeScale{100u};
     // Removes the PS2's one-line display blend; read by the composing thread.
     // DQ8_GFX_REMOVE_LINE_BLEND sets it for the trace replay, which has no menu.
     std::atomic<bool> removeLineBlend{std::getenv("DQ8_GFX_REMOVE_LINE_BLEND") != nullptr};
@@ -605,7 +614,7 @@ struct SdlGpuBackend::Impl {
     SdlGpuBackend::CompletedRenderCounter completedRenderCounter = nullptr;
     std::chrono::steady_clock::time_point titleSampleStart{};
 
-    uint32_t scale = 1u;
+    GsScale scale;
     SdlGpuStats stats{};
     std::string lastError;
 
@@ -742,8 +751,8 @@ struct SdlGpuBackend::Impl {
     }
 
     // A local-to-local transfer between CT32 render targets, done on the GPU.
-    // The CPU path reads both targets back -- a stall each, and at a scale
-    // above 1 a downsample -- and DQ8 copies 8-bit texture strips inside its
+    // The CPU path reads both targets back -- a stall each, and at any
+    // scale but 1 a resampling -- and DQ8 copies 8-bit texture strips inside its
     // character layer for every frame of a dialogue close-up. The swizzle
     // tables say which source byte lands in which destination byte; the GPU
     // applies that per sub-sample plane. Anything else keeps the CPU path.
@@ -894,11 +903,13 @@ struct SdlGpuBackend::Impl {
 
     // Expands one GS primitive into triangles. Points and lines become thin
     // quads rather than host points and lines, whose rasterisation rules and
-    // width limits vary by driver.
+    // width limits vary by driver. `thickness` is theirs in GS pixels: one, or
+    // a whole pixel of a reduced target, which would lose thinner ones.
     void appendPrimitive(const GSPrimitiveBatch &batch,
                          float offsetX,
                          float offsetY,
-                         float depthScale) {
+                         float depthScale,
+                         float thickness) {
         const GSDrawState &state = batch.state;
         auto convert = [&](const GSVertex &vertex) {
             return makeVertex(vertex, state, offsetX, offsetY, depthScale);
@@ -918,12 +929,12 @@ struct SdlGpuBackend::Impl {
             GsGpuVertex a = v, b = v, c = v, d = v;
             a.x = std::floor(v.x);
             a.y = std::floor(v.y);
-            b.x = a.x + 1.0f;
+            b.x = a.x + thickness;
             b.y = a.y;
-            c.x = a.x + 1.0f;
-            c.y = a.y + 1.0f;
+            c.x = a.x + thickness;
+            c.y = a.y + thickness;
             d.x = a.x;
-            d.y = a.y + 1.0f;
+            d.y = a.y + thickness;
             quad(a, b, c, d);
             break;
         }
@@ -936,16 +947,16 @@ struct SdlGpuBackend::Impl {
             const float length = std::sqrt(dx * dx + dy * dy);
             if (length < 1.0e-6f) {
                 GsGpuVertex a = v0, b = v0, c = v0, d = v0;
-                b.x += 1.0f;
-                c.x += 1.0f;
-                c.y += 1.0f;
-                d.y += 1.0f;
+                b.x += thickness;
+                c.x += thickness;
+                c.y += thickness;
+                d.y += thickness;
                 quad(a, b, c, d);
                 break;
             }
             // Half a pixel either side of the centre line.
-            const float nx = -dy / length * 0.5f;
-            const float ny = dx / length * 0.5f;
+            const float nx = -dy / length * 0.5f * thickness;
+            const float ny = dx / length * 0.5f * thickness;
             GsGpuVertex a = v0, b = v0, c = v1, d = v1;
             a.x = v0.x + nx;
             a.y = v0.y + ny;
@@ -1125,18 +1136,21 @@ struct SdlGpuBackend::Impl {
 
     // Copies a surface into its snapshot texture, after everything recorded so
     // far: the texels in `region` (all of them when empty) and the padding.
-    // Padding regions are in GS pixels; an upscaled snapshot holds each of
-    // them as a scale x scale block, like the target's own pixels.
+    // Padding regions are in GS pixels; a scaled snapshot holds them at the
+    // target's own scale.
     SDL_GPUTexture *recordSnapshot(const GsSurface &surface, const GsRegion &region,
                                    const FeedbackPadding &padding, std::string &error) {
-        const uint32_t scale = std::max(surface.scale, 1u);
-        const uint32_t sourceWidth = surface.width * scale, sourceHeight = surface.height * scale;
+        const GsScale scale = surface.scale;
+        const uint32_t sourceWidth = scale.size(surface.width), sourceHeight = scale.size(surface.height);
+        const auto scaled = [scale](const GsRegion &gs) {
+            return GsRegion{scale.edge(gs.x0), scale.edge(gs.y0), scale.edge(gs.x1), scale.edge(gs.y1)};
+        };
         uint32_t width = sourceWidth, height = sourceHeight;
 
         // The padding in pieces of one page, from the target that holds the
         // page or from local memory.
         struct Piece {
-            GsRegion region;
+            GsRegion region, texels;
             const GsSurface *owner = nullptr;
             uint32_t ownerX = 0u, ownerY = 0u;
             uint32_t offset = 0u;
@@ -1147,13 +1161,20 @@ struct SdlGpuBackend::Impl {
         for (const auto &tail : padding.uploads) {
             if (tail.empty())
                 continue;
-            width = std::max(width, tail.x1 * scale);
-            height = std::max(height, tail.y1 * scale);
+            width = std::max(width, scale.edge(tail.x1));
+            height = std::max(height, scale.edge(tail.y1));
             for (uint32_t y = tail.y0; y < tail.y1;) {
                 const uint32_t endY = std::min(tail.y1, (y / extent.height + 1u) * extent.height);
                 for (uint32_t x = tail.x0; x < tail.x1;) {
                     const uint32_t endX = std::min(tail.x1, (x / extent.width + 1u) * extent.width);
                     Piece piece{{x, y, endX, endY}};
+                    piece.texels = scaled(piece.region);
+                    // Thinner than a reduced target's pixel: the shader keeps
+                    // to the edge row or column instead.
+                    if (piece.texels.empty()) {
+                        x = endX;
+                        continue;
+                    }
                     GsPageSet page;
                     gsMarkPages(page, surface.base, surface.bufferWidth, surface.psm, endX - x, endY - y, x, y);
                     if (surface.psm == GS_PSM_CT32 && page.count() == 1u) {
@@ -1170,7 +1191,7 @@ struct SdlGpuBackend::Impl {
                     }
                     if (!piece.owner) {
                         piece.offset = uploadBytes;
-                        uploadBytes += (piece.region.width() * piece.region.height() * scale * scale * 4u + 255u) & ~255u;
+                        uploadBytes += (piece.texels.width() * piece.texels.height() * 4u + 255u) & ~255u;
                     }
                     pieces.push_back(piece);
                     x = endX;
@@ -1188,25 +1209,22 @@ struct SdlGpuBackend::Impl {
             for (const Piece &piece : pieces) {
                 if (piece.owner)
                     continue;
-                const uint32_t rowPixels = piece.region.width() * scale;
-                wide.resize(rowPixels);
-                for (uint32_t y = piece.region.y0; y < piece.region.y1; ++y) {
-                    uint8_t *row = upload.data + piece.offset +
-                                   static_cast<size_t>(y - piece.region.y0) * scale * rowPixels * 4u;
-                    for (uint32_t x = piece.region.x0; x < piece.region.x1; ++x) {
-                        uint32_t color = vram.read(surface.psm, surface.base, surface.bufferWidth, x, y);
+                wide.resize(piece.texels.width());
+                for (uint32_t y = piece.texels.y0; y < piece.texels.y1; ++y) {
+                    for (uint32_t x = piece.texels.x0; x < piece.texels.x1; ++x) {
+                        uint32_t color = vram.read(surface.psm, surface.base, surface.bufferWidth,
+                                                   scale.gsPixel(x), scale.gsPixel(y));
                         if (surface.psm != GS_PSM_CT32) {
                             const uint32_t r = color & 31u, g = (color >> 5u) & 31u, b = (color >> 10u) & 31u;
                             color = ((r << 3u) | (r >> 2u)) | (((g << 3u) | (g >> 2u)) << 8u) |
                                     (((b << 3u) | (b >> 2u)) << 16u) | ((color & 0x8000u) << 16u);
                         }
-                        for (uint32_t sx = 0u; sx < scale; ++sx)
-                            wide[(x - piece.region.x0) * scale + sx] = color;
+                        wide[x - piece.texels.x0] = color;
                     }
                     // Built aside and only written out: the upload buffer is
                     // write-combined, and reading a row back out of it is slow.
-                    for (uint32_t sy = 0u; sy < scale; ++sy)
-                        std::memcpy(row + static_cast<size_t>(sy) * rowPixels * 4u, wide.data(), rowPixels * 4u);
+                    std::memcpy(upload.data + piece.offset + size_t(y - piece.texels.y0) * wide.size() * 4u,
+                                wide.data(), wide.size() * 4u);
                 }
             }
             device.endStaging(upload);
@@ -1232,10 +1250,13 @@ struct SdlGpuBackend::Impl {
         static const bool whole = std::getenv("DQ8_GFX_FEEDBACK_WHOLE") != nullptr;
         uint32_t x0 = 0u, y0 = 0u, x1 = sourceWidth, y1 = sourceHeight;
         if (!whole && !region.empty()) {
-            x0 = std::min(region.x0 * scale, sourceWidth);
-            y0 = std::min(region.y0 * scale, sourceHeight);
-            x1 = std::min(region.x1 * scale, sourceWidth);
-            y1 = std::min(region.y1 * scale, sourceHeight);
+            // A filtered draw reaches one texel of a reduced target further.
+            const uint32_t margin = scale.reduced() ? 1u : 0u;
+            const GsRegion read = scaled(region);
+            x0 = std::min(read.x0 - std::min(read.x0, margin), sourceWidth);
+            y0 = std::min(read.y0 - std::min(read.y0, margin), sourceHeight);
+            x1 = std::min(read.x1 + margin, sourceWidth);
+            y1 = std::min(read.y1 + margin, sourceHeight);
         }
         if (x0 >= x1 || y0 >= y1) {
             x0 = y0 = 0u;
@@ -1247,37 +1268,37 @@ struct SdlGpuBackend::Impl {
         // Cycled, so draws already recorded keep the snapshot they read; the
         // copies after it add to the same version.
         SDL_CopyGPUTextureToTexture(copy, &source, &destination, x1 - x0, y1 - y0, 1u, true);
-        if (padding.rightColumn && sourceHeight > 32u * scale) {
+        const uint32_t pageHeight = scale.size(32u);
+        if (padding.rightColumn && !scale.reduced() && sourceHeight > pageHeight) {
             source.x = 0u;
-            source.y = 32u * scale;
+            source.y = pageHeight;
             destination.x = sourceWidth;
             destination.y = 0u;
-            SDL_CopyGPUTextureToTexture(copy, &source, &destination, scale, sourceHeight - 32u * scale, 1u, false);
+            SDL_CopyGPUTextureToTexture(copy, &source, &destination, scale.whole(), sourceHeight - pageHeight, 1u, false);
         }
         for (const Piece &piece : pieces) {
-            const GsRegion &tail = piece.region;
+            const GsRegion &tail = piece.texels;
             if (piece.owner) {
                 SDL_GPUTextureLocation from{};
                 from.texture = piece.owner->texture;
-                from.x = piece.ownerX * scale;
-                from.y = piece.ownerY * scale;
-                destination.x = tail.x0 * scale;
-                destination.y = tail.y0 * scale;
-                SDL_CopyGPUTextureToTexture(copy, &from, &destination, tail.width() * scale,
-                                            tail.height() * scale, 1u, false);
+                from.x = scale.edge(piece.ownerX);
+                from.y = scale.edge(piece.ownerY);
+                destination.x = tail.x0;
+                destination.y = tail.y0;
+                SDL_CopyGPUTextureToTexture(copy, &from, &destination, tail.width(), tail.height(), 1u, false);
                 continue;
             }
             SDL_GPUTextureTransferInfo from{};
             from.transfer_buffer = upload.buffer;
             from.offset = upload.offset + piece.offset;
-            from.pixels_per_row = tail.width() * scale;
-            from.rows_per_layer = tail.height() * scale;
+            from.pixels_per_row = tail.width();
+            from.rows_per_layer = tail.height();
             SDL_GPUTextureRegion to{};
             to.texture = snapshot;
-            to.x = tail.x0 * scale;
-            to.y = tail.y0 * scale;
-            to.w = tail.width() * scale;
-            to.h = tail.height() * scale;
+            to.x = tail.x0;
+            to.y = tail.y0;
+            to.w = tail.width();
+            to.h = tail.height();
             to.d = 1u;
             SDL_UploadToGPUTexture(copy, &from, &to, false);
         }
@@ -1450,8 +1471,11 @@ struct SdlGpuBackend::Impl {
         // so GS pixel p covers exactly host pixels [p*scale, (p+1)*scale) and
         // its sample point lands on the first of them. Half a GS pixel would
         // be right only at 1x; above it every primitive, and every copy DQ8
-        // makes of the frame, sat half a native pixel off.
-        const float sampleOffset = kSampleOffset / static_cast<float>(std::max(color->scale, 1u));
+        // makes of the frame, sat half a native pixel off. Below 1x it is
+        // half a GS pixel again: a host pixel is then sampled in the middle
+        // of the GS samples it stands for, which leaves a copy between two
+        // reduced targets exact, filtered or not.
+        const float sampleOffset = kSampleOffset / static_cast<float>(color->scale.whole());
         draw.vertexUniforms.adjust[0] = sampleOffset;
         draw.vertexUniforms.adjust[1] = sampleOffset;
         draw.vertexUniforms.adjust[2] = kClipYDirection;
@@ -1470,6 +1494,13 @@ struct SdlGpuBackend::Impl {
         draw.sampler = device.sampler();
         GsPageSet tailPages;
         bool hardwareSampling = false;
+        // A CT16 target takes bit-exact copies of reinterpreted pixels, which
+        // filtering would blend. Any other 2D draw into a reduced target is
+        // filtered even when the GS would not: point sampling would drop whole
+        // columns of the text.
+        const bool reducedCopy = color->scale.reduced() &&
+            (color->psm == GS_PSM_CT16 || color->psm == GS_PSM_CT16S);
+        const bool linearFilter = color->scale.reduced() && state.prim.fst ? !reducedCopy : state.linearFilter;
         float textureScale = 1.0f;
         if (state.prim.tme) {
             ++stats.texturedPrimitives;
@@ -1547,12 +1578,12 @@ struct SdlGpuBackend::Impl {
                 }
                 taker->snapshotRegion.merge(reads);
                 taker->snapshotPadding.merge(feedbackPadding);
-                textureScale = static_cast<float>(draw.snapshotOf->scale);
+                textureScale = static_cast<float>(draw.snapshotOf->scale.shaderCode());
                 liveTargetTexa();
             } else if (directSample) {
                 texture = sampled->texture;
                 draw.source = sampled;
-                textureScale = static_cast<float>(sampled->scale);
+                textureScale = static_cast<float>(sampled->scale.shaderCode());
                 ++stats.texturesFromLiveTargets;
                 liveTargetTexa();
             } else if (copyFeedback) {
@@ -1568,7 +1599,7 @@ struct SdlGpuBackend::Impl {
                     return;
                 }
                 feedbackCopied = true;
-                textureScale = static_cast<float>(sampled->scale);
+                textureScale = static_cast<float>(sampled->scale.shaderCode());
                 liveTargetTexa();
             } else {
                 if (sampled == color && sampled != nullptr)
@@ -1595,9 +1626,9 @@ struct SdlGpuBackend::Impl {
                 // way), so a host sampler wraps and filters it like the GS.
                 // Region wrap modes and scaled 2D draws stay in the shader.
                 const GsClampState wrap = gsDecodeClamp(context.clamp);
-                hardwareSampling = texture && device.specialisedShaders() && state.linearFilter &&
+                hardwareSampling = texture && device.specialisedShaders() && linearFilter &&
                     wrap.wrapU <= kWrapClamp && wrap.wrapV <= kWrapClamp &&
-                    !(state.prim.fst && color->scale > 1u);
+                    !(state.prim.fst && color->scale.whole() > 1u);
                 if (hardwareSampling)
                     draw.sampler = device.filteringSampler(wrap.wrapU == kWrapRepeat, wrap.wrapV == kWrapRepeat);
             }
@@ -1608,7 +1639,7 @@ struct SdlGpuBackend::Impl {
                     control |= kFragFlagFst;
                 if (context.tex0.tcc != 0u)
                     control |= kFragFlagTcc;
-                if (state.linearFilter)
+                if (linearFilter)
                     control |= kFragFlagLinear;
                 // A sprite's UVs can span a texel more than its pixels (DQ8's
                 // font: 23 texels over 22 pixels), so the GS never reaches the
@@ -1618,10 +1649,10 @@ struct SdlGpuBackend::Impl {
                 // copies of reinterpreted pixels. Filtering between native
                 // pixels would blend neighbouring halfwords, so they sample
                 // on the native grid too, bilinear or not.
-                if (state.prim.fst && color->scale > 1u &&
+                if (state.prim.fst && color->scale.whole() > 1u &&
                     (!state.linearFilter || color->psm == GS_PSM_CT16 || color->psm == GS_PSM_CT16S))
                     control |= kFragFlagNativeGrid |
-                               (std::min<uint32_t>(color->scale, 15u) << kFragTargetScaleShift);
+                               (color->scale.shaderCode() << kFragTargetScaleShift);
                 textureWidth = static_cast<float>(std::max<uint16_t>(state.textureWidth, 1u));
                 textureHeight = static_cast<float>(std::max<uint16_t>(state.textureHeight, 1u));
                 clampState = gsDecodeClamp(context.clamp);
@@ -1656,11 +1687,13 @@ struct SdlGpuBackend::Impl {
         if (device.specialisedShaders())
             draw.pipeline.shaderVariant = gsShaderVariant(draw.fragmentUniforms, hardwareSampling);
 
-        const uint32_t scissorScale = color->scale;
-        draw.scissor.x = static_cast<int>(context.scissor.x0 * scissorScale);
-        draw.scissor.y = static_cast<int>(context.scissor.y0 * scissorScale);
-        draw.scissor.w = static_cast<int>((context.scissor.x1 - context.scissor.x0 + 1u) * scissorScale);
-        draw.scissor.h = static_cast<int>((context.scissor.y1 - context.scissor.y0 + 1u) * scissorScale);
+        const GsScale targetScale = color->scale;
+        draw.scissor.x = static_cast<int>(targetScale.edge(context.scissor.x0));
+        draw.scissor.y = static_cast<int>(targetScale.edge(context.scissor.y0));
+        draw.scissor.w = static_cast<int>(targetScale.edge(context.scissor.x1 + 1u)) - draw.scissor.x;
+        draw.scissor.h = static_cast<int>(targetScale.edge(context.scissor.y1 + 1u)) - draw.scissor.y;
+        if (draw.scissor.w == 0 || draw.scissor.h == 0)
+            return;
 
         const float offsetX = static_cast<float>(context.xyoffset.ofx) / 16.0f;
         const float offsetY = static_cast<float>(context.xyoffset.ofy) / 16.0f;
@@ -1668,7 +1701,8 @@ struct SdlGpuBackend::Impl {
             1.0f / static_cast<float>(depthMaximumForPsm(context.zbuf.psm));
 
         const uint32_t firstVertex = static_cast<uint32_t>(vertices.size());
-        appendPrimitive(batch, offsetX, offsetY, depthScale);
+        appendPrimitive(batch, offsetX, offsetY, depthScale,
+                        static_cast<float>(1.0 / std::min(color->scale.factor(), 1.0)));
         const uint32_t addedVertices = static_cast<uint32_t>(vertices.size()) - firstVertex;
         if (addedVertices == 0u)
             return;
@@ -1988,9 +2022,10 @@ struct SdlGpuBackend::Impl {
                 }
 
                 // A clear has to reach the whole surface.
+                const GsScale targetScale = plan.color->scale;
                 if (!clearsDepth)
-                    device.limitNextPass(plan.area.x0 * plan.color->scale, plan.area.y0 * plan.color->scale,
-                                         plan.area.x1 * plan.color->scale, plan.area.y1 * plan.color->scale);
+                    device.limitNextPass(targetScale.edge(plan.area.x0), targetScale.edge(plan.area.y0),
+                                         targetScale.edge(plan.area.x1), targetScale.edge(plan.area.y1));
                 pass = SDL_BeginGPURenderPass(commands, &colorInfo, 1u, plan.depth ? &depthInfo : nullptr);
                 if (!pass) {
                     return setError(std::string("SDL_BeginGPURenderPass: ") + SDL_GetError());
@@ -2005,8 +2040,8 @@ struct SdlGpuBackend::Impl {
                 SDL_GPUViewport viewport{};
                 viewport.x = 0.0f;
                 viewport.y = 0.0f;
-                viewport.w = static_cast<float>(batch.color->width * batch.color->scale);
-                viewport.h = static_cast<float>(batch.color->height * batch.color->scale);
+                viewport.w = static_cast<float>(batch.color->width * targetScale.factor());
+                viewport.h = static_cast<float>(batch.color->height * targetScale.factor());
                 viewport.min_depth = 0.0f;
                 viewport.max_depth = 1.0f;
                 SDL_SetGPUViewport(pass, &viewport);
@@ -2121,12 +2156,12 @@ struct SdlGpuBackend::Impl {
                      const GsDisplaySetup &setup,
                      bool halfHeightSource,
                      bool allowPreferred,
-                     uint32_t factor,
+                     GsScale factor,
                      std::vector<uint8_t> &out,
                      uint32_t &sourceFbp,
                      bool &usedPreferred) {
-        const uint32_t width = setup.width * factor;
-        const uint32_t height = setup.height * factor;
+        const uint32_t width = factor.size(setup.width);
+        const uint32_t height = factor.size(setup.height);
         out.assign(static_cast<size_t>(width) * height * 4u, 0u);
 
         uint32_t sourceBase = setup.fbp << 5u;
@@ -2153,16 +2188,17 @@ struct SdlGpuBackend::Impl {
         if (!gsIsColorFramePsm(sourcePsm))
             return;
 
+        // FFMD=1 reads a half-height buffer, so each source row covers two
+        // output rows.
+        auto nativeRowFor = [&](uint32_t y) {
+            const uint32_t nativeY = factor.gsPixel(y);
+            return originY + (halfHeightSource ? nativeY / 2u : nativeY);
+        };
         // Output row y maps to native row y/factor; the sub-row index is kept
-        // so a scaled source contributes all of its detail.
+        // so an enlarged source contributes all of its detail.
         auto sourceRowFor = [&](uint32_t y) {
-            const uint32_t nativeY = y / factor;
-            const uint32_t sub = y % factor;
-            // FFMD=1 reads a half-height buffer, so each source row covers two
-            // output rows.
-            const uint32_t nativeSource =
-                originY + (halfHeightSource ? nativeY / 2u : nativeY);
-            return nativeSource * factor + sub;
+            return factor.reduced() ? factor.holder(nativeRowFor(y))
+                                    : nativeRowFor(y) * factor.times + y % factor.times;
         };
 
         // DQ8_GFX_PRESENT_FROM_MEMORY forces the local-memory path, which is
@@ -2183,8 +2219,8 @@ struct SdlGpuBackend::Impl {
             std::vector<uint8_t> scaled;
             std::string error;
             if (downloadSurfaceScaled(*surface, scaled, error)) {
-                const uint32_t scaledWidth = surface->width * factor;
-                const uint32_t scaledHeight = surface->height * factor;
+                const uint32_t scaledWidth = factor.size(surface->width);
+                const uint32_t scaledHeight = factor.size(surface->height);
                 for (uint32_t y = 0u; y < height; ++y) {
                     const uint32_t sourceRow = sourceRowFor(y);
                     if (sourceRow >= scaledHeight)
@@ -2193,7 +2229,7 @@ struct SdlGpuBackend::Impl {
                     const uint8_t *source =
                         scaled.data() + static_cast<size_t>(sourceRow) * scaledWidth * 4u;
                     for (uint32_t x = 0u; x < width; ++x) {
-                        const uint32_t sourceColumn = originX * factor + x;
+                        const uint32_t sourceColumn = factor.edge(originX) + x;
                         if (sourceColumn >= scaledWidth)
                             break;
                         std::memcpy(destination + x * 4u, source + sourceColumn * 4u, 4u);
@@ -2224,11 +2260,11 @@ struct SdlGpuBackend::Impl {
             setError(std::move(error));
 
         for (uint32_t y = 0u; y < height; ++y) {
-            const uint32_t sourceRow = sourceRowFor(y) / factor;
+            const uint32_t sourceRow = nativeRowFor(y);
             uint8_t *destination = out.data() + static_cast<size_t>(y) * width * 4u;
             for (uint32_t x = 0u; x < width; ++x) {
                 const uint32_t value =
-                    vram.read(sourcePsm, sourceBase, sourceWidth, originX + x / factor, sourceRow);
+                    vram.read(sourcePsm, sourceBase, sourceWidth, originX + factor.gsPixel(x), sourceRow);
                 unpackDisplayColor(sourcePsm, value, destination + x * 4u);
             }
         }
@@ -2824,19 +2860,21 @@ struct SdlGpuBackend::Impl {
     // Depth is never read back, so depth targets start clean at the new size.
     void applyRequestedScale() {
         const uint32_t requested = requestedScale.exchange(0u, std::memory_order_acq_rel);
-        if (requested == 0u || !targets || requested == scale)
+        const GsScale wanted = GsScale::fromPercent(requested);
+        if (requested == 0u || !targets || wanted == scale)
             return;
         if (!flushDraws())
             return;
         std::string error;
         if (!targets->resolveAll(error)) {
-            std::fprintf(stderr, "[gfx] internal resolution stays %ux: %s\n", scale, error.c_str());
+            std::fprintf(stderr, "[gfx] internal resolution stays at %u%%: %s\n", scale.percent(), error.c_str());
             return;
         }
-        targets->setScale(requested);
+        targets->setScale(wanted);
         scale = targets->scale();
-        activeScale.store(scale, std::memory_order_release);
-        std::fprintf(stderr, "[gfx] internal resolution %ux\n", scale);
+        device.prepareKnownPipelines(scale);
+        activeScale.store(scale.percent(), std::memory_order_release);
+        std::fprintf(stderr, "[gfx] internal resolution %u%%\n", scale.percent());
     }
 
     // Uploads a CPU-composed frame into the present source. Only used when the
@@ -2918,7 +2956,7 @@ struct SdlGpuBackend::Impl {
 
     bool acquireGpuComposition(const GSPresentationRequest &request, const GsPmodeState &pmode,
                                const GsDisplaySetup &circuit1, const GsDisplaySetup &circuit2,
-                               bool halfHeightSource, uint32_t factor, PresentStage &stage) {
+                               bool halfHeightSource, GsScale factor, PresentStage &stage) {
         const char *disabled = std::getenv("DQ8_GFX_DISABLE_GPU_COMPOSE");
         const char *fromMemory = std::getenv("DQ8_GFX_PRESENT_FROM_MEMORY");
         if ((disabled && *disabled && std::strcmp(disabled, "0") != 0) ||
@@ -2935,20 +2973,20 @@ struct SdlGpuBackend::Impl {
         // importing CPU pixels. Pending transfers and aliases use its fallback.
         if (!valid(surface1) || !valid(surface2) || !device.ensureDisplayComposition())
             return false;
-        const uint32_t width = std::max(circuit1.width, circuit2.width) * factor;
-        const uint32_t height = std::max(circuit1.height, circuit2.height) * factor;
+        const uint32_t width = factor.size(std::max(circuit1.width, circuit2.width));
+        const uint32_t height = factor.size(std::max(circuit1.height, circuit2.height));
         if (!ensurePresentSource(width, height))
             return false;
         GsDisplayUniforms uniforms{};
-        uniforms.control[0] = factor;
+        uniforms.control[0] = factor.shaderCode();
         uniforms.control[1] = halfHeightSource;
         uniforms.control[2] = pmode.useFixedAlpha;
         uniforms.control[3] = pmode.blendWithBackground;
         const auto configure = [factor](uint32_t (&out)[4], const GsDisplaySetup &circuit) {
             out[0] = circuit.originX;
             out[1] = circuit.originY;
-            out[2] = circuit.width * factor;
-            out[3] = circuit.height * factor;
+            out[2] = factor.size(circuit.width);
+            out[3] = factor.size(circuit.height);
         };
         configure(uniforms.circuit1, circuit1);
         configure(uniforms.circuit2, circuit2);
@@ -2956,10 +2994,10 @@ struct SdlGpuBackend::Impl {
         uniforms.format[1] = circuit2.psm;
         uniforms.format[2] = pmode.fixedAlpha;
         uniforms.format[3] = static_cast<uint32_t>(request.bgcolor);
-        uniforms.sizes[0] = surface1->width * surface1->scale;
-        uniforms.sizes[1] = surface1->height * surface1->scale;
-        uniforms.sizes[2] = surface2->width * surface2->scale;
-        uniforms.sizes[3] = surface2->height * surface2->scale;
+        uniforms.sizes[0] = factor.size(surface1->width);
+        uniforms.sizes[1] = factor.size(surface1->height);
+        uniforms.sizes[2] = factor.size(surface2->width);
+        uniforms.sizes[3] = factor.size(surface2->height);
         std::string error;
         if (!device.composeDisplay(surface1->texture, surface2->texture, presentSource,
                                    width, height, uniforms, preparingSlot->prepared, error)) {
@@ -3008,8 +3046,9 @@ struct SdlGpuBackend::Impl {
         // DQ8 shows the same buffer on both circuits a line apart and blends
         // them 50/50, which hid interlace flicker on a TV. On a progressive
         // display it only blurs, by a native line at every internal scale.
-        // Reading both at one origin leaves the blend a no-op.
-        if (removeLineBlend.load(std::memory_order_relaxed) && circuit1.valid && circuit2.valid &&
+        // Reading both at one origin leaves the blend a no-op. A reduced target
+        // has no line to spare: the next one is two of the GS's away.
+        if ((removeLineBlend.load(std::memory_order_relaxed) || scale.reduced()) && circuit1.valid && circuit2.valid &&
             circuit1.fbp == circuit2.fbp && circuit1.psm == circuit2.psm &&
             circuit1.fbw == circuit2.fbw && circuit1.originX == circuit2.originX &&
             (circuit1.originY == circuit2.originY + 1u || circuit2.originY == circuit1.originY + 1u))
@@ -3019,7 +3058,7 @@ struct SdlGpuBackend::Impl {
         if (circuit1.valid && circuit2.valid)
             ++stats.secondaryDisplayCircuits;
 
-        const uint32_t factor = std::max<uint32_t>(scale, 1u);
+        const GsScale factor = scale;
         frame.mode = GSPresentationMode::HostPixels;
 
         if (circuit1.valid && circuit2.valid &&
@@ -3038,15 +3077,15 @@ struct SdlGpuBackend::Impl {
                 surface->needsUpload.empty() && surface->cpuPatches.empty() &&
                 only.originX == 0u && only.originY == 0u &&
                 !halfHeightSource) {
-                frame.width = only.width * factor;
-                frame.height = only.height * factor;
+                frame.width = factor.size(only.width);
+                frame.height = factor.size(only.height);
                 frame.rowPitchBytes = 0u;
                 frame.displayFbp = only.fbp;
                 frame.sourceFbp = only.fbp;
                 frame.mode = GSPresentationMode::BackendNative;
                 ++stats.nativePresents;
-                copyToPresentSource(surface->texture, surface->width * factor,
-                                    surface->height * factor);
+                copyToPresentSource(surface->texture, factor.size(surface->width),
+                                    factor.size(surface->height));
                 stage.native = true;
                 stage.haveFrame = true;
                 return;
@@ -3061,8 +3100,8 @@ struct SdlGpuBackend::Impl {
             readCircuit(request, circuit1, halfHeightSource, false, factor, stage.crt1, fbp1, preferred1);
             readCircuit(request, circuit2, halfHeightSource, false, factor, stage.crt2, fbp2, preferred2);
 
-            frame.width = std::max(circuit1.width, circuit2.width) * factor;
-            frame.height = std::max(circuit1.height, circuit2.height) * factor;
+            frame.width = factor.size(std::max(circuit1.width, circuit2.width));
+            frame.height = factor.size(std::max(circuit1.height, circuit2.height));
             frame.rowPitchBytes = frame.width * 4u;
             frame.displayFbp = circuit1.fbp;
             frame.sourceFbp = fbp1;
@@ -3072,8 +3111,8 @@ struct SdlGpuBackend::Impl {
             bool usedPreferred = false;
             readCircuit(request, primary, halfHeightSource, true, factor, frame.pixels,
                         sourceFbp, usedPreferred);
-            frame.width = primary.width * factor;
-            frame.height = primary.height * factor;
+            frame.width = factor.size(primary.width);
+            frame.height = factor.size(primary.height);
             frame.rowPitchBytes = frame.width * 4u;
             frame.displayFbp = primary.fbp;
             frame.sourceFbp = sourceFbp;
@@ -3179,7 +3218,7 @@ struct SdlGpuBackend::Impl {
             const GsPmodeState &pmode = stage.pmode;
             const GsDisplaySetup &circuit1 = stage.circuit1;
             const GsDisplaySetup &circuit2 = stage.circuit2;
-            const uint32_t factor = std::max<uint32_t>(scale, 1u);
+            const GsScale factor = scale;
 
             // Background, then circuit 2, then circuit 1 blended over the top.
             const uint8_t background[3] = {static_cast<uint8_t>(stage.bgcolor),
@@ -3196,8 +3235,8 @@ struct SdlGpuBackend::Impl {
                 }
             }
 
-            const uint32_t width2 = circuit2.width * factor;
-            const uint32_t height2 = circuit2.height * factor;
+            const uint32_t width2 = factor.size(circuit2.width);
+            const uint32_t height2 = factor.size(circuit2.height);
             if (!pmode.blendWithBackground) {
                 for (uint32_t y = 0u; y < std::min(height2, frame.height); ++y) {
                     std::memcpy(frame.pixels.data() + static_cast<size_t>(y) * frame.rowPitchBytes,
@@ -3206,8 +3245,8 @@ struct SdlGpuBackend::Impl {
                 }
             }
 
-            const uint32_t width1 = circuit1.width * factor;
-            const uint32_t height1 = circuit1.height * factor;
+            const uint32_t width1 = factor.size(circuit1.width);
+            const uint32_t height1 = factor.size(circuit1.height);
             for (uint32_t y = 0u; y < std::min(height1, frame.height); ++y) {
                 const uint8_t *source = stage.crt1.data() + static_cast<size_t>(y) * width1 * 4u;
                 uint8_t *destination = frame.pixels.data() +
@@ -3666,30 +3705,30 @@ void SdlGpuBackend::setCompletedRenderCounter(CompletedRenderCounter counter) {
     m_impl->titlePresents = m_impl->titleActiveFrames = 0u;
 }
 
-void SdlGpuBackend::setResolutionScale(uint32_t scale) {
+void SdlGpuBackend::setResolutionPercent(uint32_t percent) {
     std::lock_guard lock(m_impl->mutex);
     m_impl->flushDraws();
     std::string error;
+    m_impl->scale = GsScale::fromPercent(percent);
     if (m_impl->targets) {
         m_impl->targets->resolveAll(error);
-        m_impl->targets->setScale(scale);
-        m_impl->scale = m_impl->targets->scale();
-    } else {
-        m_impl->scale = std::clamp<uint32_t>(scale, 1u, 8u);
+        m_impl->targets->setScale(m_impl->scale);
     }
-    m_impl->activeScale.store(m_impl->scale, std::memory_order_release);
+    if (m_impl->device.valid())
+        m_impl->device.prepareKnownPipelines(m_impl->scale);
+    m_impl->activeScale.store(m_impl->scale.percent(), std::memory_order_release);
 }
 
-uint32_t SdlGpuBackend::resolutionScale() const {
+uint32_t SdlGpuBackend::resolutionPercent() const {
     std::lock_guard lock(m_impl->mutex);
-    return m_impl->scale;
+    return m_impl->scale.percent();
 }
 
-void SdlGpuBackend::requestResolutionScale(uint32_t scale) {
-    m_impl->requestedScale.store(std::clamp<uint32_t>(scale, 1u, 8u), std::memory_order_release);
+void SdlGpuBackend::requestResolutionPercent(uint32_t percent) {
+    m_impl->requestedScale.store(std::max(percent, 1u), std::memory_order_release);
 }
 
-uint32_t SdlGpuBackend::activeResolutionScale() const {
+uint32_t SdlGpuBackend::activeResolutionPercent() const {
     return m_impl->activeScale.load(std::memory_order_acquire);
 }
 

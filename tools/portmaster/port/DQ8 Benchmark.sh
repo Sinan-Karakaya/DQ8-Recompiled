@@ -162,13 +162,14 @@ SUMMARY=""
 # stream's status polls from the IOP every time instead of from the cache
 # (PS2X_IOP_QUERY_RPC empty), "nodraw" to draw nothing at all, which
 # measures how fast the game logic alone can go, "geo" to run VIF1, VU1 and
-# the GIF on a thread of their own (PS2X_GEOMETRY_THREAD). The same entry can be listed
+# the GIF on a thread of their own (PS2X_GEOMETRY_THREAD), "scale=N" for the GPU renderer's
+# resolution (0.75, 0.5). The same entry can be listed
 # more than once to repeat a run; each gets its own folder.
 RUNINDEX=0
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""; SCALE=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -184,15 +185,16 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       gpu) GPU=1 ;;
       nodraw) NODRAW=1 ;;
       geo) GEO=1 ;;
+      scale=*) SCALE="${OPT#scale=}" ;;
       *) SKIP="$OPT" ;;
     esac
   done
   RUNSCENE="$SCENE"
   # Without an adventure log only the boot is left to choose.
   if [ "$PLACE" = boot ] || [ "$SCENE" = prologue ]; then RUNSCENE="${PLACE:-$SCENE}"; fi
-  LABEL="$RUNSCENE, ${GPU:+GPU renderer, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${GEO:+, geometry thread}${NODRAW:+, nothing drawn}"
+  LABEL="$RUNSCENE, ${GPU:+GPU renderer${SCALE:+ at $SCALE}, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${GEO:+, geometry thread}${NODRAW:+, nothing drawn}"
   RUN="$OUT"
-  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${PLACE:+-$PLACE}${GPU:+-gpu}${GEO:+-geo}${NODRAW:+-nodraw}"
+  [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${PLACE:+-$PLACE}${GPU:+-gpu}${SCALE:+-scale$SCALE}${GEO:+-geo}${NODRAW:+-nodraw}"
   mkdir -p "$RUN/shots"
   export DQ8_GS_THREADS="$THREADS"
   if [ -n "$SKIP" ]; then export PS2X_FRAMESKIP="$SKIP"; else unset PS2X_FRAMESKIP; fi
@@ -250,22 +252,8 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   if [ -n "$GPU" ] && [ -x ./dq8-gpu ]; then
     BIN=./dq8-gpu
     GSARG="--gs=sdlgpu"
-    [ -f "$GAMEDIR/vk/img_icd.json" ] && export VK_ICD_FILENAMES="$GAMEDIR/vk/img_icd.json"
-    # The pipelines the game needs, made before it starts, and the driver's
-    # compiled code for them, kept from one run to the next.
-    mkdir -p "$GAMEDIR/gpu-pipelines"
-    export DQ8_GFX_PIPELINE_DIR="$GAMEDIR/gpu-pipelines"
-    # Knulli has no libgbm, so SDL's KMSDRM driver cannot start: use the
-    # offscreen driver, whose Vulkan surface our SDL3 patch puts on the
-    # screen through VK_KHR_display.
-    if ! ls /usr/lib/libgbm.so* /usr/lib/*/libgbm.so* >/dev/null 2>&1; then
-      export SDL_VIDEO_DRIVER=offscreen SDL_OFFSCREEN_VULKAN_DISPLAY=1
-      # The swapchain takes the window's size: make the (fullscreen) window
-      # the screen's size, and wait for each frame before it goes to the
-      # screen (the PowerVR showed frames half drawn).
-      export SDL_OFFSCREEN_DISPLAY_MODE="${DISPLAY_WIDTH:-1280}x${DISPLAY_HEIGHT:-720}"
-      export SDL_VULKAN_WAIT_BEFORE_PRESENT=1
-    fi
+    . "$GAMEDIR/gpu-env.sh"
+    [ -n "$SCALE" ] && GSARG="$GSARG --scale=$SCALE"
     # The usual screenshots make the GPU renderer compose every frame on the
     # CPU as well; take a picture of what was shown every 20 s instead.
     unset DQ8_GFX_SCREENSHOT_DIR

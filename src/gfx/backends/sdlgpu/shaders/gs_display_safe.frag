@@ -12,7 +12,7 @@
 layout(set = 2, binding = 0) uniform sampler2D circuit1Texture;
 layout(set = 2, binding = 1) uniform sampler2D circuit2Texture;
 layout(set = 3, binding = 0) uniform DisplayParams {
-    uvec4 control; // scale, half-height source, fixed alpha, background blend
+    uvec4 control; // scale code, half-height source, fixed alpha, background blend
     uvec4 circuit1; // native origin x/y, scaled output width/height
     uvec4 circuit2;
     uvec4 format; // PSM1, PSM2, ALP, BGCOLOR
@@ -20,11 +20,21 @@ layout(set = 3, binding = 0) uniform DisplayParams {
 } params;
 layout(location = 0) out vec4 outColor;
 
+// The texel of a circuit's target for one output pixel. Codes 14 and 15 are
+// the scales below one, three quarters and a half (GsScale::shaderCode).
+uvec2 sourceTexel(uvec2 pixel, uvec2 origin) {
+    uint code = params.control.x;
+    uint times = code == 14u ? 3u : code == 15u ? 1u : code;
+    uint over = code == 14u ? 4u : code == 15u ? 2u : 1u;
+    uint nativeY = ((2u * pixel.y + 1u) * over) / (2u * times);
+    uint sourceY = origin.y + (params.control.y != 0u ? nativeY / 2u : nativeY);
+    return uvec2((2u * origin.x * times + over - 1u) / (2u * over) + pixel.x,
+                 code >= 14u ? ((2u * sourceY + 1u) * times) / (2u * over)
+                             : sourceY * times + pixel.y % times);
+}
+
 uvec4 readCircuit1(uvec2 pixel) {
-    uint factor = params.control.x;
-    uint nativeY = pixel.y / factor;
-    uint sourceY = params.circuit1.y + (params.control.y != 0u ? nativeY / 2u : nativeY);
-    uvec2 sourcePixel = uvec2(params.circuit1.x * factor + pixel.x, sourceY * factor + pixel.y % factor);
+    uvec2 sourcePixel = sourceTexel(pixel, params.circuit1.xy);
     if (sourcePixel.x >= params.sizes.x || sourcePixel.y >= params.sizes.y)
         return uvec4(0u);
     uvec4 color = uvec4(texelFetch(circuit1Texture, ivec2(sourcePixel), 0) * 255.0 + 0.5);
@@ -35,10 +45,7 @@ uvec4 readCircuit1(uvec2 pixel) {
 }
 
 uvec3 readCircuit2(uvec2 pixel) {
-    uint factor = params.control.x;
-    uint nativeY = pixel.y / factor;
-    uint sourceY = params.circuit2.y + (params.control.y != 0u ? nativeY / 2u : nativeY);
-    uvec2 sourcePixel = uvec2(params.circuit2.x * factor + pixel.x, sourceY * factor + pixel.y % factor);
+    uvec2 sourcePixel = sourceTexel(pixel, params.circuit2.xy);
     if (sourcePixel.x >= params.sizes.z || sourcePixel.y >= params.sizes.w)
         return uvec3(0u);
     return uvec3(texelFetch(circuit2Texture, ivec2(sourcePixel), 0).rgb * 255.0 + 0.5);

@@ -37,7 +37,7 @@ int usage() {
                  "                      [--no-seed-vram] [--no-seed-regs] [--paths LIST]\n"
                  "                      [--require-content] [--dump-vram <file>] [--verbose]\n"
                  "                      [--trace-out <backend.trace>]\n"
-                 "                      [--gs sw|sdlgpu] [--scale N]\n"
+                 "                      [--gs sw|sdlgpu] [--scale N|0.75|0.5]\n"
                  "  dq8-gsreplay shot   <dump.gs> --out <prefix>\n"
                  "  dq8-gsreplay diff   <a.raw32> <b.raw32> [--fit a|b] [--tolerance N]\n"
                  "                      [--ignore-alpha] [--heatmap <file.png>]\n"
@@ -207,8 +207,8 @@ int cmdReplay(int argc, char **argv) {
                 return usage();
             }
         } else if (a == "--scale")
-            opt.resolutionScale =
-                static_cast<uint32_t>(std::strtoul(argValue(argc, argv, i), nullptr, 10));
+            opt.resolutionPercent =
+                static_cast<uint32_t>(std::strtod(argValue(argc, argv, i), nullptr) * 100.0 + 0.5);
         else if (a == "--paths") {
             const std::string list = argValue(argc, argv, i);
             uint32_t mask = 0;

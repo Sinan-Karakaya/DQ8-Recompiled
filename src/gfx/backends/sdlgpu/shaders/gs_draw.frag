@@ -52,7 +52,8 @@ layout(set = 3, binding = 0) uniform FragmentParams {
     //    the GS's /128 scale. 1.0 when the alpha channel must stay exact.
     // y: physical texels per GS texel. Above 1 when the bound texture is a
     //    render target being sampled directly, which is stored at the render
-    //    scale rather than the GS's own resolution.
+    //    scale rather than the GS's own resolution. SCALE_THREE_QUARTERS or
+    //    SCALE_HALF when that target is smaller than the GS's.
     // zw: live-target format (1=CT24, 2=CT16) and TA0 | TA1<<8 | AEM<<16.
     vec4 misc;
     // ALPHA operands/FIX, FBMSK, TEST, ABE/COLCLAMP/PABE/FBA and framebuffer PSM.
@@ -92,6 +93,18 @@ const bool HARDWARE_SAMPLING = ((kVariant >> 26u) & 1u) != 0u;
 #define TARGET_SCALE int((params.control.x >> 24u) & 15u)
 const bool HARDWARE_SAMPLING = false;
 #endif
+
+// GsScale::shaderCode() of the scales below one.
+const int SCALE_THREE_QUARTERS = 14;
+const int SCALE_HALF = 15;
+
+bool isReduced(int scale) {
+    return scale >= SCALE_THREE_QUARTERS;
+}
+
+float reducedFactor(int scale) {
+    return scale == SCALE_HALF ? 0.5 : 0.75;
+}
 
 const uint WRAP_REPEAT = 0u;
 const uint WRAP_CLAMP = 1u;
@@ -144,13 +157,17 @@ COLOR_PRECISION vec4 fetchTexelAt(ivec2 texel, vec2 subTexel) {
 
     const int scale = SOURCE_SCALE;
     ivec2 physical = wrapped * scale;
-    if (scale > 1)
+    ivec2 extent = size * scale;
+    if (isReduced(scale)) {
+        physical = ivec2((vec2(wrapped) + clamp(subTexel, vec2(0.0), vec2(0.999))) * reducedFactor(scale));
+        extent = max(ivec2(vec2(size) * reducedFactor(scale)), ivec2(1));
+    } else if (scale > 1)
         physical += g_plane.x >= 0.0 ? ivec2(g_plane)
                                      : ivec2(clamp(subTexel, vec2(0.0), vec2(0.999)) * float(scale));
     // Within the bound texture too: an upscaled target's sub-pixels past the
     // GS's last sample may reach a texel beyond the target, which the CPU
     // side does not pad when the GS itself never reads it.
-    const ivec2 bound = min(size * scale, textureSize(gsTexture, 0)) - 1;
+    const ivec2 bound = min(extent, textureSize(gsTexture, 0)) - 1;
     COLOR_PRECISION vec4 color = texelFetch(gsTexture, clamp(physical, ivec2(0), bound), 0);
     const uint format = SOURCE_FORMAT;
     if (format != 0u) {
@@ -228,6 +245,21 @@ COLOR_PRECISION vec4 sampleTexture() {
     // DQ8 copies the whole frame to its display buffer bilinearly. Native-grid
     // copies keep their sub-sample plane and stay on the GS path below.
     const int sourceScale = SOURCE_SCALE;
+    if (isReduced(sourceScale)) {
+        // The same across the fewer texels of a reduced target. Wrapping goes
+        // by the GS position in the middle of each.
+        const float factor = reducedFactor(sourceScale);
+        const vec2 physical = texel * factor - 0.5;
+        const vec2 first = floor(physical);
+        const vec2 weight = physical - first;
+        vec4 taps[4];
+        for (int i = 0; i < 4; ++i) {
+            const vec2 position = (first + vec2(i & 1, i >> 1) + 0.5) / factor;
+            const vec2 gsTexel = floor(position);
+            taps[i] = fetchTexelAt(ivec2(gsTexel), position - gsTexel);
+        }
+        return mix(mix(taps[0], taps[1], weight.x), mix(taps[2], taps[3], weight.x), weight.y);
+    }
     if (sourceScale > 1 && g_plane.x < 0.0) {
         const vec2 physical = texel * float(sourceScale) - 0.5;
         const ivec2 first = ivec2(floor(physical));

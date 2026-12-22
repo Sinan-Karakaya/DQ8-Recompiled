@@ -1093,15 +1093,20 @@ void LauncherApp::drawOptionsPage() {
                                      "You can switch back at any time.");
             ImGui::PopFont();
         };
-        ui::settingRow("Internal resolution", "A multiple of the PS2's own resolution. Above 1x is experimental.",
+        ui::settingRow("Internal resolution", "A multiple of the PS2's own resolution. Below 1x is faster on a weak GPU; "
+                       "anything but 1x is experimental.",
                        "Experimental");
-        static const char *const scales[] = {"1x", "2x", "3x", "4x"};
-        int scale = std::clamp(static_cast<int>(m_gameSettings.resolutionScale), 1, 4) - 1;
-        if (ui::segmented("scale", &scale, scales, 4)) {
-            m_gameSettings.resolutionScale = static_cast<uint32_t>(scale + 1);
+        static const char *const scales[] = {"0.5x", "0.75x", "1x", "2x", "3x", "4x"};
+        static constexpr uint32_t percents[] = {50u, 75u, 100u, 200u, 300u, 400u};
+        constexpr int kNative = 2;
+        int scale = 0;
+        while (scale < 5 && percents[scale] < m_gameSettings.resolutionPercent)
+            ++scale;
+        if (ui::segmented("scale", &scale, scales, 6)) {
+            m_gameSettings.resolutionPercent = percents[scale];
             changed = true;
         }
-        if (scale > 0)
+        if (scale != kNative)
             experimentalNote();
         ui::settingRow("Window");
         static const char *const modes[] = {"Windowed", "Fullscreen"};

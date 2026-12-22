@@ -304,6 +304,38 @@ private:
         geometry.atRestart = true;
         geometry.choices = kYesNo;
         m_rows.push_back(std::move(geometry));
+
+        // The launcher says so when the build with the GPU renderer is there.
+        const char *gpuBuild = std::getenv("DQ8_GPU_BUILD");
+        if (!gpuBuild || std::string(gpuBuild) != "1")
+            return;
+        Row renderer;
+        renderer.page = 2;
+        renderer.label = {"Draw with", "Dessiner avec", "Dibujar con", "Zeichnen mit", "Disegna con"};
+        renderer.help = {"Experimental: the graphics chip can be faster in 3D scenes.",
+                         "Expérimental : la puce graphique peut être plus rapide en 3D.",
+                         "Experimental: la gráfica puede ir más rápida en las zonas 3D.",
+                         "Experimentell: Der Grafikchip kann in 3D-Szenen schneller sein.",
+                         "Sperimentale: la grafica può essere più veloce nelle scene 3D."};
+        renderer.key = "renderer";
+        renderer.fallback = "cpu";
+        renderer.atRestart = true;
+        renderer.choices = {{"cpu", {"Processor", "Processeur", "Procesador", "Prozessor", "Processore"}},
+                            {"gpu", {"Graphics chip", "Puce graphique", "Gráfica", "Grafikchip", "Grafica"}}};
+        m_rows.push_back(std::move(renderer));
+
+        Row scale;
+        scale.page = 2;
+        scale.label = {"Graphics chip resolution", "Résolution (puce graphique)", "Resolución con la gráfica",
+                       "Auflösung (Grafikchip)", "Risoluzione con la grafica"};
+        scale.help = {"Lower is faster and blurrier.", "Plus bas : plus rapide et plus flou.",
+                      "Cuanto más baja, más rápido y más borroso.", "Niedriger ist schneller und unschärfer.",
+                      "Più bassa: più veloce e più sfocata."};
+        scale.key = "gpu_scale";
+        scale.fallback = "100";
+        scale.atRestart = true;
+        scale.choices = {{"100", same("100 %")}, {"75", same("75 %")}, {"50", same("50 %")}};
+        m_rows.push_back(std::move(scale));
     }
 
     // DQ8_MENU_SCRIPT drives the menu without a pad, for tests: "4 MENU; 5 DOWN;

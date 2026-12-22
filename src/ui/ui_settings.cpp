@@ -1,5 +1,7 @@
 #include "ui/ui_settings.h"
 
+#include "gfx/backends/sdlgpu/sdlgpu_scale.h"
+
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -73,6 +75,13 @@ void parseNumber(const std::string &text, T &out, T low, T high) {
         out = static_cast<T>(value);
 }
 
+// A multiple of the PS2's resolution, taken to the nearest one there is.
+void parseScale(const std::string &text, uint32_t &percent) {
+    double times = percent / 100.0;
+    parseNumber(text, times, 0.5, 8.0);
+    percent = gfx::GsScale::fromPercent(static_cast<uint32_t>(times * 100.0 + 0.5)).percent();
+}
+
 // "cross.1" in [controller] or [keyboard]: slot 1 or 2 of one pad input.
 void parseBinding(gfx::PadConfig &pad, bool keyboard, const std::string &key, const std::string &value) {
     const auto dot = key.rfind('.');
@@ -93,7 +102,7 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "width") parseNumber(value, s.windowWidth, 0, 16384);
         else if (key == "height") parseNumber(value, s.windowHeight, 0, 16384);
     } else if (section == "display") {
-        if (key == "scale") parseNumber(value, s.resolutionScale, 1u, 8u);
+        if (key == "scale") parseScale(value, s.resolutionPercent);
         else if (key == "aspect") parseNamed(kAspects, value, s.display.aspect);
         else if (key == "filter") parseNamed(kFilters, value, s.display.filter);
         else if (key == "integer_scale") parseBool(value, s.display.integerScale);
@@ -143,7 +152,7 @@ std::string serializeSettings(const Settings &s) {
     out << "; DQ8Recomp settings, written by the in-game menu (F1).\n\n"
         << "[window]\nfullscreen = " << flag(s.fullscreen) << "\nwidth = " << s.windowWidth
         << "\nheight = " << s.windowHeight << "\n\n"
-        << "[display]\nscale = " << s.resolutionScale << "\naspect = " << nameOf(kAspects, s.display.aspect)
+        << "[display]\nscale = " << s.resolutionPercent / 100.0 << "\naspect = " << nameOf(kAspects, s.display.aspect)
         << "\nfilter = " << nameOf(kFilters, s.display.filter)
         << "\ninteger_scale = " << flag(s.display.integerScale)
         << "\nremove_line_blend = " << flag(s.display.removeLineBlend)

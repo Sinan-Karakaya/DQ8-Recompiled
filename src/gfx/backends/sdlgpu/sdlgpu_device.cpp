@@ -497,7 +497,6 @@ bool SdlGpuDevice::create(std::string &error) {
     const char *choice = std::getenv("DQ8_GFX_SHADER");
     m_specialisedShaders = fragmentInfo.format == SDL_GPU_SHADERFORMAT_SPIRV &&
                            !(choice && std::strcmp(choice, "general") == 0);
-    prepareKnownPipelines();
     return true;
 }
 
@@ -514,9 +513,10 @@ std::string pipelineListHeader() {
 }
 }
 
-void SdlGpuDevice::prepareKnownPipelines() {
+void SdlGpuDevice::prepareKnownPipelines(GsScale scale) {
     if (m_pipelineList.empty())
         return;
+    const size_t before = m_pipelines.size();
     const auto start = std::chrono::steady_clock::now();
     std::ifstream list(m_pipelineList);
     std::string line;
@@ -533,6 +533,14 @@ void SdlGpuDevice::prepareKnownPipelines() {
         // A line cut short, or of the shader not in use.
         if (!fields || (value[0] != 0u) != m_specialisedShaders)
             continue;
+        // Shaders that read a target know its resolution; those of another
+        // one would only make the start longer.
+        const auto otherScale = [&](uint32_t shift) {
+            const uint32_t code = (value[0] >> shift) & 15u;
+            return code != 0u && code != scale.shaderCode();
+        };
+        if (otherScale(GsShaderVariant::kSourceScaleShift) || otherScale(GsShaderVariant::kTargetScaleShift))
+            continue;
         GsPipelineKey key{};
         key.shaderVariant = value[0];
         key.colorFormat = value[1];
@@ -546,8 +554,9 @@ void SdlGpuDevice::prepareKnownPipelines() {
             std::fprintf(stderr, "[gfx] pipeline from %s: %s\n", m_pipelineList.c_str(), error.c_str());
     }
     m_preparingPipelines = false;
-    if (!m_pipelines.empty())
-        savePipelineCache();
+    if (m_pipelines.size() == before)
+        return;
+    savePipelineCache();
     std::fprintf(stderr, "[gfx] %zu pipelines ready in %lld ms\n", m_pipelines.size(),
                  static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - start).count()));
@@ -636,7 +645,7 @@ std::string SdlGpuDevice::driverName() const {
 }
 
 bool SdlGpuDevice::reinterpretColor(SDL_GPUTexture *source, SDL_GPUTexture *destination,
-                                    uint32_t width, uint32_t height, bool destination16, uint32_t scale,
+                                    uint32_t width, uint32_t height, bool destination16, GsScale scale,
                                     std::string &error) {
     if (!m_reinterpretPipeline) {
         SDL_GPUShaderCreateInfo vertexInfo{};
@@ -711,12 +720,11 @@ bool SdlGpuDevice::reinterpretColor(SDL_GPUTexture *source, SDL_GPUTexture *dest
         return false;
     }
     SDL_BindGPUGraphicsPipeline(pass, m_reinterpretPipeline);
-    scale = std::max(scale, 1u);
-    SDL_GPUViewport viewport{0.0f, 0.0f, float(width * scale), float(height * scale), 0.0f, 1.0f};
+    SDL_GPUViewport viewport{0.0f, 0.0f, float(scale.size(width)), float(scale.size(height)), 0.0f, 1.0f};
     SDL_SetGPUViewport(pass, &viewport);
     SDL_GPUTextureSamplerBinding binding{source, m_sampler};
     SDL_BindGPUFragmentSamplers(pass, 0u, &binding, 1u);
-    const uint32_t control[4] = {uint32_t(destination16), scale, 0u, 0u};
+    const uint32_t control[4] = {uint32_t(destination16), scale.shaderCode(), 0u, 0u};
     SDL_PushGPUFragmentUniformData(commands, 0u, control, sizeof(control));
     SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
     SDL_EndGPURenderPass(pass);
@@ -728,7 +736,7 @@ bool SdlGpuDevice::reinterpretColor(SDL_GPUTexture *source, SDL_GPUTexture *dest
 }
 
 bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination, uint32_t width,
-                             uint32_t height, uint32_t scale, const SDL_Rect &box,
+                             uint32_t height, GsScale scale, const SDL_Rect &box,
                              const std::vector<uint32_t> &mapping, std::string &error) {
     if (box.w <= 0 || box.h <= 0 || mapping.size() != size_t(box.w) * size_t(box.h) * 4u) {
         error = "localCopy: mapping does not match its box";
@@ -792,8 +800,14 @@ bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination
         }
     }
 
-    scale = std::max(scale, 1u);
-    if (!reserveLocalCopy(width * scale, height * scale, static_cast<uint32_t>(box.w),
+    // The texture pixels of the box; a tiny one can fall between them.
+    const SDL_Rect scissor{int(scale.edge(uint32_t(box.x))), int(scale.edge(uint32_t(box.y))),
+                           int(scale.edge(uint32_t(box.x + box.w)) - scale.edge(uint32_t(box.x))),
+                           int(scale.edge(uint32_t(box.y + box.h)) - scale.edge(uint32_t(box.y)))};
+    if (scissor.w == 0 || scissor.h == 0)
+        return true;
+    const uint32_t textureWidth = scale.size(width), textureHeight = scale.size(height);
+    if (!reserveLocalCopy(textureWidth, textureHeight, static_cast<uint32_t>(box.w),
                           static_cast<uint32_t>(box.h), error))
         return false;
     const auto fail = [&](const char *what) {
@@ -818,7 +832,7 @@ bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination
     from.texture = destination;
     SDL_GPUTextureLocation to{};
     to.texture = m_localCopySnapshot;
-    SDL_CopyGPUTextureToTexture(copy, &from, &to, width * scale, height * scale, 1u, true);
+    SDL_CopyGPUTextureToTexture(copy, &from, &to, textureWidth, textureHeight, 1u, true);
     const SDL_GPUTextureTransferInfo mappingFrom{m_localCopyUpload, 0u, static_cast<uint32_t>(box.w),
                                                  static_cast<uint32_t>(box.h)};
     SDL_GPUTextureRegion mappingTo{};
@@ -838,10 +852,8 @@ bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination
         return fail("SDL_BeginGPURenderPass(local copy)");
     }
     SDL_BindGPUGraphicsPipeline(pass, m_localCopyPipeline);
-    const SDL_GPUViewport viewport{float(box.x * int(scale)), float(box.y * int(scale)),
-                                   float(box.w * int(scale)), float(box.h * int(scale)), 0.0f, 1.0f};
+    const SDL_GPUViewport viewport{float(scissor.x), float(scissor.y), float(scissor.w), float(scissor.h), 0.0f, 1.0f};
     SDL_SetGPUViewport(pass, &viewport);
-    const SDL_Rect scissor{box.x * int(scale), box.y * int(scale), box.w * int(scale), box.h * int(scale)};
     SDL_SetGPUScissor(pass, &scissor);
     const SDL_GPUTextureSamplerBinding bindings[3] = {
         {source == destination ? m_localCopySnapshot : source, m_sampler},
@@ -849,7 +861,7 @@ bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination
         {m_localCopyMapping, m_sampler},
     };
     SDL_BindGPUFragmentSamplers(pass, 0u, bindings, 3u);
-    const uint32_t control[4] = {scale, static_cast<uint32_t>(box.x), static_cast<uint32_t>(box.y), 0u};
+    const uint32_t control[4] = {scale.shaderCode(), static_cast<uint32_t>(box.x), static_cast<uint32_t>(box.y), 0u};
     SDL_PushGPUFragmentUniformData(commands, 0u, control, sizeof(control));
     SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
     SDL_EndGPURenderPass(pass);

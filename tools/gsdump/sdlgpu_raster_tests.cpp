@@ -15,6 +15,7 @@
 //     scale resolution -- so colour is compared within a threshold.
 
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#include "gfx/backends/sdlgpu/sdlgpu_scale.h"
 #include "gfx/gs/gs_vram.h"
 #include "gfx/gs/gs_transfer.h"
 
@@ -408,11 +409,11 @@ bool softwareComparisonCase(Harness &harness) {
 // local memory as the same native-resolution image.
 bool resolutionScaleCase(Harness &harness) {
     auto drawScene = [&](uint32_t scale, std::vector<uint32_t> &out) -> bool {
-        harness.gpu->setResolutionScale(scale);
+        harness.gpu->setResolutionPercent(scale * 100u);
         harness.begin();
-        if (harness.gpu->resolutionScale() != scale) {
+        if (harness.gpu->resolutionPercent() != scale * 100u) {
             std::fprintf(stderr, "FAIL: resolution scale: asked for %ux, backend reports %ux\n",
-                         scale, harness.gpu->resolutionScale());
+                         scale, harness.gpu->resolutionPercent() / 100u);
             return false;
         }
         GSDrawState state = baseState();
@@ -434,9 +435,9 @@ bool resolutionScaleCase(Harness &harness) {
         return false;
     if (!drawScene(2u, scaled) || reportBackendError(harness, "resolution scale"))
         return false;
-    harness.gpu->setResolutionScale(1u);
+    harness.gpu->setResolutionPercent(100u);
 
-    if (harness.gpu->resolutionScale() != 1u) {
+    if (harness.gpu->resolutionPercent() != 100u) {
         std::fprintf(stderr, "FAIL: resolution scale did not return to 1\n");
         return false;
     }
@@ -731,7 +732,7 @@ bool dualCircuitGpuCompositionCase(Harness &harness) {
     const uint32_t formats[] = {GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S};
     const uint32_t alphas[] = {0u, 1u, 63u, 64u, 127u, 128u, 254u, 255u};
     for (uint32_t scale : {1u, 2u}) {
-        harness.gpu->setResolutionScale(scale);
+        harness.gpu->setResolutionPercent(scale * 100u);
         for (uint32_t psm : formats) {
             harness.begin();
             for (uint32_t source = 0; source < 2u; ++source) {
@@ -799,7 +800,7 @@ bool dualCircuitGpuCompositionCase(Harness &harness) {
             }
         }
     }
-    harness.gpu->setResolutionScale(1u);
+    harness.gpu->setResolutionPercent(100u);
     return true;
 }
 
@@ -1045,7 +1046,7 @@ bool smallDrawReadbackCase(Harness &harness) {
 
 bool partialTargetRefreshCase(Harness &harness) {
     for (uint32_t scale : {1u, 2u}) {
-        harness.gpu->setResolutionScale(scale);
+        harness.gpu->setResolutionPercent(scale * 100u);
         harness.begin();
         const auto state = baseState();
         harness.submit(spriteBatch(state, 0, 0, kSurfaceWidth, kSurfaceHeight,
@@ -1075,7 +1076,7 @@ bool partialTargetRefreshCase(Harness &harness) {
             }
         }
     }
-    harness.gpu->setResolutionScale(1u);
+    harness.gpu->setResolutionPercent(100u);
     return true;
 }
 
@@ -1116,7 +1117,7 @@ bool opaqueSpriteRefreshCase(Harness &harness) {
 
 bool independentTargetResolveCase(Harness &harness) {
     for (uint32_t scale : {1u, 2u}) {
-        harness.gpu->setResolutionScale(scale);
+        harness.gpu->setResolutionPercent(scale * 100u);
         harness.begin();
         for (uint32_t target = 0; target < 3u; ++target) {
             auto state = baseState();
@@ -1150,13 +1151,13 @@ bool independentTargetResolveCase(Harness &harness) {
             }
         }
     }
-    harness.gpu->setResolutionScale(1u);
+    harness.gpu->setResolutionPercent(100u);
     return true;
 }
 
 bool feedbackSnapshotCase(Harness &harness) {
-    for (uint32_t scale : {1u, 2u}) {
-        harness.gpu->setResolutionScale(scale);
+    for (uint32_t scale : {100u, 200u, 75u, 50u}) {
+        harness.gpu->setResolutionPercent(scale);
         harness.begin();
         const auto state = baseState();
         harness.submit(spriteBatch(state, 8.0f, 8.0f, 16.0f, 16.0f,
@@ -1165,7 +1166,7 @@ bool feedbackSnapshotCase(Harness &harness) {
         textureState.prim.tme = true;
         textureState.prim.fst = true;
         // Bilinear feedback at 2x retains subpixel edge detail absent in software.
-        textureState.linearFilter = scale == 1u;
+        textureState.linearFilter = scale != 200u;
         textureState.textureWidth = 256u;
         textureState.textureHeight = 128u;
         textureState.context.tex0.tbp0 = kFramePage << 5u;
@@ -1201,14 +1202,93 @@ bool feedbackSnapshotCase(Harness &harness) {
         for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
             for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
                 if (harness.gpuPixel(x, y) != harness.cpuPixel(x, y)) {
-                    std::fprintf(stderr, "FAIL: feedback snapshot: scale=%u pixel (%u,%u)\n",
+                    std::fprintf(stderr, "FAIL: feedback snapshot: scale=%u%% pixel (%u,%u)\n",
                                  scale, x, y);
                     return false;
                 }
             }
         }
     }
-    harness.gpu->setResolutionScale(1u);
+    harness.gpu->setResolutionPercent(100u);
+    return true;
+}
+
+// Below the GS's resolution pixels are lost once, on the way in. After that a
+// copy between two targets, filtered or not, and a trip through the other
+// colour format must not lose or move any.
+bool reducedTargetCase(Harness &harness) {
+    constexpr uint32_t kCopyPage = kFramePage + 32u;
+    for (uint32_t percent : {75u, 50u}) {
+        for (const bool linear : {false, true}) {
+            harness.gpu->setResolutionPercent(percent);
+            harness.begin();
+            uint32_t noise = 12345u;
+            std::vector<uint32_t> original;
+            for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+                for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                    noise = noise * 1664525u + 1013904223u;
+                    // Values CT16 holds, so the trip through it can be exact.
+                    const uint32_t color = ((noise >> 4u) & 0x001f1f1fu) * 8u;
+                    harness.gpu->WriteVram(GS_PSM_CT32, kFramePage << 5u, kFrameWidthBlocks, x, y, color);
+                    original.push_back(color);
+                }
+            }
+            // Into the target, by drawing on a corner of it.
+            auto state = baseState();
+            harness.submit(spriteBatch(state, 0, 0, 8, 8, rgba(0x40u, 0x80u, 0xc0u, 0x80u)));
+            // Copied in strips, as DQ8 does.
+            auto copyState = baseState();
+            copyState.context.frame.fbp = kCopyPage;
+            copyState.prim.tme = true;
+            copyState.prim.fst = true;
+            copyState.linearFilter = linear;
+            copyState.textureWidth = 128u;
+            copyState.textureHeight = 128u;
+            copyState.context.tex0.tbp0 = kFramePage << 5u;
+            copyState.context.tex0.tbw = kFrameWidthBlocks;
+            copyState.context.tex0.psm = GS_PSM_CT32;
+            copyState.context.tex0.tfx = 1u;
+            copyState.context.tex0.tcc = 1u;
+            for (uint32_t x = 0u; x < kSurfaceWidth; x += 16u) {
+                auto batch = spriteBatch(copyState, float(x), 0.0f, float(x + 16u), float(kSurfaceHeight), 0x80808080u);
+                batch.vertices[0].u = uint16_t(x * 16u + 8u);
+                batch.vertices[0].v = 8u;
+                batch.vertices[1].u = uint16_t((x + 16u) * 16u + 8u);
+                batch.vertices[1].v = uint16_t(kSurfaceHeight * 16u + 8u);
+                harness.gpu->Submit(batch);
+            }
+            harness.gpu->Flush();
+            if (harness.gpu->stats().colorResolves != 0u) {
+                std::fprintf(stderr, "FAIL: reduced target: the copy went through local memory\n");
+                return false;
+            }
+            // The copy seen as CT16 and back; a draw into each view moves it.
+            for (const uint32_t psm : {uint32_t(GS_PSM_CT16), uint32_t(GS_PSM_CT32)}) {
+                auto view = baseState();
+                view.context.frame.fbp = kCopyPage;
+                view.context.frame.psm = psm;
+                view.context.scissor.y1 = uint16_t((psm == GS_PSM_CT16 ? 2u : 1u) * kSurfaceHeight - 1u);
+                harness.gpu->Submit(spriteBatch(view, 0, 0, 8, 8, rgba(0x40u, 0x80u, 0xc0u, 0x80u)));
+            }
+            harness.finish();
+            if (reportBackendError(harness, "reduced target"))
+                return false;
+            for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+                for (uint32_t x = 8u; x < kSurfaceWidth; ++x) {
+                    const auto scale = dq8::gfx::GsScale::fromPercent(percent);
+                    const uint32_t from = original[scale.gsPixel(scale.holder(y)) * kSurfaceWidth +
+                                                   scale.gsPixel(scale.holder(x))];
+                    const uint32_t to = harness.reader.read(GS_PSM_CT32, kCopyPage << 5u, kFrameWidthBlocks, x, y);
+                    if (from != to) {
+                        std::fprintf(stderr, "FAIL: reduced target: %u%% %s copy (%u,%u): %08x became %08x\n", percent,
+                                     linear ? "filtered" : "plain", x, y, from, to);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionPercent(100u);
     return true;
 }
 
@@ -1754,7 +1834,7 @@ bool hostPaletteOwnershipCase(Harness &harness) {
 
 bool disjointHostInvalidationCase(Harness &harness) {
     for (uint32_t variant = 0u; variant < 2u; ++variant) {
-        harness.gpu->setResolutionScale(variant == 0u ? 1u : 2u);
+        harness.gpu->setResolutionPercent(variant == 0u ? 100u : 200u);
         harness.begin();
         auto state = baseState();
         state.context.frame.fbw = 3u;
@@ -1794,7 +1874,7 @@ bool disjointHostInvalidationCase(Harness &harness) {
             return false;
         }
     }
-    harness.gpu->setResolutionScale(1u);
+    harness.gpu->setResolutionPercent(100u);
     return true;
 }
 
@@ -1987,6 +2067,7 @@ int main(int argc, char **argv) {
         {"softwareComparisonCase", [&] { return softwareComparisonCase(harness); }},
         {"blendMatrixCase", [&] { return blendMatrixCase(harness); }},
         {"texturedSpriteCase", [&] { return texturedSpriteCase(harness); }},
+        {"reducedTargetCase", [&] { return reducedTargetCase(harness); }},
         {"resolutionScaleCase", [&] { return resolutionScaleCase(harness); }},
         {"transferThenDrawCase", [&] { return transferThenDrawCase(harness); }},
         {"dualCircuitGpuCompositionCase", [&] { return dualCircuitGpuCompositionCase(harness); }},

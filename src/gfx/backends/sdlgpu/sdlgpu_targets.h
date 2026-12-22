@@ -2,8 +2,8 @@
 // textures at the configured resolution scale.
 //
 // This is the difference between this backend and the compute rasteriser it
-// replaces. Nothing draws into swizzled local memory, so a target can be any
-// multiple of its GS size; local memory is the backing store, synchronised at
+// replaces. Nothing draws into swizzled local memory, so a target can be
+// larger or smaller than its GS size; local memory is the backing store, synchronised at
 // the boundaries where something outside the GPU can observe it.
 //
 // GPU page ownership and exact CPU patches can coexist within one surface:
@@ -14,6 +14,7 @@
 //   refresh()      -> local memory back into the texture
 #pragma once
 
+#include "gfx/backends/sdlgpu/sdlgpu_scale.h"
 #include "gfx/gs/gs_vram.h"
 #include "runtime/gs/gs_types.h"
 
@@ -78,10 +79,10 @@ struct GsSurface {
     uint32_t psm = 0u;
     bool depth = false;
 
-    // Extent in GS pixels; the texture is this multiplied by `scale`.
+    // Extent in GS pixels; the texture is `scale.size()` of it.
     uint32_t width = 0u;
     uint32_t height = 0u;
-    uint32_t scale = 1u;
+    GsScale scale;
 
     SDL_GPUTexture *texture = nullptr;
 
@@ -138,8 +139,8 @@ public:
     GsTargetCache(const GsTargetCache &) = delete;
     GsTargetCache &operator=(const GsTargetCache &) = delete;
 
-    void setScale(uint32_t scale);
-    uint32_t scale() const { return m_scale; }
+    void setScale(GsScale scale);
+    GsScale scale() const { return m_scale; }
 
     void reset();
 
@@ -258,7 +259,7 @@ private:
 
     SdlGpuDevice &m_device;
     GsVram &m_vram;
-    uint32_t m_scale = 1u;
+    GsScale m_scale;
     std::vector<std::unique_ptr<GsSurface>> m_surfaces;
     std::vector<uint8_t> m_staging;
     struct CpuWords { uint64_t generation = 0u; uint64_t mask = 0u; };

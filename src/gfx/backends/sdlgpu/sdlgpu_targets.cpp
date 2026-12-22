@@ -149,10 +149,10 @@ void traceSurface(const char *what, const GsSurface &surface, uint64_t extra = 0
     if (!traceEnabled())
         return;
     std::fprintf(stderr,
-                 "[target] %-10s %s base=%05x fbw=%u psm=%02x %ux%u scale=%u "
+                 "[target] %-10s %s base=%05x fbw=%u psm=%02x %ux%u scale=%u%% "
                  "gpuDirty=%ux%u upload=%ux%u undefined=%d extra=%llu\n",
                  what, surface.depth ? "Z" : "C", surface.base, surface.bufferWidth,
-                 surface.psm, surface.width, surface.height, surface.scale,
+                 surface.psm, surface.width, surface.height, surface.scale.percent(),
                  surface.gpuDirty.width(), surface.gpuDirty.height(),
                  surface.needsUpload.width(), surface.needsUpload.height(),
                  surface.undefined ? 1 : 0, static_cast<unsigned long long>(extra));
@@ -167,13 +167,12 @@ GsTargetCache::~GsTargetCache() {
     reset();
 }
 
-void GsTargetCache::setScale(uint32_t scale) {
-    const uint32_t clamped = std::clamp<uint32_t>(scale, 1u, 8u);
-    if (clamped == m_scale)
+void GsTargetCache::setScale(GsScale scale) {
+    if (scale == m_scale)
         return;
     // Every texture is sized in scaled pixels, so none of them survive.
     reset();
-    m_scale = clamped;
+    m_scale = scale;
 }
 
 void GsTargetCache::reset() {
@@ -207,8 +206,8 @@ bool GsTargetCache::createTexture(GsSurface &surface, std::string &error) {
 
     SDL_GPUTextureCreateInfo info{};
     info.type = SDL_GPU_TEXTURETYPE_2D;
-    info.width = surface.width * surface.scale;
-    info.height = surface.height * surface.scale;
+    info.width = surface.scale.size(surface.width);
+    info.height = surface.scale.size(surface.height);
     info.layer_count_or_depth = 1u;
     info.num_levels = 1u;
     info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -444,10 +443,10 @@ namespace {
 bool ct32Layout(uint32_t psm) { return psm == GS_PSM_CT32 || psm == GS_PSM_CT24; }
 
 // Whole CT32 pages: each GS page is one 64x32 cell of the surface (a block
-// scale times that when upscaled), so host writes can be patched in and
-// uploads done page by page. `anyScale` accepts an upscaled one too.
+// scaled like the rest), so host writes can be patched in and uploads done
+// page by page. `anyScale` accepts a scaled one too.
 bool nativeCt32(const GsSurface &surface, bool anyScale = false) {
-    return ct32Layout(surface.psm) && (anyScale || surface.scale == 1u) && (surface.base & 31u) == 0u &&
+    return ct32Layout(surface.psm) && (anyScale || surface.scale.native()) && (surface.base & 31u) == 0u &&
            surface.width == surface.bufferWidth * 64u &&
            surface.pages.count() == surface.bufferWidth * ((surface.height + 31u) / 32u) &&
            !surface.undefined;
@@ -678,8 +677,8 @@ bool GsTargetCache::resolveForHostWrite(const GsPageSet &pages, std::string &err
         // Whole CT32 pages refresh page by page, never over a page the GPU
         // still owns, so only the owned pages the write lands in part of
         // need their contents in local memory: it replaces the rest of
-        // what it touches. At a scale above 1 a resolve is a full stall and
-        // a downsample, and DQ8 reuses target memory for texture uploads.
+        // what it touches. At another scale a resolve is a full stall and
+        // a resampling, and DQ8 reuses target memory for texture uploads.
         if (nativeCt32(surface, true) && surface.height % 32u == 0u) {
             const bool replaced = (held & ~lanes) == 0u && !halfBytes;
             const GsPageSet partial = pages & (replaced ? ~covered : ~GsPageSet{}) & surface.ownedPages;
@@ -720,7 +719,7 @@ bool GsTargetCache::resolveSurfaces(const std::vector<GsSurface *> &surfaces,
     uint64_t bytes = 0u;
     bool canBatch = surfaces.size() > 1u;
     for (const auto *surface : surfaces) {
-        canBatch = canBatch && surface->scale == 1u;
+        canBatch = canBatch && surface->scale.native();
         bytes += (uint64_t(surface->gpuDirty.width()) * surface->gpuDirty.height() * 4u + 255u) & ~uint64_t(255u);
     }
     if (!canBatch || bytes > 16u * 1024u * 1024u) {
@@ -970,7 +969,7 @@ bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error) {
         }
     }
     // Whole CT32 pages at the surface's own scale: GPU page copies between
-    // them keep an upscaled target's detail, where a resolve would bring it
+    // them keep a scaled target's pixels, where a resolve would bring it
     // down to native and stall for the readback.
     auto nativePages = [&surface](const GsSurface &s) {
         return s.psm == GS_PSM_CT32 && s.scale == surface.scale && (s.base & 31u) == 0u &&
@@ -1031,16 +1030,16 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
             if (!shared.test(page)) continue;
             const uint32_t srcPage = (page + kGsPageCount - (source->base >> 5u)) % kGsPageCount;
             const uint32_t dstPage = (page + kGsPageCount - (surface.base >> 5u)) % kGsPageCount;
-            const uint32_t scale = std::max(surface.scale, 1u);
+            const uint32_t pageWidth = surface.scale.size(64u), pageHeight = surface.scale.size(32u);
             SDL_GPUTextureLocation from{};
             from.texture = source->texture;
-            from.x = (srcPage % source->bufferWidth) * 64u * scale;
-            from.y = (srcPage / source->bufferWidth) * 32u * scale;
+            from.x = (srcPage % source->bufferWidth) * pageWidth;
+            from.y = (srcPage / source->bufferWidth) * pageHeight;
             SDL_GPUTextureLocation to{};
             to.texture = surface.texture;
-            to.x = (dstPage % surface.bufferWidth) * 64u * scale;
-            to.y = (dstPage / surface.bufferWidth) * 32u * scale;
-            SDL_CopyGPUTextureToTexture(copy, &from, &to, 64u * scale, 32u * scale, 1u, false);
+            to.x = (dstPage % surface.bufferWidth) * pageWidth;
+            to.y = (dstPage / surface.bufferWidth) * pageHeight;
+            SDL_CopyGPUTextureToTexture(copy, &from, &to, pageWidth, pageHeight, 1u, false);
         }
     }
     SDL_EndGPUCopyPass(copy);
@@ -1076,8 +1075,8 @@ bool GsTargetCache::download(GsSurface &surface,
         error = std::string("SDL_SubmitGPUCommandBuffer(before download): ") + SDL_GetError();
         return false;
     }
-    return m_device.downloadTexture(surface.texture, surface.width * surface.scale,
-                                    surface.height * surface.scale, out, error);
+    return m_device.downloadTexture(surface.texture, surface.scale.size(surface.width),
+                                    surface.scale.size(surface.height), out, error);
 }
 
 // Reads one region of a surface back at GS resolution, as tightly packed RGBA8
@@ -1085,7 +1084,8 @@ bool GsTargetCache::download(GsSurface &surface,
 //
 // At scale 1 the region comes straight out of the surface. Above it, the region
 // is point-sampled down through a staging texture first, because local memory
-// has nowhere to put the extra samples.
+// has nowhere to put the extra samples. Below it, each texture pixel is
+// repeated over the GS pixels it stands for.
 bool GsTargetCache::downloadScaled(GsSurface &surface,
                                    const GsRegion &region,
                                    std::vector<uint8_t> &out,
@@ -1096,17 +1096,22 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
         return false;
     }
 
-    const uint32_t width = region.width();
-    const uint32_t height = region.height();
-    const size_t bytes = static_cast<size_t>(width) * height * 4u;
-    out.resize(bytes);
+    const GsScale scale = surface.scale;
+    uint32_t width = region.width();
+    uint32_t height = region.height();
+    out.resize(static_cast<size_t>(width) * height * 4u);
 
     SDL_GPUTexture *native = surface.texture;
     SDL_GPUTexture *staging = nullptr;
     uint32_t sourceX = region.x0;
     uint32_t sourceY = region.y0;
 
-    if (surface.scale != 1u) {
+    if (scale.reduced()) {
+        sourceX = std::min(scale.holder(region.x0), scale.size(surface.width) - 1u);
+        sourceY = std::min(scale.holder(region.y0), scale.size(surface.height) - 1u);
+        width = std::min(scale.holder(region.x1 - 1u) + 1u, scale.size(surface.width)) - sourceX;
+        height = std::min(scale.holder(region.y1 - 1u) + 1u, scale.size(surface.height)) - sourceY;
+    } else if (!scale.native()) {
         SDL_GPUTextureCreateInfo stagingInfo{};
         stagingInfo.type = SDL_GPU_TEXTURETYPE_2D;
         stagingInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -1126,6 +1131,7 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
         sourceY = 0u;
     }
 
+    const size_t bytes = static_cast<size_t>(width) * height * 4u;
     SDL_GPUTransferBufferCreateInfo transferInfo{};
     transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
     transferInfo.size = static_cast<uint32_t>(bytes);
@@ -1153,10 +1159,10 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
     if (staging) {
         SDL_GPUBlitInfo blit{};
         blit.source.texture = surface.texture;
-        blit.source.x = region.x0 * surface.scale;
-        blit.source.y = region.y0 * surface.scale;
-        blit.source.w = width * surface.scale;
-        blit.source.h = height * surface.scale;
+        blit.source.x = scale.edge(region.x0);
+        blit.source.y = scale.edge(region.y0);
+        blit.source.w = scale.size(width);
+        blit.source.h = scale.size(height);
         blit.destination.texture = staging;
         blit.destination.w = width;
         blit.destination.h = height;
@@ -1206,21 +1212,35 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
         release();
         return false;
     }
-    std::memcpy(out.data(), mapped, bytes);
+    if (scale.reduced()) {
+        std::vector<uint32_t> small(size_t(width) * height);
+        std::memcpy(small.data(), mapped, bytes);
+        for (uint32_t y = region.y0; y < region.y1; ++y) {
+            const uint32_t *from = small.data() + size_t(std::min(scale.holder(y) - sourceY, height - 1u)) * width;
+            uint8_t *to = out.data() + size_t(y - region.y0) * region.width() * 4u;
+            for (uint32_t x = region.x0; x < region.x1; ++x)
+                std::memcpy(to + size_t(x - region.x0) * 4u,
+                            from + std::min(scale.holder(x) - sourceX, width - 1u), 4u);
+        }
+    } else {
+        std::memcpy(out.data(), mapped, bytes);
+    }
     SDL_UnmapGPUTransferBuffer(device, download);
     release();
     return true;
 }
 
-// Writes one region of GS-resolution pixels into a surface, point-expanding it
-// when the surface is scaled.
 bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
     if (surface.cpuPatches.empty()) return true;
-    // Patches are in GS pixels; an upscaled surface takes each as a
-    // scale x scale block, like an upload of the whole surface would.
-    const uint32_t scale = std::max(surface.scale, 1u);
-    const auto patchBytes = [scale](const GsRegion &region) {
-        return (region.width() * scale * region.height() * scale * 4u + 255u) & ~255u;
+    // Patches are in GS pixels; the texture pixels standing for them take
+    // theirs, like an upload of the whole surface would.
+    const GsScale scale = surface.scale;
+    const auto scaled = [scale](const GsRegion &region) {
+        return GsRegion{scale.edge(region.x0), scale.edge(region.y0), scale.edge(region.x1), scale.edge(region.y1)};
+    };
+    const auto patchBytes = [&scaled](const GsRegion &region) {
+        const GsRegion to = scaled(region);
+        return (to.width() * to.height() * 4u + 255u) & ~255u;
     };
     uint32_t bytes = 0u;
     for (const auto &region : surface.cpuPatches)
@@ -1230,33 +1250,37 @@ bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
         return false;
     };
     SdlGpuDevice::Staging staging;
-    if (!m_device.beginStaging(bytes, staging)) return fail("upload staging");
+    if (!m_device.beginStaging(std::max(bytes, 4u), staging)) return fail("upload staging");
     uint8_t *mapped = staging.data;
     uint32_t offset = 0u;
     std::vector<uint32_t> row, wide;
     for (const auto &region : surface.cpuPatches) {
         const uint32_t width = region.width();
-        for (uint32_t y = region.y0; y < region.y1; ++y) {
-            uint8_t *out = mapped + offset + size_t(y - region.y0) * scale * width * scale * 4u;
-            if (scale == 1u && surface.psm == GS_PSM_CT32) {
-                GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth,
-                                   region.x0, y, width, out);
-                continue;
-            }
-            row.resize(width);
-            GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth,
-                               region.x0, y, width, reinterpret_cast<uint8_t *>(row.data()));
-            if (surface.psm == GS_PSM_CT24)
-                for (uint32_t &pixel : row)
-                    pixel &= 0x00ffffffu;
-            // Expanded aside and only written out: upload buffers are
+        if (scale.native() && surface.psm == GS_PSM_CT32) {
+            for (uint32_t y = region.y0; y < region.y1; ++y)
+                GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth, region.x0, y, width,
+                                   mapped + offset + size_t(y - region.y0) * width * 4u);
+            offset += patchBytes(region);
+            continue;
+        }
+        const GsRegion to = scaled(region);
+        row.resize(width);
+        wide.resize(to.width());
+        uint32_t rowRead = ~0u;
+        for (uint32_t y = to.y0; y < to.y1; ++y) {
+            // Resampled aside and only written out: upload buffers are
             // write-combined, so copying a row back out of one is very slow.
-            wide.resize(size_t(width) * scale);
-            for (uint32_t x = 0u; x < width; ++x)
-                for (uint32_t sx = 0u; sx < scale; ++sx)
-                    wide[size_t(x) * scale + sx] = row[x];
-            for (uint32_t sy = 0u; sy < scale; ++sy)
-                std::memcpy(out + size_t(sy) * width * scale * 4u, wide.data(), size_t(width) * scale * 4u);
+            const uint32_t gsY = scale.gsPixel(y);
+            if (gsY != rowRead) {
+                rowRead = gsY;
+                GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth,
+                                   region.x0, gsY, width, reinterpret_cast<uint8_t *>(row.data()));
+                for (uint32_t x = to.x0; x < to.x1; ++x) {
+                    const uint32_t pixel = row[scale.gsPixel(x) - region.x0];
+                    wide[x - to.x0] = surface.psm == GS_PSM_CT24 ? pixel & 0x00ffffffu : pixel;
+                }
+            }
+            std::memcpy(mapped + offset + size_t(y - to.y0) * to.width() * 4u, wide.data(), wide.size() * 4u);
         }
         offset += patchBytes(region);
     }
@@ -1270,19 +1294,23 @@ bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
     offset = 0u;
     uint64_t pixels = 0u;
     for (const auto &region : surface.cpuPatches) {
-        SDL_GPUTextureTransferInfo source{};
-        source.transfer_buffer = staging.buffer;
-        source.offset = staging.offset + offset;
-        source.pixels_per_row = region.width() * scale;
-        source.rows_per_layer = region.height() * scale;
-        SDL_GPUTextureRegion destination{};
-        destination.texture = surface.texture;
-        destination.x = region.x0 * scale;
-        destination.y = region.y0 * scale;
-        destination.w = region.width() * scale;
-        destination.h = region.height() * scale;
-        destination.d = 1u;
-        SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        // A patch thinner than a texture pixel can fall between two.
+        const GsRegion to = scaled(region);
+        if (!to.empty()) {
+            SDL_GPUTextureTransferInfo source{};
+            source.transfer_buffer = staging.buffer;
+            source.offset = staging.offset + offset;
+            source.pixels_per_row = to.width();
+            source.rows_per_layer = to.height();
+            SDL_GPUTextureRegion destination{};
+            destination.texture = surface.texture;
+            destination.x = to.x0;
+            destination.y = to.y0;
+            destination.w = to.width();
+            destination.h = to.height();
+            destination.d = 1u;
+            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        }
         pixels += uint64_t(region.width()) * region.height();
         offset += patchBytes(region);
     }
@@ -1296,6 +1324,8 @@ bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
     return true;
 }
 
+// Writes one region of GS-resolution pixels into a surface, point-sampling it
+// up or down when the surface is scaled.
 bool GsTargetCache::uploadNative(GsSurface &surface,
                                  const GsRegion &region,
                                  const std::vector<uint8_t> &pixels,
@@ -1304,16 +1334,39 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
     if (!device || !surface.texture || region.empty())
         return true;
 
-    const uint32_t width = region.width();
-    const uint32_t height = region.height();
-    const size_t bytes = static_cast<size_t>(width) * height * 4u;
-    if (pixels.size() < bytes) {
+    uint32_t width = region.width();
+    uint32_t height = region.height();
+    if (pixels.size() < static_cast<size_t>(width) * height * 4u) {
         error = "render target upload has too few pixels";
         return false;
     }
 
+    const GsScale scale = surface.scale;
+    const uint8_t *data = pixels.data();
+    uint32_t targetX = region.x0, targetY = region.y0;
+    std::vector<uint8_t> small;
+    if (scale.reduced()) {
+        // Fewer pixels to send than the region has: pick them here.
+        targetX = scale.edge(region.x0);
+        targetY = scale.edge(region.y0);
+        const uint32_t endX = scale.edge(region.x1), endY = scale.edge(region.y1);
+        if (targetX >= endX || targetY >= endY)
+            return true;
+        small.resize(size_t(endX - targetX) * (endY - targetY) * 4u);
+        uint8_t *out = small.data();
+        for (uint32_t y = targetY; y < endY; ++y) {
+            const uint8_t *row = pixels.data() + size_t(scale.gsPixel(y) - region.y0) * width * 4u;
+            for (uint32_t x = targetX; x < endX; ++x, out += 4u)
+                std::memcpy(out, row + size_t(scale.gsPixel(x) - region.x0) * 4u, 4u);
+        }
+        width = endX - targetX;
+        height = endY - targetY;
+        data = small.data();
+    }
+    const size_t bytes = static_cast<size_t>(width) * height * 4u;
+
     SDL_GPUTexture *native = nullptr;
-    if (surface.scale != 1u) {
+    if (!scale.native() && !scale.reduced()) {
         SDL_GPUTextureCreateInfo nativeInfo{};
         nativeInfo.type = SDL_GPU_TEXTURETYPE_2D;
         nativeInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -1341,7 +1394,7 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
         release();
         return false;
     }
-    std::memcpy(staging.data, pixels.data(), bytes);
+    std::memcpy(staging.data, data, bytes);
     m_device.endStaging(staging);
 
     SDL_GPUCommandBuffer *commands = m_device.commands();
@@ -1363,8 +1416,8 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
     source.rows_per_layer = height;
     SDL_GPUTextureRegion destination{};
     destination.texture = native ? native : surface.texture;
-    destination.x = native ? 0u : region.x0;
-    destination.y = native ? 0u : region.y0;
+    destination.x = native ? 0u : targetX;
+    destination.y = native ? 0u : targetY;
     destination.w = width;
     destination.h = height;
     destination.d = 1u;
@@ -1378,10 +1431,10 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
         blit.source.w = width;
         blit.source.h = height;
         blit.destination.texture = surface.texture;
-        blit.destination.x = region.x0 * surface.scale;
-        blit.destination.y = region.y0 * surface.scale;
-        blit.destination.w = width * surface.scale;
-        blit.destination.h = height * surface.scale;
+        blit.destination.x = scale.edge(region.x0);
+        blit.destination.y = scale.edge(region.y0);
+        blit.destination.w = scale.size(width);
+        blit.destination.h = scale.size(height);
         // A partial refresh must preserve the other target pixels.
         blit.load_op = SDL_GPU_LOADOP_LOAD;
         blit.filter = SDL_GPU_FILTER_NEAREST;

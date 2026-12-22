@@ -324,10 +324,18 @@ bool Overlay::gamepadShortcut(const SDL_GamepadButtonEvent &event) {
         toggleMenu(true);
         return true;
     }
-    if (!m_settings.backStartOpensMenu ||
-        (button != SDL_GAMEPAD_BUTTON_BACK && button != SDL_GAMEPAD_BUTTON_START))
+    if (!m_settings.backStartOpensMenu)
         return false;
     SDL_Gamepad *gamepad = SDL_GetGamepadFromID(event.which);
+    // Back + Y as well, like the software renderer's menu: PortMaster handhelds
+    // quit the game with Back + Start. Either of the two buttons that can be Y.
+    if ((button == SDL_GAMEPAD_BUTTON_NORTH || button == SDL_GAMEPAD_BUTTON_WEST) && gamepad &&
+        SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_BACK)) {
+        toggleMenu(true);
+        return true;
+    }
+    if (button != SDL_GAMEPAD_BUTTON_BACK && button != SDL_GAMEPAD_BUTTON_START)
+        return false;
     const SDL_GamepadButton other = button == SDL_GAMEPAD_BUTTON_BACK ? SDL_GAMEPAD_BUTTON_START
                                                                       : SDL_GAMEPAD_BUTTON_BACK;
     if (!gamepad || !SDL_GetGamepadButton(gamepad, other))
@@ -467,16 +475,16 @@ void Overlay::drawFrame() {
     }
     collectSavedScreenshots();
     sampleFrameRate();
-    if (m_pendingScale != 0u) {
+    if (m_pendingPercent != 0u) {
         // A new scale is applied as a frame is prepared, and a paused game
         // prepares none, so the wait only counts while it runs.
         if (pausing())
             m_pendingScaleSince = now();
-        if (m_backend.activeResolutionScale() == m_pendingScale) {
-            m_pendingScale = 0u;
+        if (m_backend.activeResolutionPercent() == m_pendingPercent) {
+            m_pendingPercent = 0u;
         } else if (now() - m_pendingScaleSince > 3.0) {
             notify("The internal resolution could not be changed", Icon::Warning);
-            m_pendingScale = 0u;
+            m_pendingPercent = 0u;
         }
     }
     if (m_menuOpen)
@@ -992,12 +1000,13 @@ void Overlay::setPadConfig(const gfx::PadConfig &config) {
     markDirty();
 }
 
-void Overlay::requestScale(uint32_t scale) {
-    scale = std::clamp(scale, 1u, 8u);
-    m_backend.requestResolutionScale(scale);
-    m_pendingScale = scale != m_backend.activeResolutionScale() ? scale : 0u;
+void Overlay::requestResolution(uint32_t percent) {
+    m_backend.requestResolutionPercent(percent);
+    m_pendingPercent = percent != m_backend.activeResolutionPercent() ? percent : 0u;
     m_pendingScaleSince = now();
-    m_settings.resolutionScale = scale;
+    m_settings.resolutionPercent = percent;
+    if (m_host.saveGameSetting)
+        m_host.saveGameSetting("gpu_scale", std::to_string(percent));
     markDirty();
 }
 

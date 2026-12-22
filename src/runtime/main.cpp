@@ -35,6 +35,7 @@
 
 #if defined(DQ8_HAS_SDLGPU)
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#include "gfx/backends/sdlgpu/sdlgpu_scale.h"
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
@@ -74,7 +75,7 @@ namespace
 
     std::unique_ptr<dq8::ui::Overlay> createMenu(PS2Runtime &runtime, dq8::gfx::SdlGpuBackend &backend,
                                                  dq8::ui::Settings settings, const std::string &settingsPath,
-                                                 bool sound)
+                                                 dq8::GameConfig *config, bool sound)
     {
         dq8::ui::HostServices host;
         host.version = DQ8_VERSION;
@@ -91,6 +92,13 @@ namespace
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         };
         host.guestFrame = [] { return ps2PadCurrentGuestFrame(); };
+        if (config)
+        {
+            host.saveGameSetting = [config](const char *key, const std::string &value) {
+                config->set(key, value);
+                config->save();
+            };
+        }
         auto menu = std::make_unique<dq8::ui::Overlay>(backend, std::move(settings), settingsPath, std::move(host));
         std::string error;
         if (!menu->initialize(backend.window(), backend.windowTextureFormat(), error))
@@ -192,7 +200,7 @@ int main(int argc, char **argv)
     bool sound = true;
     std::string rasterBackend = "sw";
     std::string configPath;
-    uint32_t resolutionScale = 0u; // 0: the menu's saved setting
+    uint32_t resolutionPercent = 0u; // 0: the menu's saved setting
 
     for (int i = 1; i < argc; ++i)
     {
@@ -215,7 +223,7 @@ int main(int argc, char **argv)
         }
         else if (arg.rfind("--scale=", 0) == 0)
         {
-            resolutionScale = static_cast<uint32_t>(std::strtoul(arg.c_str() + 8, nullptr, 10));
+            resolutionPercent = static_cast<uint32_t>(std::strtod(arg.c_str() + 8, nullptr) * 100.0 + 0.5);
         }
         else if (arg.rfind("--iso=", 0) == 0)
         {
@@ -255,7 +263,8 @@ int main(int argc, char **argv)
                         "                   with --iso before it: copy the files opened by name\n"
                         "                   (ELF, modules, overlays) out of the image into DIR, then exit\n"
                         "  --gs=BACKEND     raster backend: sw (default) or sdlgpu\n"
-                        "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run\n"
+                        "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run:\n"
+                        "                   1 to 8, or 0.75 or 0.5 for a slow GPU\n"
                         "                   (default: the in-game menu's setting)\n"
                         "  --mute           run the sound driver without playing anything\n"
                         "  --language=xx    console language: en, fr, es, de, it (PAL disc)\n"
@@ -338,8 +347,11 @@ int main(int argc, char **argv)
             {
                 std::fprintf(stderr, "[dq8] could not read %s; using default settings\n", settingsPath.c_str());
             }
+            // dq8.conf, where the software renderer's menu can set it too.
+            if (const int percent = gameConfig.getInt("gpu_scale", 0); percent > 0)
+                settings.resolutionPercent = dq8::gfx::GsScale::fromPercent(static_cast<uint32_t>(percent)).percent();
             // --scale is for this run; the saved setting stays as it was.
-            sdlBackend->setResolutionScale(resolutionScale != 0u ? resolutionScale : settings.resolutionScale);
+            sdlBackend->setResolutionPercent(resolutionPercent != 0u ? resolutionPercent : settings.resolutionPercent);
             const auto [width, height] = initialWindowSize(settings);
             std::string windowError;
             // Allow renderer comparisons using the runtime's presenter.
@@ -358,7 +370,8 @@ int main(int argc, char **argv)
             else
             {
                 runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
-                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, sound);
+                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath,
+                                  configPath.empty() ? nullptr : &gameConfig, sound);
             }
         }
     }
@@ -399,10 +412,10 @@ int main(int argc, char **argv)
         }
         else
         {
-            std::printf("[dq8] GS backend: sdlgpu (%s), video %s, internal scale %ux, %s\n",
+            std::printf("[dq8] GS backend: sdlgpu (%s), video %s, internal scale %u%%, %s\n",
                         sdlBackend->driverName().c_str(),
                         sdlBackend->videoDriverName().c_str(),
-                        sdlBackend->resolutionScale(),
+                        sdlBackend->resolutionPercent(),
                         sdlBackend->hasWindow()
                             ? "presenting natively (raylib not initialised)"
                             : "presenting through the runtime");

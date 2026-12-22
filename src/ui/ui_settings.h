@@ -20,7 +20,7 @@ struct Settings {
     // Picture
     // The game drops the line blend; the renderer's default keeps it for the tools.
     gfx::SdlGpuDisplayOptions display{.removeLineBlend = true};
-    uint32_t resolutionScale = 1u;
+    uint32_t resolutionPercent = 100u; // of the PS2's own; 50, 75, 100, 200 ... 800
 
     // Sound
     int volume = 100; // percent
