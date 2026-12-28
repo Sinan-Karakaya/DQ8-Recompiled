@@ -53,11 +53,12 @@ jobs:
           cmake -S tools/gsdump -B build/ci-gs -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug -DDQ8_GFX_ENABLE_SDLGPU=OFF
           cmake --build build/ci-gs --parallel 2 \
-            --target dq8-gs-threaded-tests dq8-gs-transfer-tests
+            --target dq8-gs-threaded-tests dq8-gs-transfer-tests \
+            dq8-frame-timeline-tests dq8-inbetween-tests dq8-gpu-workload-tests
 
       - name: Run CPU graphics tests
         if: github.event.repository.private
-        run: ctest --test-dir build/ci-gs -R '^(gs-threaded|gs-transfer)$' --no-tests=error --timeout 60 --output-on-failure
+        run: ctest --test-dir build/ci-gs -R '^(gs-threaded|gs-transfer|frame-timeline|inbetween|gpu-workload)$' --no-tests=error --timeout 60 --output-on-failure
 
   build:
     name: Runtime / ${{ matrix.name }}
@@ -81,9 +82,9 @@ jobs:
             aot-shards: 8
             aot-jobs: 2
     runs-on: ${{ matrix.os }}
-    # Linux x86-64 takes 36 to 38 minutes on a usual runner and 47 on a slow
-    # one, which 45 cut off in the middle of the tests.
-    timeout-minutes: 60
+    # Linux x86-64 takes 40 to 65 minutes, depending on the runner. A limit of 60
+    # cut it off in the middle of the tests.
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -228,7 +229,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/sdl" \
             -DDQ8_GFX_ENABLE_SDLGPU=ON
           cmake --build build/ci-gpu --target dq8-gsreplay dq8-gs-trace-replay \
-            dq8-gs-threaded-tests dq8-gs-transfer-tests dq8-sdlgpu-input-tests \
+            dq8-gs-threaded-tests dq8-gs-transfer-tests dq8-frame-timeline-tests \
+            dq8-inbetween-tests dq8-gpu-workload-tests dq8-sdlgpu-input-tests \
             dq8-sdlgpu-raster-tests dq8-movie-upload-tests dq8-ui-tests dq8-ui-preview
 
       - name: Run graphics tests
@@ -285,6 +287,130 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               summary.write('\n'.join(lines) + '\n')
           PY
+
+  # What the launcher builds on a player's computer, with the compiler it uses
+  # there, short of the translated game, which needs the disc. An empty corpus
+  # stands in for that, so all of dq8's own code is compiled and linked.
+  game:
+    name: Game / ${{ matrix.name }}
+    if: github.event.repository.private == false
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x86-64, MSVC
+            os: windows-2025
+            cc: cl
+            cxx: cl
+            python: python
+          - name: Linux x86-64, GCC
+            os: ubuntu-24.04
+            cc: gcc
+            cxx: g++
+            python: python3
+    runs-on: ${{ matrix.os }}
+    # GCC takes an hour, 25 minutes of it to optimize the runtime again for each program.
+    timeout-minutes: 120
+    # bash stops at the first failing command; pwsh only checks the last.
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libgl-dev \
+            libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev \
+            wayland-protocols libdecor-0-dev libegl1-mesa-dev libgbm-dev libdrm-dev \
+            libudev-dev libasound2-dev libpulse-dev libavcodec-dev libavformat-dev \
+            libavutil-dev libswresample-dev libswscale-dev
+
+      - name: Install Ninja
+        if: runner.os == 'Windows'
+        run: python -m pip install ninja
+
+      - name: Check out SDL
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: libsdl-org/SDL
+          ref: fa2c02bb6e21974a89ea9824bc53c9932abe5f9c # release-3.4.16
+          path: build/SDL
+          persist-credentials: false
+
+      # On Windows the Visual Studio generator finds MSVC without a developer prompt.
+      - name: Build SDL
+        run: |
+          cmake -S build/SDL -B build/sdl -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${RUNNER_TEMP//\\//}/sdl" -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build build/sdl --config Release --parallel 4
+          cmake --install build/sdl --config Release
+
+      # pwsh stops on nothing by itself, hence every exit code is checked.
+      - name: Build dq8 and its tests
+        shell: pwsh
+        run: |
+          if ($IsWindows) {
+            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+            Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+            Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          }
+          $temp = $env:RUNNER_TEMP -replace '\\', '/'
+          $here = $PWD.Path -replace '\\', '/'
+          $build = @('-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_C_COMPILER=${{ matrix.cc }}', '-DCMAKE_CXX_COMPILER=${{ matrix.cxx }}')
+          ${{ matrix.python }} thirdparty/PS2Recomp/ps2xTest/data/vu_programs.py "$temp/vu-programs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S . -B build/ci-game @build -DDQ8_LINK_GENERATED=ON `
+            "-DDQ8_GENERATED_DIR=$here/tools/runtime/empty_corpus" -DDQ8_GFX_ENABLE_SDLGPU=ON `
+            "-DCMAKE_PREFIX_PATH=$temp/sdl" "-DPS2X_VU_PROGRAM_PROFILES=$temp/vu-programs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The largest files take gigabytes each, which decides how many can compile at once.
+          $watch = Start-ThreadJob -StreamingHost $Host {
+            while ($true) {
+              Start-Sleep 30
+              $use = Get-Process cl, cc1plus -ErrorAction Ignore | Sort-Object PeakWorkingSet64 -Descending |
+                ForEach-Object { '{0} {1:N0} MB' -f [regex]::Match($_.CommandLine, '[\w-]+\.c\w+').Value, ($_.PeakWorkingSet64 / 1MB) }
+              if ($use) { Write-Host "[memory] $($use -join ', ')" }
+            }
+          }
+          ninja -j 4 -C build/ci-game -k 0 dq8 dq8-inbetween-check dq8-vu-replay dq8-fiber-native `
+            dq8-kernel-tests dq8-ee-pacing-tests dq8-vu-tests dq8-vu-math-tests dq8-vu-bounds-tests `
+            dq8-memory-tests dq8-render-cadence-tests dq8-sound-tests
+          Stop-Job $watch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S tools/gsdump -B build/ci-gs @build -DDQ8_GFX_ENABLE_SDLGPU=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ninja -C build/ci-gs -k 0 dq8-gs-threaded-tests dq8-gs-transfer-tests `
+            dq8-frame-timeline-tests dq8-inbetween-tests dq8-gpu-workload-tests
+
+      - name: Run the tests
+        env:
+          PS2_VU_PROGRAM_FIXTURES: ${{ runner.temp }}/vu-programs
+          PS2_VU_REQUIRE_PROGRAMS: '1'
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # FFmpeg's DLLs are put beside dq8.exe.
+            export PATH="$PWD/build/ci-game/src/runtime:$(cygpath -u "$RUNNER_TEMP/sdl/bin"):$PATH"
+          fi
+          ./build/ci-game/src/runtime/dq8 --help
+          # A failure in the first set does not keep the second from running.
+          failed=0
+          ctest --test-dir build/ci-gs --no-tests=error --timeout 60 --output-on-failure \
+            -R '^(gs-threaded|gs-transfer|frame-timeline|inbetween|gpu-workload)$' || failed=1
+          # The runtime jobs test ucontext fibers.
+          ctest --test-dir build/ci-game/tools/runtime -E '^fiber-ucontext$' --no-tests=error \
+            --timeout 60 --output-on-failure || failed=1
+          exit $failed
 
   launcher-windows:
     name: Launcher (Windows)

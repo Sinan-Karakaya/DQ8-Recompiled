@@ -22,10 +22,16 @@ namespace {
 
 constexpr uint32_t kVramBytes = dq8::gfx::kGsVramBytes;
 
+// The product's top byte, not its bottom one: for that MSVC mixes SSE into
+// AVX-512, and an Intel CPU took a minute over these tests instead of seconds.
+uint8_t scramble(size_t index, uint32_t factor) {
+    return static_cast<uint8_t>((static_cast<uint32_t>(index) * factor) >> 24u);
+}
+
 std::vector<uint8_t> seedVram(uint32_t salt) {
     std::vector<uint8_t> vram(kVramBytes);
     for (uint32_t i = 0u; i < kVramBytes; ++i)
-        vram[i] = static_cast<uint8_t>((i * 37u) ^ (i >> 7u) ^ (i >> 17u) ^ salt);
+        vram[i] = static_cast<uint8_t>(scramble(i, 0x9e3779b1u) ^ salt);
     return vram;
 }
 
@@ -99,7 +105,7 @@ struct Harness {
 std::vector<uint8_t> makePayload(size_t bytes, uint32_t salt) {
     std::vector<uint8_t> payload(bytes);
     for (size_t i = 0u; i < bytes; ++i)
-        payload[i] = static_cast<uint8_t>((i * 101u) ^ (i >> 5u) ^ salt);
+        payload[i] = static_cast<uint8_t>(scramble(i, 0x85ebca6bu) ^ salt);
     return payload;
 }
 

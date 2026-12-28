@@ -4,9 +4,14 @@ set(CMAKE_CXX_STANDARD 20)
 get_filename_component(DQ8_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(PS2X "${DQ8_ROOT}/thirdparty/PS2Recomp")
 enable_testing()
+if(MSVC)
+    # Tests keep whole machines on their stack, which is 1 MB on Windows.
+    add_link_options(/STACK:16777216)
+endif()
 set(FIBER_VARIANTS native)
-# Darwin's deprecated ucontext implementation does not support ARM64 stacks.
-if(NOT APPLE)
+# Darwin's deprecated ucontext implementation does not support ARM64 stacks,
+# and Windows has none.
+if(NOT APPLE AND NOT WIN32)
     list(APPEND FIBER_VARIANTS ucontext)
 endif()
 foreach(variant IN LISTS FIBER_VARIANTS)
@@ -68,8 +73,9 @@ if(TARGET ps2_runtime)
     target_include_directories(dq8-vu-tests PRIVATE "${PS2X}/ps2xTest/include")
     target_link_libraries(dq8-vu-tests PRIVATE ps2_runtime dq8_host_simd)
     add_test(NAME vu COMMAND dq8-vu-tests)
-    # Differential cases repeatedly initialize full PS2 memory on hosted CPUs.
-    set_tests_properties(vu PROPERTIES TIMEOUT 600)
+    # Differential cases repeatedly initialize full PS2 memory, which has
+    # taken hosted CPUs up to nine minutes.
+    set_tests_properties(vu PROPERTIES TIMEOUT 1800)
 
     add_executable(dq8-vu-math-tests
         vu_math_main.cpp
