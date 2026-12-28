@@ -4,7 +4,6 @@
 
 #include <array>
 #include <bit>
-#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -24,10 +23,18 @@ float operand(float value) {
 }
 
 struct Flags { uint32_t current = 0, mac = 0; };
+// The VU rounds towards zero. The game calls this for every object it draws,
+// and switching the host's rounding mode would take longer than the rest.
 Flags subtract(float (&result)[4], const float (&left)[4], const float (&right)[4]) {
     Flags flags;
     for (unsigned lane = 0; lane < 3; ++lane) {
-        const double exact = static_cast<double>(operand(left[lane])) - operand(right[lane]);
+        const double a = operand(left[lane]), b = operand(right[lane]);
+        double exact = a - b;
+        // `lost` is what the host's rounding left out. Where it points back
+        // towards zero, the result went one step too far.
+        const double apart = exact - a, lost = (a - (exact - apart)) - (b + apart);
+        if (lost != 0.0 && std::signbit(lost) != std::signbit(exact))
+            exact = std::bit_cast<double>(std::bit_cast<uint64_t>(exact) - 1u);
         const double magnitude = std::fabs(exact);
         const uint32_t sign = std::signbit(exact) ? 0x80000000u : 0u;
         uint32_t current = sign ? 2u : 0u;
@@ -41,7 +48,8 @@ Flags subtract(float (&result)[4], const float (&left)[4], const float (&right)[
             current |= 8u;
             result[lane] = std::bit_cast<float>(sign | 0x7f7fffffu);
         } else {
-            result[lane] = static_cast<float>(exact);
+            // Without the bits a float has no room for.
+            result[lane] = static_cast<float>(std::bit_cast<double>(std::bit_cast<uint64_t>(exact) & ~0x1fffffffull));
         }
         flags.current |= current;
         for (unsigned bit = 0; bit < 4; ++bit)
@@ -76,11 +84,8 @@ void repairVuBoundsFlags(R5900Context &ctx, unsigned comparison) {
         _mm_storeu_ps(vectors[i], ctx.vu0_vf[sources[comparison][i]]);
     float result[4];
     _mm_storeu_ps(result, ctx.vu0_vf[25]);
-    const int rounding = std::fegetround();
-    std::fesetround(FE_TOWARDZERO);
     const auto first = subtract(result, vectors[0], vectors[1]);
     const auto second = subtract(result, vectors[2], vectors[3]);
-    std::fesetround(rounding);
     ctx.vu0_vf[25] = _mm_loadu_ps(result);
     ctx.vu0_mac_flags = second.mac;
     ctx.vu0_status = second.current | ((first.current | second.current) << 6u);

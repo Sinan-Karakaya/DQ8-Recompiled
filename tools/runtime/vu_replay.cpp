@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <iomanip>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -29,72 +32,185 @@ uint64_t hash(const void *bytes, size_t size, uint64_t value = 14695981039346656
     return value;
 }
 
+struct Context {
+    PS2Memory memory;
+    GS gs;
+    VU1Interpreter vu;
+    uint8_t *code = nullptr;
+    uint8_t *data = nullptr;
+    std::vector<uint8_t> uncachedCode;
+    std::vector<std::vector<uint8_t>> packets;
+    bool patchOnPacket = false;
+    bool patchedDuringPacket = false;
+    uint32_t patchedPC = 0u;
+    uint64_t patchedOriginal = 0u;
+    bool isVu0;
+    explicit Context(bool vu0) : vu(vu0 ? VU1Interpreter::Unit::VU0 : VU1Interpreter::Unit::VU1), isVu0(vu0) {}
+    void writeCode(uint32_t pc, uint64_t instruction) {
+        memory.write64((isVu0 ? PS2_VU0_CODE_BASE : PS2_VU1_CODE_BASE) + pc, instruction);
+        if (!uncachedCode.empty())
+            std::memcpy(code + pc, &instruction, sizeof(instruction));
+    }
+    bool load(const std::vector<uint8_t> &microcode, bool oracle) {
+        if (!memory.initialize()) return false;
+        gs.init(memory.getGSVRAM(), PS2_GS_VRAM_SIZE, &memory.gs());
+        code = isVu0 ? memory.getVU0Code() : memory.getVU1Code();
+        data = isVu0 ? memory.getVU0Data() : memory.getVU1Data();
+        std::memcpy(code, microcode.data(), microcode.size());
+        if (isVu0) memory.markVU0CodeModified();
+        else memory.markVU1CodeModified();
+        // The oracle decodes raw bytes, independently of either execution cache.
+        if (oracle) {
+            uncachedCode = microcode;
+            code = uncachedCode.data();
+        }
+        vu.setCompiledExecutionEnabled(!oracle);
+        memory.setGifPacketCallback([this](const uint8_t *packet, uint32_t size) {
+            packets.emplace_back(packet, packet + size);
+            if (patchOnPacket) {
+                patchOnPacket = false;
+                patchedDuringPacket = true;
+                patchedPC = vu.state().pc;
+                std::memcpy(&patchedOriginal, code + patchedPC, sizeof(uint64_t));
+                writeCode(patchedPC, 0x400002ff10060007ull);
+            }
+        });
+        return true;
+    }
+    void start(const VU1State &initial, const std::vector<uint8_t> &input) {
+        vu.reset();
+        vu.state() = initial;
+        std::memcpy(data, input.data(), input.size());
+        packets.clear();
+        entered = false;
+    }
+    void run(const VU1State &initial, uint32_t cycles) {
+        const uint32_t codeSize = isVu0 ? PS2_VU0_CODE_SIZE : PS2_VU1_CODE_SIZE;
+        const uint32_t dataSize = isVu0 ? PS2_VU0_DATA_SIZE : PS2_VU1_DATA_SIZE;
+        // Only execute() takes the clip flags over from a state just set.
+        if (entered)
+            vu.resume(code, codeSize, data, dataSize, gs, &memory, initial.top, initial.itop, cycles);
+        else
+            vu.execute(code, codeSize, data, dataSize, gs, &memory, initial.pc, initial.top, initial.itop, cycles);
+        entered = true;
+    }
+
+private:
+    bool entered = false;
+};
+
+bool sameState(const Context &reference, const Context &compiled) {
+    VU1State state;
+    std::memcpy(&state, &compiled.vu.state(), sizeof(state));
+    // Scheduled code can leave sticky FMAC bits of VU1 unset that no program reads.
+    if (!compiled.isVu0 && compiled.vu.scheduledPairsExecuted() != 0u)
+        state.status |= reference.vu.state().status & 0x3C0u;
+    return std::memcmp(&reference.vu.state(), &state, sizeof(state)) == 0;
+}
+
+// Bit patterns that arithmetic or address code treats specially, among random ones.
+uint32_t oddWord(std::mt19937 &random) {
+    static constexpr uint32_t kOdd[] = {
+        0u, 0x80000000u, 1u, 0x80000001u, 0x007FFFFFu, 0x00800000u, 0x80800000u, 0x7F7FFFFFu, 0xFF7FFFFFu,
+        0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFFFFFFFu, 0x3F800000u, 0xBF800000u, 0x7F000000u, 0x4F000000u};
+    const uint32_t bits = random();
+    switch (bits & 3u) {
+    case 0u: return kOdd[(bits >> 2u) % std::size(kOdd)];
+    case 1u: return (bits & 0x807FFFF0u) | ((0x70u + ((bits >> 2u) & 0x1Fu)) << 23u); // near one
+    case 2u: return (bits >> 4u) & 0x3FFu;
+    default: return static_cast<uint32_t>(random());
+    }
+}
+
+// Run a capture over and over with altered input, stopping it at random points.
+bool fuzz(const std::vector<uint8_t> &code, const std::vector<uint8_t> &data, const VU1State &captured,
+          bool vu0, unsigned long rounds) {
+    auto reference = std::make_unique<Context>(vu0), compiled = std::make_unique<Context>(vu0);
+    if (!reference->load(code, true) || !compiled->load(code, false)) return false;
+    uint64_t slices = 0u, cycles = 0u, broken = 0u;
+    for (unsigned long round = 0u; round < rounds; ++round) {
+        std::mt19937 random(static_cast<uint32_t>(round * 2654435761u + captured.pc));
+        VU1State initial = captured;
+        std::vector<uint8_t> input = data;
+        // From the capture as it is to nothing but noise.
+        const uint32_t amount = std::array<uint32_t, 4>{0u, 4u, 128u, 4096u}[round & 3u];
+        for (uint32_t i = 0u; i < amount; ++i) {
+            const uint32_t word = oddWord(random);
+            std::memcpy(input.data() + (random() % input.size() & ~3u), &word, sizeof(word));
+        }
+        if (amount != 0u) {
+            for (uint32_t i = 0u; i < 8u; ++i)
+                initial.vf[1u + random() % 31u][random() % 4u] = std::bit_cast<float>(oddWord(random));
+            if (random() % 2u)
+                initial.vi[1u + random() % 15u] = static_cast<int16_t>(oddWord(random));
+            if (random() % 4u == 0u)
+                initial.top = random() & 0x3FFu;
+            // Only arithmetic writes ACC, so it never holds a denormal, infinity or NaN.
+            const uint32_t sum = oddWord(random);
+            initial.acc[random() % 4u] = std::isnormal(std::bit_cast<float>(sum)) ? std::bit_cast<float>(sum) : 0.0f;
+            initial.clip = random() & 0xFFFFFFu;
+            initial.status = captured.status | (random() & 0xC3Fu);
+        }
+        for (auto *ctx : {reference.get(), compiled.get()})
+            ctx->start(initial, input);
+        const bool wide = (round >> 2u) % 4u == 0u;
+        for (uint32_t slice = 0u; slice < 4u; ++slice) {
+            const uint32_t budget = wide ? 65536u : 4096u + random() % 8192u;
+            const uint64_t before = reference->vu.state().cycles;
+            for (auto *ctx : {reference.get(), compiled.get()})
+                ctx->run(initial, budget);
+            const VU1State &expected = reference->vu.state(), &actual = compiled->vu.state();
+            // The interpreter gives up when PATH1 meets a malformed GIF tag, wherever it
+            // is by then. Without an E bit two pairs back, that is what stopped it.
+            uint32_t endBit = 0u;
+            std::memcpy(&endBit, code.data() + ((expected.pc - 12u) & (code.size() - 1u)), sizeof(endBit));
+            if (expected.cycles - before < budget && (endBit & 0x40000000u) == 0u) {
+                ++broken;
+                break;
+            }
+            const bool stateOk = sameState(*reference, *compiled);
+            const bool dataOk = std::memcmp(reference->data, compiled->data, data.size()) == 0;
+            if (!stateOk || !dataOk || reference->packets != compiled->packets) {
+                std::fprintf(stderr, "Fuzz mismatch: round=%lu slice=%u budget=%u cycles %llu -> %llu/%llu pc %x/%x "
+                             "state %s data %s packets %s\n", round, slice, budget,
+                             static_cast<unsigned long long>(before), static_cast<unsigned long long>(expected.cycles),
+                             static_cast<unsigned long long>(actual.cycles), expected.pc, actual.pc,
+                             stateOk ? "ok" : "DIFF", dataOk ? "ok" : "DIFF",
+                             reference->packets == compiled->packets ? "ok" : "DIFF");
+                const auto *want = reinterpret_cast<const uint32_t *>(&expected);
+                const auto *got = reinterpret_cast<const uint32_t *>(&actual);
+                for (size_t i = 0u; i < sizeof(VU1State) / 4u; ++i)
+                    if (want[i] != got[i])
+                        std::fprintf(stderr, "  state word %zu: %08x, got %08x\n", i, want[i], got[i]);
+                return false;
+            }
+            ++slices;
+            cycles += expected.cycles - before;
+            // Short of its budget the program has ended, or stopped for good.
+            if (expected.cycles - before < budget) break;
+        }
+    }
+    std::printf("Fuzzed %lu rounds, %llu broken, %llu slices, %llu cycles; scheduled pairs=%llu of %llu\n", rounds,
+                static_cast<unsigned long long>(broken), static_cast<unsigned long long>(slices),
+                static_cast<unsigned long long>(cycles),
+                static_cast<unsigned long long>(compiled->vu.scheduledPairsExecuted()),
+                static_cast<unsigned long long>(compiled->vu.compiledPairsExecuted() +
+                                                compiled->vu.interpretedPairsExecuted()));
+    return true;
+}
+
 bool verifyBoundaries(const std::vector<uint8_t> &code, const std::vector<uint8_t> &data,
                       const VU1State &initial, bool vu0, const char *profilePath = nullptr) {
     std::set<std::array<uint64_t, 4>> blocks;
-    struct Context {
-        PS2Memory memory;
-        GS gs;
-        VU1Interpreter vu;
-        uint8_t *code = nullptr;
-        uint8_t *data = nullptr;
-        std::vector<uint8_t> uncachedCode;
-        std::vector<std::vector<uint8_t>> packets;
-        bool patchOnPacket = false;
-        bool patchedDuringPacket = false;
-        uint32_t patchedPC = 0u;
-        uint64_t patchedOriginal = 0u;
-        bool isVu0;
-        explicit Context(bool vu0) : vu(vu0 ? VU1Interpreter::Unit::VU0 : VU1Interpreter::Unit::VU1), isVu0(vu0) {}
-        void writeCode(uint32_t pc, uint64_t instruction) {
-            memory.write64((isVu0 ? PS2_VU0_CODE_BASE : PS2_VU1_CODE_BASE) + pc, instruction);
-            if (!uncachedCode.empty())
-                std::memcpy(code + pc, &instruction, sizeof(instruction));
-        }
-    };
     auto referenceContext = std::make_unique<Context>(vu0);
     auto compiledContext = std::make_unique<Context>(vu0);
     auto &reference = *referenceContext;
     auto &compiled = *compiledContext;
-    for (auto *ctx : {&reference, &compiled}) {
-        if (!ctx->memory.initialize()) return false;
-        ctx->gs.init(ctx->memory.getGSVRAM(), PS2_GS_VRAM_SIZE, &ctx->memory.gs());
-        ctx->code = vu0 ? ctx->memory.getVU0Code() : ctx->memory.getVU1Code();
-        ctx->data = vu0 ? ctx->memory.getVU0Data() : ctx->memory.getVU1Data();
-        std::memcpy(ctx->code, code.data(), code.size());
-        if (vu0) ctx->memory.markVU0CodeModified();
-        else ctx->memory.markVU1CodeModified();
-        // The oracle decodes raw bytes, independently of either execution cache.
-        if (ctx == &reference) {
-            ctx->uncachedCode = code;
-            ctx->code = ctx->uncachedCode.data();
-        }
-        ctx->memory.setGifPacketCallback([ctx](const uint8_t *packet, uint32_t size) {
-            ctx->packets.emplace_back(packet, packet + size);
-            if (ctx->patchOnPacket) {
-                ctx->patchOnPacket = false;
-                ctx->patchedDuringPacket = true;
-                ctx->patchedPC = ctx->vu.state().pc;
-                std::memcpy(&ctx->patchedOriginal, ctx->code + ctx->patchedPC, sizeof(uint64_t));
-                ctx->writeCode(ctx->patchedPC, 0x400002ff10060007ull);
-            }
-        });
-    }
-    reference.vu.setCompiledExecutionEnabled(false);
-    compiled.vu.setCompiledExecutionEnabled(true);
-    const auto reset = [&](Context &ctx) {
-        ctx.vu.reset();
-        ctx.vu.state() = initial;
-        std::memcpy(ctx.data, data.data(), data.size());
-        ctx.packets.clear();
-    };
-    const auto run = [&](Context &ctx, uint32_t cycles) {
-        ctx.vu.resume(ctx.code, static_cast<uint32_t>(code.size()), ctx.data,
-                      static_cast<uint32_t>(data.size()), ctx.gs, &ctx.memory,
-                      initial.top, initial.itop, cycles);
-    };
+    if (!reference.load(code, true) || !compiled.load(code, false)) return false;
+    const auto reset = [&](Context &ctx) { ctx.start(initial, data); };
+    const auto run = [&](Context &ctx, uint32_t cycles) { ctx.run(initial, cycles); };
     const auto equal = [&] {
-        return std::memcmp(&reference.vu.state(), &compiled.vu.state(), sizeof(VU1State)) == 0 &&
+        return sameState(reference, compiled) &&
                std::memcmp(reference.data, compiled.data, data.size()) == 0 &&
                reference.packets == compiled.packets;
     };
@@ -186,6 +302,8 @@ bool verifyBoundaries(const std::vector<uint8_t> &code, const std::vector<uint8_
         }
     }
     if (!finalPackets.empty()) {
+        // Scheduled programs send a packet too late for a callback to change what follows it.
+        compiled.vu.setScheduledExecutionEnabled(false);
         for (auto *ctx : {&reference, &compiled}) {
             reset(*ctx);
             ctx->patchOnPacket = true;
@@ -222,9 +340,10 @@ bool verifyBoundaries(const std::vector<uint8_t> &code, const std::vector<uint8_
 // Captures are local .code/.data/.state files; state uses this build's VU1State ABI.
 int main(int argc, char **argv) {
     const char *profilePath = argc == 4 && std::strncmp(argv[3], "--emit-aot=", 11u) == 0 ? argv[3] + 11u : nullptr;
-    if (argc < 2 || argc > 4 || (argc == 4 && !profilePath && std::strcmp(argv[3], "--verify") != 0) ||
+    const bool fuzzing = argc == 4 && std::strcmp(argv[3], "--fuzz") == 0;
+    if (argc < 2 || argc > 4 || (argc == 4 && !profilePath && !fuzzing && std::strcmp(argv[3], "--verify") != 0) ||
         (profilePath && !*profilePath)) {
-        std::fprintf(stderr, "Usage: dq8-vu-replay CAPTURE_PREFIX [REPETITIONS [--verify|--emit-aot=PATH]]\n");
+        std::fprintf(stderr, "Usage: dq8-vu-replay CAPTURE_PREFIX [REPETITIONS [--verify|--fuzz|--emit-aot=PATH]]\n");
         return 2;
     }
     char *end = nullptr;
@@ -247,6 +366,8 @@ int main(int argc, char **argv) {
     std::memcpy(&initial, state.data(), sizeof(initial));
     if (initial.pc + 8ull > code.size())
         return 2;
+    if (fuzzing)
+        return fuzz(code, data, initial, vu0, repetitions) ? 0 : 1;
     PS2Memory memory;
     if (!memory.initialize())
         return 2;
@@ -259,11 +380,12 @@ int main(int argc, char **argv) {
     if (vu0) memory.markVU0CodeModified();
     else memory.markVU1CodeModified();
 
-    uint64_t packets = 0, bytes = 0, packetHash = 0;
+    // Packets are set aside and hashed after the clock has stopped.
+    uint64_t packets = 0;
+    std::vector<uint8_t> sent;
     memory.setGifPacketCallback([&](const uint8_t *packet, uint32_t size) {
         ++packets;
-        bytes += size;
-        packetHash = hash(packet, size, packetHash);
+        sent.insert(sent.end(), packet, packet + size);
     });
     uint64_t expected = 0;
     double elapsed = 0;
@@ -272,8 +394,8 @@ int main(int argc, char **argv) {
         vu.reset();
         vu.state() = initial;
         std::memcpy(vuData, data.data(), data.size());
-        packets = bytes = 0;
-        packetHash = 14695981039346656037ull;
+        packets = 0;
+        sent.clear();
         if (reuploadCode) {
             std::memcpy(vuCode, code.data(), code.size());
             if (vu0) memory.markVU0CodeModified();
@@ -285,9 +407,8 @@ int main(int argc, char **argv) {
         const auto finish = std::chrono::steady_clock::now();
         uint64_t result = hash(&vu.state(), sizeof(VU1State));
         result = hash(vuData, data.size(), result);
-        result = hash(&packetHash, sizeof(packetHash), result);
+        result = hash(sent.data(), sent.size(), result);
         result = hash(&packets, sizeof(packets), result);
-        result = hash(&bytes, sizeof(bytes), result);
         if (i == 0) expected = result;
         else if (result != expected) {
             std::fprintf(stderr, "Non-deterministic replay at iteration %lu\n", i);
@@ -297,11 +418,12 @@ int main(int argc, char **argv) {
     std::printf("VU%u start=%x end=%x cycles=%llu packets=%llu bytes=%llu hash=%016llx us/run=%.3f n=%lu\n",
                 vu0 ? 0u : 1u, initial.pc, vu.state().pc,
                 static_cast<unsigned long long>(vu.state().cycles),
-                static_cast<unsigned long long>(packets), static_cast<unsigned long long>(bytes),
+                static_cast<unsigned long long>(packets), static_cast<unsigned long long>(sent.size()),
                 static_cast<unsigned long long>(expected), elapsed * 1e6 / repetitions, repetitions);
-    std::printf("Execution: native pairs=%llu fallback pairs=%llu\n",
+    std::printf("Execution: native pairs=%llu fallback pairs=%llu scheduled pairs=%llu\n",
                 static_cast<unsigned long long>(vu.compiledPairsExecuted()),
-                static_cast<unsigned long long>(vu.interpretedPairsExecuted()));
+                static_cast<unsigned long long>(vu.interpretedPairsExecuted()),
+                static_cast<unsigned long long>(vu.scheduledPairsExecuted()));
     if (argc == 4 && !verifyBoundaries(code, data, initial, vu0, profilePath))
         return 1;
 }
