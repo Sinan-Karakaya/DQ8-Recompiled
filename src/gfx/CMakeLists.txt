@@ -46,6 +46,19 @@ if(NOT TARGET ps2_runtime)
 endif()
 
 # ---------------------------------------------------------------------------
+# dq8_gfx_inbetween -- compares the display lists of two frames and draws the
+# moments between them. It works on the lists alone, so it needs no device.
+# ---------------------------------------------------------------------------
+add_library(dq8_gfx_inbetween STATIC
+    inbetween/display_list.cpp
+    inbetween/display_list_blend.cpp
+    inbetween/display_list_merge.cpp
+    inbetween/guest_frame.cpp
+    inbetween/scene_copy.cpp
+)
+target_link_libraries(dq8_gfx_inbetween PUBLIC dq8_gfx_gs)
+
+# ---------------------------------------------------------------------------
 # dq8_gfx_sdlgpu -- the SDL3 GPU backend. Optional: without SDL3 the rest of
 # the graphics tree, including the dump harness and the software backend,
 # still builds.

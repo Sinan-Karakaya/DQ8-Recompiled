@@ -135,6 +135,13 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-w")
 add_test(NAME gs-transfer COMMAND dq8-gs-transfer-tests)
 
+# The pictures between the game's own: when each is due, and what is in it.
+add_executable(dq8-frame-timeline-tests frame_timeline_tests.cpp "${DQ8_ROOT}/src/runtime/frame_timeline.cpp")
+target_include_directories(dq8-frame-timeline-tests PRIVATE "${DQ8_ROOT}/src")
+add_test(NAME frame-timeline COMMAND dq8-frame-timeline-tests)
+add_executable(dq8-inbetween-tests inbetween_tests.cpp)
+target_link_libraries(dq8-inbetween-tests PRIVATE dq8_gfx_inbetween)
+add_test(NAME inbetween COMMAND dq8-inbetween-tests)
 # How the drawing of both shares the GPU. No SDL in it.
 add_executable(dq8-gpu-workload-tests gpu_workload_tests.cpp
     "${DQ8_ROOT}/src/gfx/backends/sdlgpu/sdlgpu_workload.cpp")
