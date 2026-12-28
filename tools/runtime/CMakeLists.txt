@@ -94,6 +94,16 @@ if(TARGET ps2_runtime)
         vu_replay.cpp "${PS2X}/ps2xTest/src/test_function_table.cpp")
     target_link_libraries(dq8-vu-replay PRIVATE ps2_runtime dq8_host_simd)
 
+    if(TARGET dq8_gfx_sdlgpu)
+        add_executable(dq8-inbetween-check
+            inbetween_check.cpp
+            "${DQ8_ROOT}/src/runtime/frame_recorder.cpp"
+            "${DQ8_ROOT}/src/gfx/gsdump/gs_frame_image.cpp"
+            "${PS2X}/ps2xTest/src/test_function_table.cpp")
+        target_include_directories(dq8-inbetween-check PRIVATE "${DQ8_ROOT}/src/runtime")
+        target_link_libraries(dq8-inbetween-check PRIVATE dq8_gfx_inbetween dq8_gfx_sdlgpu ps2_runtime)
+    endif()
+
     add_executable(dq8-memory-tests
         memory_main.cpp
         "${PS2X}/ps2xTest/src/test_function_table.cpp"

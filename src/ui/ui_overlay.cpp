@@ -210,6 +210,14 @@ void Overlay::setFastForward(bool on) {
            on ? Icon::Speed : Icon::Play, 1.5);
 }
 
+void Overlay::setFrameRate(int rate) {
+    if (!m_host.setFrameRate)
+        return;
+    m_settings.frameRate = rate;
+    m_host.setFrameRate(rate);
+    markDirty();
+}
+
 bool Overlay::handleEvent(const SDL_Event &event) {
     if (!m_context)
         return false;

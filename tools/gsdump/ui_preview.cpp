@@ -230,6 +230,9 @@ int main(int argc, char **argv) {
     // unlimited is shown as 8x.
     auto speed = std::make_shared<double>(1.0);
     host.setSpeed = [speed](double value) { *speed = value > 0.0 ? value : 8.0; };
+    auto frameRate = std::make_shared<int>(settings.frameRate);
+    host.frameRate = [frameRate] { return *frameRate; };
+    host.setFrameRate = [frameRate](int value) { *frameRate = value; };
     host.completedRenders = [speed, last = SDL_GetTicksNS(), renders = 0.0]() mutable {
         const uint64_t ticks = SDL_GetTicksNS();
         renders += static_cast<double>(ticks - last) * 30.0 * *speed / static_cast<double>(SDL_NS_PER_SECOND);

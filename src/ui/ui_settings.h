@@ -3,6 +3,7 @@
 
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
+#include "runtime/frame_rate.h"
 
 #include <cstdint>
 #include <string>
@@ -21,6 +22,7 @@ struct Settings {
     // The game drops the line blend; the renderer's default keeps it for the tools.
     gfx::SdlGpuDisplayOptions display{.removeLineBlend = true};
     uint32_t resolutionScale = 1u;
+    int frameRate = 60; // or one of FrameRate's names
 
     // Sound
     int volume = 100; // percent

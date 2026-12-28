@@ -42,6 +42,7 @@ void settingsRoundTrip() {
     settings.display.presentMode = SDL_GPU_PRESENTMODE_MAILBOX;
     settings.display.removeLineBlend = false; // the game's default is on
     settings.resolutionScale = 3u;
+    settings.frameRate = 144;
     settings.volume = 42;
     settings.muted = true;
     settings.muteInBackground = true;
@@ -78,15 +79,22 @@ void settingsRoundTrip() {
     require(parsed.pad.slots(gfx::PadInput::Cross, true)[1] == gfx::PadBinding::key(SDL_SCANCODE_EQUALS),
             "an '=' key binding keeps its value");
     require(!parsed.pad.slots(gfx::PadInput::Square, true)[1].bound(), "a cleared slot stays cleared");
+    require(parsed.frameRate == 144, "a frame rate is a number");
+    for (const int rate : {FrameRate::kOriginal, FrameRate::kDisplay, FrameRate::kUnlimited}) {
+        settings.frameRate = rate;
+        ui::parseSettings(ui::serializeSettings(settings), parsed);
+        require(parsed.frameRate == rate, "or a name: " + frameRateName(rate));
+    }
 }
 
 void malformedSettings() {
     ui::Settings settings;
-    ui::parseSettings("[display]\nscale = 99\naspect = sideways\n[sound]\nvolume = loud\n"
+    ui::parseSettings("[display]\nscale = 99\naspect = sideways\nframe_rate = fast\n[sound]\nvolume = loud\n"
                       "[keyboard]\ncross.3 = key:A\nnothing.1 = key:A\n[mystery]\nkey = value\n",
                       settings);
     require(settings.resolutionScale == 8u, "an out-of-range scale is clamped");
     require(settings.display.aspect == gfx::SdlGpuAspect::Auto, "an unknown aspect keeps the default");
+    require(settings.frameRate == ui::Settings{}.frameRate, "so does an unknown frame rate");
     require(settings.volume == 100, "a non-numeric volume keeps the default");
     require(settings.pad.keyboard == gfx::PadConfig::defaults().keyboard, "bad binding keys change nothing");
 

@@ -18,7 +18,8 @@ option(DQ8_LINK_OVERLAYS
     OFF)
 
 if(DQ8_LINK_GENERATED)
-    target_sources(dq8 PRIVATE screen_size.cpp vu_bounds.cpp)
+    target_sources(dq8 PRIVATE frame_recorder.cpp screen_size.cpp vu_bounds.cpp)
+    target_link_libraries(dq8 PRIVATE dq8_gfx_inbetween)
     if(NOT TARGET ps2_runtime)
         message(FATAL_ERROR
             "DQ8_LINK_GENERATED=ON but the ps2_runtime target does not exist. "
@@ -103,6 +104,7 @@ if(DQ8_LINK_GENERATED)
     if(TARGET dq8_gfx_sdlgpu)
         # The in-game menu (F1) draws over the same window.
         target_link_libraries(dq8 PRIVATE dq8_gfx_sdlgpu dq8_ui)
+        target_sources(dq8 PRIVATE frame_interpolator.cpp frame_timeline.cpp)
         target_compile_definitions(dq8 PRIVATE DQ8_HAS_SDLGPU=1)
         message(STATUS "dq8: SDL GPU backend available (--gs=sdlgpu)")
     else()
