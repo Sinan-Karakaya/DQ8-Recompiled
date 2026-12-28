@@ -135,6 +135,12 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-w")
 add_test(NAME gs-transfer COMMAND dq8-gs-transfer-tests)
 
+# How the drawing of both shares the GPU. No SDL in it.
+add_executable(dq8-gpu-workload-tests gpu_workload_tests.cpp
+    "${DQ8_ROOT}/src/gfx/backends/sdlgpu/sdlgpu_workload.cpp")
+target_include_directories(dq8-gpu-workload-tests PRIVATE "${DQ8_ROOT}/src")
+add_test(NAME gpu-workload COMMAND dq8-gpu-workload-tests)
+
 if(TARGET dq8_gfx_sdlgpu)
     add_executable(dq8-sdlgpu-input-tests sdlgpu_input_tests.cpp)
     target_link_libraries(dq8-sdlgpu-input-tests PRIVATE dq8_gfx_sdlgpu)

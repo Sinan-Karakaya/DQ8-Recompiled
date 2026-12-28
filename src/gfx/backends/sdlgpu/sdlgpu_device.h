@@ -4,12 +4,15 @@
 // encodes GS semantics -- can be read and tested without a device.
 #pragma once
 
+#include "gfx/backends/sdlgpu/sdlgpu_queue.h"
 #include "gfx/gs/gs_state.h"
 
 #include <SDL3/SDL_gpu.h>
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -115,6 +118,15 @@ struct GsPipelineKeyHash {
     size_t operator()(const GsPipelineKey &key) const;
 };
 
+// Fragment shaders that fill a rectangle of an RGBA8 texture from others,
+// without vertices. GsGpuStream::Pass runs them.
+enum class GsScreenShader : uint8_t {
+    Reinterpret,  // gs_reinterpret.frag
+    LocalCopy,    // gs_local_copy.frag
+    Index,        // gs_index.frag
+    Display,      // gs_display.frag
+};
+
 class SdlGpuDevice {
 public:
     SdlGpuDevice() = default;
@@ -129,40 +141,26 @@ public:
     SDL_GPUDevice *handle() const { return m_device; }
     bool valid() const { return m_device != nullptr; }
     std::string driverName() const;
+    // Any thread's way to the GPU, for drawing. Only of a valid device.
+    SdlGpuQueue &queue() const { return *m_queue; }
 
     // Depth format chosen at creation from what the device actually supports.
     SDL_GPUTextureFormat depthFormat() const { return m_depthFormat; }
 
     // Pipelines are created on demand and live for the device's lifetime;
-    // the set of distinct GS states a game uses is small and bounded.
+    // the set of distinct GS states a game uses is small and bounded. These,
+    // placementTexture and pipelineCount may be called from any thread.
     SDL_GPUGraphicsPipeline *pipeline(const GsPipelineKey &key, std::string &error);
+    SDL_GPUGraphicsPipeline *screenPipeline(GsScreenShader shader, std::string &error,
+                                            uint8_t colorWriteMask = 0xfu);
 
-    // Reinterprets identical GS pages between CT32 and CT16 views, of
-    // width x height GS pixels at `scale` physical pixels each.
-    // The caller validates extents/ownership and commits their state afterward.
-    bool reinterpretColor(SDL_GPUTexture *source, SDL_GPUTexture *destination,
-                          uint32_t width, uint32_t height, bool destination16, uint32_t scale,
-                          std::string &error);
+    // Where gs_index.frag finds each texel of a page of this indexed format.
+    SDL_GPUTexture *placementTexture(uint32_t psm, std::string &error);
 
-    // Builds an 8-bit indexed texture from the CT32 target holding its bytes,
-    // through `palette` (256 RGBA8). `pages`: the texture's base page and pages
-    // per row, then the target's; the target must cover every page read.
-    bool expandIndexed8(SDL_GPUTexture *target, const uint32_t *palette, SDL_GPUTexture *destination,
-                        uint32_t width, uint32_t height, const SDL_Rect &region,
-                        const std::array<uint32_t, 4> &pages, std::string &error);
+    SDL_GPUTexture *createTexture(uint32_t width, uint32_t height, SDL_GPUTextureFormat format,
+                                  SDL_GPUTextureUsageFlags usage, std::string &error) const;
 
-    // A GS local-to-local transfer between CT32 targets at the same scale.
-    // `mapping` holds four codes per pixel of `box` in the destination (see
-    // gs_local_copy.frag). `source` may be `destination`; both are read from
-    // before the pass writes.
-    bool localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination, uint32_t width, uint32_t height,
-                   uint32_t scale, const SDL_Rect &box, const std::vector<uint32_t> &mapping,
-                   std::string &error);
-
-    bool composeDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2,
-                        SDL_GPUTexture *destination, uint32_t width, uint32_t height,
-                        const GsDisplayUniforms &uniforms, SDL_GPUFence *&completed, std::string &error);
-
+    // Blocks until the GPU has finished; not for work inside a frame.
     bool downloadTexture(SDL_GPUTexture *texture, uint32_t width, uint32_t height,
                          std::vector<uint8_t> &pixels, std::string &error) const;
 
@@ -171,40 +169,25 @@ public:
     // parameters never vary.
     SDL_GPUSampler *sampler() const { return m_sampler; }
 
-    size_t pipelineCount() const { return m_pipelines.size() + (m_reinterpretPipeline ? 1u : 0u) + (m_displayPipeline ? 1u : 0u); }
+    size_t pipelineCount() const;
     bool framebufferFetch() const { return m_framebufferFetch; }
 
 private:
+    struct ShaderCode;
+    SDL_GPUShader *createShader(const ShaderCode &code, SDL_GPUShaderStage stage, uint32_t samplers,
+                                uint32_t uniformBuffers, std::string &error) const;
+
     SDL_GPUDevice *m_device = nullptr;
+    std::unique_ptr<SdlGpuQueue> m_queue;
     SDL_GPUShader *m_vertexShader = nullptr;
     SDL_GPUShader *m_fragmentShader = nullptr;
     SDL_GPUSampler *m_sampler = nullptr;
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     bool m_framebufferFetch = false;
-    bool createIndex8(std::string &error);
-    void releaseIndex8();
-
-    SDL_GPUGraphicsPipeline *m_reinterpretPipeline = nullptr;
-    SDL_GPUGraphicsPipeline *m_localCopyPipeline = nullptr;
-    SDL_GPUGraphicsPipeline *m_displayPipeline = nullptr;
-    SDL_GPUGraphicsPipeline *m_index8Pipeline = nullptr;
-    SDL_GPUTexture *m_index8Palette = nullptr;
-    SDL_GPUTexture *m_index8Placement = nullptr;
-    SDL_GPUTransferBuffer *m_index8Upload = nullptr;
-    // Kept from one local copy to the next, grown as needed and cycled by SDL
-    // while the GPU still reads them: on Vulkan each new transfer buffer was
-    // its own memory allocation, and a frame can do hundreds of copies.
-    bool reserveLocalCopy(uint32_t snapshotWidth, uint32_t snapshotHeight, uint32_t mappingWidth,
-                          uint32_t mappingHeight, std::string &error);
-    void releaseLocalCopy();
-    SDL_GPUTexture *m_localCopySnapshot = nullptr;
-    SDL_GPUTexture *m_localCopyMapping = nullptr;
-    SDL_GPUTransferBuffer *m_localCopyUpload = nullptr;
-    uint32_t m_localCopySnapshotWidth = 0u;
-    uint32_t m_localCopySnapshotHeight = 0u;
-    uint32_t m_localCopyMappingWidth = 0u;
-    uint32_t m_localCopyMappingHeight = 0u;
+    mutable std::mutex m_cacheMutex; // the three below
     std::unordered_map<GsPipelineKey, SDL_GPUGraphicsPipeline *, GsPipelineKeyHash> m_pipelines;
+    std::array<std::array<SDL_GPUGraphicsPipeline *, 16>, 4> m_screenPipelines{};  // by shader and write mask
+    std::unordered_map<uint32_t, SDL_GPUTexture *> m_placements;
 };
 
 } // namespace dq8::gfx

@@ -5,9 +5,9 @@
 // software and a hardware backend, which is why this lives outside both and is
 // tested directly against GSCpuBackend.
 //
-// The two hooks let a caching backend take part: pages are resolved before they
-// are read and invalidated after they are written, so a GPU-side copy of a
-// region cannot go stale behind a transfer's back.
+// The two hooks let a caching backend take part: it hears of a rectangle
+// before a transfer reads it and after one has written it, so a GPU-side copy
+// of the region cannot go stale behind a transfer's back.
 #pragma once
 
 #include "gfx/gs/gs_vram.h"
@@ -21,17 +21,24 @@
 
 namespace dq8::gfx {
 
+// A rectangle of a buffer in local memory, in that buffer's own pixels.
+struct GsRect {
+    uint32_t base = 0u, bufferWidth = 1u, psm = 0u;
+    uint32_t x = 0u, y = 0u, width = 0u, height = 0u;
+};
+
 class GsTransferEngine {
 public:
-    using PageHook = std::function<void(const GsPageSet &)>;
+    using RectHook = std::function<void(const GsRect &)>;
 
     explicit GsTransferEngine(GsVram &vram);
 
-    // Called with the pages a transfer is about to read; the backend must make
-    // local memory current for them.
-    void setResolveHook(PageHook hook) { m_resolve = std::move(hook); }
-    // Called with the pages a transfer has just written.
-    void setInvalidateHook(PageHook hook) { m_invalidate = std::move(hook); }
+    // Called with what a transfer is about to read; the backend must make
+    // local memory current there.
+    void setReadHook(RectHook hook) { m_beforeRead = std::move(hook); }
+    // Called with exactly what a transfer has just written. A payload that
+    // ends within a row makes up to three rectangles.
+    void setWriteHook(RectHook hook) { m_afterWrite = std::move(hook); }
 
     void reset();
 
@@ -46,15 +53,19 @@ public:
         return m_localToHost.size() - m_localToHostReadPos;
     }
 
+    // The whole of what a transfer writes, and reads.
+    static GsRect destinationOf(const GSTransferCommand &command);
+    static GsRect sourceOf(const GSTransferCommand &command);
+
 private:
     void performLocalToLocal();
     void performLocalToHost();
-    GsPageSet destinationPages() const;
-    GsPageSet sourcePages() const;
+    uint32_t uploadRows(const uint8_t *data, uint32_t sizeBytes);
+    void reportWritten(uint32_t firstPixel, uint32_t endPixel) const;
 
     GsVram &m_vram;
-    PageHook m_resolve;
-    PageHook m_invalidate;
+    RectHook m_beforeRead;
+    RectHook m_afterWrite;
 
     GSTransferCommand m_command{};
     GSTransferSnapshot m_state{};

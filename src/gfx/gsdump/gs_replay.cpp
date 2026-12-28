@@ -314,15 +314,16 @@ bool replayDump(const GsDumpFile &dump, const ReplayOptions &options,
         std::snprintf(
             report, sizeof(report),
             "SDL GPU (%s, scale %ux): primitives=%llu drawn=%llu triangles=%llu "
-            "batches=%llu passes=%llu draws=%llu avg-triangles=%.1f pipelines=%llu\n"
-            "  surfaces=%llu resolves=%llu (%llu px) refreshes=%llu (%llu px)\n"
-            "  textures: lookups=%llu hits=%llu (%.0f%%) builds=%llu texels=%llu "
-            "invalidated=%llu evicted=%llu rebuilt-from-targets=%llu "
+            "batches=%llu passes=%llu draws=%llu avg-triangles=%.1f pipelines=%llu "
+            "submissions=%llu gpu-waits=%llu\n"
+            "  surfaces=%llu resolves=%llu (%llu px) refreshes=%llu (%llu px) page-copies=%llu\n"
+            "  textures: lookups=%llu hits=%llu (%.0f%%) same-contents=%llu builds=%llu texels=%llu "
+            "evicted=%llu expanded-from-targets=%llu readbacks=%llu "
             "bound-live-targets=%llu feedback-hazards=%llu\n"
             "  approximated: blends=%llu saturated-blend-factors=%llu "
             "dest-alpha-factors=%llu partial-masks=%llu dest-alpha-tests=%llu "
             "afail-modes=%llu no-colclamp=%llu textured=%llu untranslated-textures=%llu "
-            "second-circuit=%llu widened-alpha-replays=%llu interrupted-covered-transfers=%llu",
+            "second-circuit=%llu widened-alpha-replays=%llu",
             hardware->driverName().c_str(), hardware->resolutionScale(),
             static_cast<unsigned long long>(gpu.primitivesSubmitted),
             static_cast<unsigned long long>(gpu.primitivesDrawn),
@@ -332,19 +333,23 @@ bool replayDump(const GsDumpFile &dump, const ReplayOptions &options,
             static_cast<unsigned long long>(gpu.drawCalls),
             gpu.averageTrianglesPerDraw(),
             static_cast<unsigned long long>(gpu.pipelinesCreated),
+            static_cast<unsigned long long>(gpu.submissions),
+            static_cast<unsigned long long>(gpu.gpuWaits),
             static_cast<unsigned long long>(gpu.surfacesCreated),
             static_cast<unsigned long long>(gpu.colorResolves),
             static_cast<unsigned long long>(gpu.resolvedPixels),
             static_cast<unsigned long long>(gpu.colorRefreshes),
             static_cast<unsigned long long>(gpu.refreshedPixels),
+            static_cast<unsigned long long>(gpu.pageCopies),
             static_cast<unsigned long long>(gpu.textureLookups),
             static_cast<unsigned long long>(gpu.textureHits),
             gpu.textureHitRate() * 100.0,
+            static_cast<unsigned long long>(gpu.textureContentHits),
             static_cast<unsigned long long>(gpu.textureBuilds),
             static_cast<unsigned long long>(gpu.texelsExpanded),
-            static_cast<unsigned long long>(gpu.textureInvalidations),
             static_cast<unsigned long long>(gpu.textureEvictions),
             static_cast<unsigned long long>(gpu.texturesFromRenderTargets),
+            static_cast<unsigned long long>(gpu.textureReadbacks),
             static_cast<unsigned long long>(gpu.texturesFromLiveTargets),
             static_cast<unsigned long long>(gpu.textureFeedbackHazards),
             static_cast<unsigned long long>(gpu.inexactBlends),
@@ -357,8 +362,7 @@ bool replayDump(const GsDumpFile &dump, const ReplayOptions &options,
             static_cast<unsigned long long>(gpu.texturedPrimitives),
             static_cast<unsigned long long>(gpu.untranslatedTextures),
             static_cast<unsigned long long>(gpu.secondaryDisplayCircuits),
-            static_cast<unsigned long long>(gpu.widenedAlphaReplays),
-            static_cast<unsigned long long>(gpu.interruptedCoveredTransfers));
+            static_cast<unsigned long long>(gpu.widenedAlphaReplays));
         stats.backendReport = report;
         const std::string backendError = hardware->lastError();
         if (!backendError.empty())

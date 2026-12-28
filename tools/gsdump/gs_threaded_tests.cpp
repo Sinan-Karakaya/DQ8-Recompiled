@@ -11,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace {
 void require(bool condition, const char *message)
@@ -108,12 +109,18 @@ private:
     Record &r;
 };
 
+GSPrimitiveBatch point(uint8_t red = 0)
+{
+    GSPrimitiveBatch draw;
+    draw.vertexCount = 1;
+    draw.vertices[0].r = red;
+    return draw;
+}
+
 void sequence(GSRasterBackend &backend)
 {
     backend.Initialize(nullptr, 0);
-    GSPrimitiveBatch draw;
-    draw.vertices[0].r = 17;
-    backend.Submit(draw);
+    backend.Submit(point(17));
     GSTransferCommand transfer;
     transfer.trxreg.rrw = 123;
     backend.BeginTransfer(transfer);
@@ -168,7 +175,7 @@ void boundedQueue()
     Record record;
     record.drawGate = &gate;
     GSThreadedBackend worker(std::make_unique<Probe>(record), 1);
-    worker.Submit({});
+    worker.Submit(point());
     gate.wait();
     std::promise<void> started;
     auto blocked = std::async(std::launch::async, [&] {
@@ -194,15 +201,63 @@ void presentationBarrier()
     auto present = std::async(std::launch::async, [&] { worker.Present({}); });
     gate.wait();
     std::promise<void> started;
-    auto next = std::async(std::launch::async, [&] { started.set_value(); worker.Submit({}); });
+    auto next = std::async(std::launch::async, [&] { started.set_value(); worker.Submit(point()); });
     started.get_future().wait();
     const bool waited = next.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
     gate.release();
     present.get();
     next.get();
-    worker.Sync(GSSyncReason::Finish);
+    worker.Sync(GSSyncReason::DebugReadback);
     require(waited, "new draw passed presentation barrier");
-    require(record.events == std::vector<uint32_t>({9, 0, 3, 0, 8, static_cast<uint32_t>(GSSyncReason::Finish)}), "presentation reordered draws");
+    require(record.events == std::vector<uint32_t>({9, 0, 3, 0, 8, static_cast<uint32_t>(GSSyncReason::DebugReadback)}), "presentation reordered draws");
+}
+
+void finishKeepsItsPlaceWithoutWaiting()
+{
+    Gate gate;
+    Record record;
+    record.drawGate = &gate;
+    GSThreadedBackend worker(std::make_unique<Probe>(record));
+    worker.Submit(point(17));
+    gate.wait();
+    auto finish = std::async(std::launch::async, [&] {
+        worker.Sync(GSSyncReason::Finish);
+        worker.Submit(point(29));
+    });
+    const bool returned = finish.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    auto read = std::async(std::launch::async, [&] { return worker.ReadVram(0, 0, 1, 2, 3); });
+    const bool drained = read.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
+    gate.release();
+    finish.get();
+    require(read.get() == 73, "read result changed");
+    require(returned, "FINISH waited for the worker");
+    require(drained, "a read passed queued draws");
+    require(record.events == std::vector<uint32_t>({3, 17, 8, static_cast<uint32_t>(GSSyncReason::Finish), 3, 29, 12, 5}),
+            "FINISH lost its place");
+}
+
+void runsAreCopiedAndKeptInOrder()
+{
+    // Enough for several blocks, in runs of different lengths.
+    constexpr uint32_t kRuns = 300;
+    Record record;
+    {
+        GSThreadedBackend worker(std::make_unique<Probe>(record), 256u * 1024u);
+        for (uint32_t run = 0; run < kRuns; ++run) {
+            GSDrawState state;
+            std::vector<GSVertex> vertices((run % 50u + 1u) * 2u);
+            for (uint32_t i = 0; i < vertices.size(); ++i)
+                vertices[i].r = static_cast<uint8_t>(run + i / 2u);
+            worker.SubmitRun({&state, vertices.data(), static_cast<uint32_t>(vertices.size() / 2u), 2u});
+        }
+    }
+    std::vector<uint32_t> expected;
+    for (uint32_t run = 0; run < kRuns; ++run)
+        for (uint32_t i = 0; i < run % 50u + 1u; ++i) {
+            expected.push_back(3);
+            expected.push_back((run + i) & 0xffu);
+        }
+    require(record.events == expected, "a run changed on the way to the worker");
 }
 
 void shutdownAndFailure()
@@ -210,17 +265,92 @@ void shutdownAndFailure()
     Record record;
     {
         GSThreadedBackend worker(std::make_unique<Probe>(record));
-        for (unsigned i = 0; i < 5000; ++i) worker.Submit({});
+        for (unsigned i = 0; i < 5000; ++i) worker.Submit(point());
     }
     require(record.events.size() == 10000, "shutdown lost queued draws");
     Record failure;
     failure.fail = true;
     GSThreadedBackend worker(std::make_unique<Probe>(failure));
-    worker.Submit({});
+    worker.Submit(point());
     bool caught = false;
-    try { worker.Sync(GSSyncReason::Finish); }
+    try { worker.Sync(GSSyncReason::DebugReadback); }
     catch (const std::runtime_error &e) { caught = std::strcmp(e.what(), "worker failure") == 0; }
     require(caught, "worker failure was lost");
+}
+
+uint64_t packedTag(uint32_t loops, uint32_t registers)
+{
+    return loops | (1ull << 15) | (uint64_t(registers) << 60);
+}
+
+// What the frontend hands its backend: `3, primitives, first red` for a run.
+struct RunProbe final : Probe
+{
+    explicit RunProbe(Record &record) : Probe(record), record(record) {}
+    void SubmitRun(const GSPrimitiveRun &run) override
+    {
+        record.events.insert(record.events.end(), {3u, run.primitives, run.vertices[0].r});
+    }
+    Record &record;
+};
+
+void frontendRuns()
+{
+    Record record;
+    GSRegisters registers{};
+    std::vector<uint8_t> memory(64);
+    GS gs;
+    gs.init(memory.data(), static_cast<uint32_t>(memory.size()), &registers);
+    gs.setRasterBackend(std::make_unique<RunProbe>(record));
+    // A+D writes, all in one packet but where a check needs the end of one.
+    std::vector<std::pair<uint8_t, uint64_t>> writes;
+    const auto points = [&](uint8_t red, uint32_t count) {
+        writes.push_back({GS_REG_RGBAQ, red});
+        for (uint32_t i = 0; i < count; ++i) writes.push_back({GS_REG_XYZ2, 0});
+    };
+    const auto send = [&] {
+        std::vector<uint64_t> packet{packedTag(static_cast<uint32_t>(writes.size()), 1), 0xe};
+        for (const auto &[reg, value] : writes) packet.insert(packet.end(), {value, reg});
+        writes.clear();
+        record.events.clear();
+        gs.processGIFPacket(reinterpret_cast<const uint8_t *>(packet.data()), static_cast<uint32_t>(packet.size() * 8));
+        return record.events;
+    };
+    writes.push_back({GS_REG_PRIM, GS_PRIM_POINT});
+    points(1, 5);
+    require(send() == std::vector<uint32_t>({3, 5, 1}), "a packet's draws did not come as one run by its end");
+
+    points(2, 2);
+    writes.push_back({GS_REG_ALPHA_1, 0});    // no change
+    points(3, 2);
+    writes.push_back({GS_REG_ALPHA_1, 0x44}); // a change
+    points(4, 1);
+    writes.push_back({GS_REG_ALPHA_2, 0x44}); // the other context's
+    points(5, 1);
+    require(send() == std::vector<uint32_t>({3, 4, 2, 3, 2, 4}), "runs did not follow the drawing state");
+
+    points(6, 1);
+    writes.push_back({GS_REG_TRXREG, 123});
+    writes.push_back({GS_REG_TRXDIR, 0});
+    points(7, 1);
+    writes.push_back({GS_REG_TEXFLUSH, 0});
+    points(8, 1);
+    writes.push_back({GS_REG_FINISH, 0});
+    points(9, 1);
+    require(send() == std::vector<uint32_t>({3, 1, 6, 4, 123, 3, 1, 7, 7, 0, 3, 1, 8, 6, 0, 8,
+                                            static_cast<uint32_t>(GSSyncReason::Finish), 3, 1, 9}),
+            "a draw moved past another GS operation");
+
+    record.events.clear();
+    gs.writeRegister(GS_REG_RGBAQ, 10);
+    gs.writeRegister(GS_REG_XYZ2, 0);
+    require(record.events == std::vector<uint32_t>({3, 1, 10}), "a register write kept its draw back");
+
+    points(11, 10000);
+    uint32_t drawn = 0;
+    const auto events = send();
+    for (size_t i = 0; i < events.size(); i += 3) drawn += events[i + 1];
+    require(drawn == 10000, "a long run lost primitives");
 }
 
 struct PreparedProbe : Probe
@@ -281,9 +411,7 @@ void orderedPresentationTicket()
     raw->prepareGate = &prepareGate;
     raw->displayGate = &displayGate;
     GSThreadedBackend worker(std::move(probe));
-    GSPrimitiveBatch draw;
-    draw.vertices[0].r = 17;
-    worker.Submit(draw);
+    worker.Submit(point(17));
     GSPresentationRequest request;
     request.vsyncTick = 123;
     const int rounding = std::fegetround();
@@ -293,14 +421,11 @@ void orderedPresentationTicket()
     request.vsyncTick = 999;
     prepareGate.wait();
     auto display = std::async(std::launch::async, [&] { return worker.DisplayPreparedPresentation(ticket); });
-    auto later = std::async(std::launch::async, [&] {
-        draw.vertices[0].r = 29;
-        worker.Submit(draw);
-    });
+    auto later = std::async(std::launch::async, [&] { worker.Submit(point(29)); });
     const bool enqueued = later.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
     prepareGate.release();
     displayGate.wait();
-    auto drained = std::async(std::launch::async, [&] { worker.Sync(GSSyncReason::Finish); });
+    auto drained = std::async(std::launch::async, [&] { worker.Sync(GSSyncReason::DebugReadback); });
     const bool progressed = drained.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
     displayGate.release();
     later.get();
@@ -315,8 +440,61 @@ void orderedPresentationTicket()
     require(record.rounding.back() == rounding, "preparation rounding leaked into later draw");
     const std::vector<uint32_t> expected = {3, 17, 6, 0, 8,
         static_cast<uint32_t>(GSSyncReason::Presentation), 3, 29, 8,
-        static_cast<uint32_t>(GSSyncReason::Finish)};
+        static_cast<uint32_t>(GSSyncReason::DebugReadback)};
     require(record.events == expected, "ticket changed GS observation ordering");
+}
+
+// The ticket for the work itself is ready when the backend's own says so.
+void startedWork()
+{
+    struct Work final : GSPreparedPresentation
+    {
+        std::atomic<bool> over{false};
+        bool ready() const override { return over; }
+    };
+    struct Starting final : Probe
+    {
+        using Probe::Probe;
+        const std::shared_ptr<Work> work = std::make_shared<Work>();
+        GSPresentationTicket StartHostWork() override
+        {
+            Probe::StartHostWork();
+            return work;
+        }
+    };
+    Gate gate;
+    Record record;
+    record.drawGate = &gate;
+    auto probe = std::make_unique<Starting>(record);
+    const auto work = probe->work;
+    {
+        GSThreadedBackend worker(std::move(probe));
+        worker.Submit(point(17));
+        gate.wait();
+        const auto ticket = worker.StartHostWork();
+        worker.Submit(point(29));
+        const bool early = ticket->ready();
+        gate.release();
+        worker.Sync(GSSyncReason::DebugReadback);
+        require(!early, "work was over before the worker got to it");
+        require(!ticket->ready(), "work was over with the worker's part");
+        work->over = true;
+        require(ticket->ready(), "work that is over does not show");
+        require(record.events == std::vector<uint32_t>({3, 17, 6, 0, 8, static_cast<uint32_t>(GSSyncReason::Finish), 3, 29,
+                                                        8, static_cast<uint32_t>(GSSyncReason::DebugReadback)}),
+                "work was started out of order");
+    }
+    // Nobody is kept waiting by a worker that is gone.
+    Record failure;
+    failure.fail = true;
+    GSThreadedBackend worker(std::make_unique<Probe>(failure));
+    worker.Submit(point());
+    GSPresentationTicket ticket;
+    try { ticket = worker.StartHostWork(); }
+    catch (const std::runtime_error &) { return; }
+    try { worker.Sync(GSSyncReason::DebugReadback); }
+    catch (const std::runtime_error &) {}
+    require(ticket->ready(), "work of a failed worker is never over");
 }
 
 void presentationTicketFailures()
@@ -423,6 +601,58 @@ void frontendEnqueueSnapshot()
     producer.get();
     require(atomic, "frontend request capture and preparation enqueue were not atomic");
 }
+
+// The backend waits for a picture to come back, and the guest's thread for the
+// backend. Whoever brings pictures back must not wait for that thread.
+void showingDoesNotWaitForTheGuest()
+{
+    struct OnePlace final : PreparedProbe
+    {
+        struct Picture final : GSPreparedPresentation
+        {
+            Gate &place;
+            explicit Picture(Gate &place) : place(place) {}
+            ~Picture() override { place.release(); }
+        };
+        Gate &place;
+        bool taken = false;
+        OnePlace(Record &record, Gate &place) : PreparedProbe(record), place(place) {}
+        GSPresentationTicket PreparePresentation(const GSPresentationRequest &) override
+        {
+            if (std::exchange(taken, true)) place.block();
+            return std::make_shared<Picture>(place);
+        }
+        PresentationFrame DisplayPreparedPresentation(const GSPresentationTicket &) override
+        {
+            PresentationFrame frame;
+            frame.width = frame.height = 1;
+            frame.mode = GSPresentationMode::BackendNative;
+            return frame;
+        }
+    };
+    Gate place;
+    Record record;
+    GSRegisters registers{};
+    std::vector<uint8_t> memory(64);
+    GS gs;
+    gs.init(memory.data(), static_cast<uint32_t>(memory.size()), &registers);
+    // The queue is full with a single command in it.
+    gs.setRasterBackend(std::make_unique<GSThreadedBackend>(std::make_unique<OnePlace>(record, place), 1));
+    const auto first = gs.prepareHostPresentation();
+    auto guest = std::async(std::launch::async, [&] {
+        const auto second = gs.prepareHostPresentation();
+        place.wait();
+        gs.writeRegister(GS_REG_TEXFLUSH, 0);
+    });
+    const bool stuck = guest.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
+    auto display = std::async(std::launch::async, [&] { gs.showHostPresentation(first); });
+    const bool shown = display.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    place.release();
+    display.get();
+    guest.get();
+    require(stuck, "the guest's thread did not wait for the backend");
+    require(shown, "showing a picture waited for the guest's thread");
+}
 } // namespace
 
 int main()
@@ -432,13 +662,18 @@ int main()
         orderedOwnership();
         boundedQueue();
         presentationBarrier();
+        finishKeepsItsPlaceWithoutWaiting();
+        runsAreCopiedAndKeptInOrder();
+        frontendRuns();
         shutdownAndFailure();
         orderedPresentationTicket();
+        startedWork();
         presentationTicketFailures();
         frontendPresentationLifecycle(false);
         frontendPresentationLifecycle(true);
         frontendEnqueueSnapshot();
-        std::puts("PASS GS worker: ordering, ownership, barriers, bounded queue, shutdown, failure, presentation tickets");
+        showingDoesNotWaitForTheGuest();
+        std::puts("PASS GS worker: ordering, ownership, runs, barriers, bounded queue, shutdown, failure, presentation tickets");
         return 0;
     }
     catch (const std::exception &error)

@@ -1,9 +1,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
 
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
-#include "runtime/gs/gs_types.h"
-#include "runtime/gs/ps2_gs_memory.h"
-#include "runtime/gs/ps2_gs_psmct32.h"
+#include "gfx/backends/sdlgpu/sdlgpu_stream.h"
 
 #include <algorithm>
 #include <bit>
@@ -16,99 +14,67 @@ namespace dq8::gfx {
 namespace {
 
 // A GS buffer has no height register, so surfaces grow to fit what is drawn
-// into them. The cap is generous next to the 1024-line maximum the CRTC can
-// scan and keeps a nonsense scissor from asking for a huge allocation.
+// into them. The caps are generous next to the 1024 lines the CRTC can scan
+// and keep a nonsense scissor from asking for a huge allocation.
 constexpr uint32_t kMaxSurfaceHeight = 2048u;
-constexpr uint32_t kMaxSurfaceWidth = 2048u;
+constexpr uint32_t kMaxSurfaceColumns = GsCells::kColumns;
 
-constexpr auto kBlockPositions = [] {
-    std::array<std::array<uint32_t, 2>, 32> result{};
-    for (uint32_t y = 0u; y < 4u; ++y)
-        for (uint32_t x = 0u; x < 8u; ++x)
-            result[GSPSMCT32::blockTable32[y][x]] = {x * 8u, y * 8u};
-    return result;
-}();
+// How often endFrame() looks for surfaces unused since it last did.
+constexpr uint32_t kIdleFrames = 120u;
 
-uint64_t ct32Words(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
-    if (x0 == 0u && y0 == 0u && x1 == 8u && y1 == 8u)
-        return ~uint64_t(0u);
-    uint64_t mask = 0u;
-    for (uint32_t y = y0; y < y1; ++y)
-        for (uint32_t x = x0; x < x1; ++x)
-            mask |= uint64_t(1u) << GSPSMCT32::columnTable32[y][x];
-    return mask;
+constexpr uint64_t slotBit(const GsSurface &surface) {
+    return uint64_t(1u) << surface.slot;
 }
 
-void addCpuPatch(GsSurface &surface, GsRegion region) {
-    if (region.empty()) return;
-    // Join rectangles only along a complete edge; bounding disjoint writes
-    // would upload stale CPU pixels over their GPU-owned neighbours.
-    for (auto it = surface.cpuPatches.rbegin(); it != surface.cpuPatches.rend(); ++it) {
-        if (it->contains(region)) return;
-        if ((it->x0 == region.x0 && it->x1 == region.x1 &&
-             it->y0 <= region.y1 && region.y0 <= it->y1) ||
-            (it->y0 == region.y0 && it->y1 == region.y1 &&
-             it->x0 <= region.x1 && region.x0 <= it->x1)) {
-            it->merge(region);
-            return;
-        }
-    }
-    surface.cpuPatches.push_back(region);
+uint32_t load32(const uint8_t *bytes) {
+    uint32_t value;
+    std::memcpy(&value, bytes, sizeof(value));
+    return value;
 }
 
-uint32_t packColorToPsm(uint32_t psm, const uint8_t *rgba) {
-    switch (psm & 0x3fu) {
-    case GS_PSM_CT24:
-        return static_cast<uint32_t>(rgba[0]) |
-               (static_cast<uint32_t>(rgba[1]) << 8u) |
-               (static_cast<uint32_t>(rgba[2]) << 16u);
-    case GS_PSM_CT16:
-    case GS_PSM_CT16S:
-        // RGBA5551. The GS treats alpha at or above 0x80 as the set bit.
-        return static_cast<uint32_t>(((rgba[0] >> 3u) & 0x1fu) |
-                                     (((rgba[1] >> 3u) & 0x1fu) << 5u) |
-                                     (((rgba[2] >> 3u) & 0x1fu) << 10u) |
-                                     ((rgba[3] >= 0x80u) ? 0x8000u : 0u));
-    case GS_PSM_CT32:
-    default:
-        return static_cast<uint32_t>(rgba[0]) |
-               (static_cast<uint32_t>(rgba[1]) << 8u) |
-               (static_cast<uint32_t>(rgba[2]) << 16u) |
-               (static_cast<uint32_t>(rgba[3]) << 24u);
-    }
+// RGBA5551. The GS treats alpha at or above 0x80 as the set bit.
+uint16_t packColor16(const uint8_t *rgba) {
+    return static_cast<uint16_t>((rgba[0] >> 3u) | ((rgba[1] >> 3u) << 5u) | ((rgba[2] >> 3u) << 10u) |
+                                 (rgba[3] >= 0x80u ? 0x8000u : 0u));
 }
 
-void unpackPsmToColor(uint32_t psm, uint32_t value, uint8_t *rgba) {
-    switch (psm & 0x3fu) {
-    case GS_PSM_CT16:
-    case GS_PSM_CT16S: {
-        const uint32_t r = value & 0x1fu;
-        const uint32_t g = (value >> 5u) & 0x1fu;
-        const uint32_t b = (value >> 10u) & 0x1fu;
-        rgba[0] = static_cast<uint8_t>((r << 3u) | (r >> 2u));
-        rgba[1] = static_cast<uint8_t>((g << 3u) | (g >> 2u));
-        rgba[2] = static_cast<uint8_t>((b << 3u) | (b >> 2u));
-        rgba[3] = ((value & 0x8000u) != 0u) ? 0x80u : 0u;
-        break;
-    }
-    case GS_PSM_CT24:
-        rgba[0] = static_cast<uint8_t>(value);
-        rgba[1] = static_cast<uint8_t>(value >> 8u);
-        rgba[2] = static_cast<uint8_t>(value >> 16u);
-        rgba[3] = 0u;
-        break;
-    case GS_PSM_CT32:
-    default:
-        rgba[0] = static_cast<uint8_t>(value);
-        rgba[1] = static_cast<uint8_t>(value >> 8u);
-        rgba[2] = static_cast<uint8_t>(value >> 16u);
-        rgba[3] = static_cast<uint8_t>(value >> 24u);
-        break;
-    }
+uint32_t unpackColor16(uint16_t value) {
+    const uint32_t r = value & 31u, g = (value >> 5u) & 31u, b = (value >> 10u) & 31u;
+    return ((r << 3u) | (r >> 2u)) | (((g << 3u) | (g >> 2u)) << 8u) | (((b << 3u) | (b >> 2u)) << 16u) |
+           ((value & 0x8000u) != 0u ? 0x80000000u : 0u);
 }
 
-// Ownership moves between local memory and the GPU on every transfer, draw and
-// present, and getting that order wrong shows up as a buffer that is correct
+// The bits of a 32-bit word that one pixel of this format occupies, before
+// GsPixelPlace::shift moves them.
+uint32_t pixelBits(uint32_t psm) {
+    const uint32_t bits = gsBitsPerPixel(psm);
+    return bits >= 32u ? ~0u : (1u << bits) - 1u;
+}
+
+constexpr uint32_t kAllChannels = 15u;
+
+// The channels of a surface's texel that these bits of its pixel are, or none
+// if they are only part of one.
+uint32_t channelsOf(uint32_t bits, uint32_t psm) {
+    if (bits == pixelBits(psm))
+        return kAllChannels;
+    uint32_t channels = 0u;
+    for (uint32_t channel = 0u; channel < 4u; ++channel) {
+        const uint32_t byte = (bits >> (channel * 8u)) & 0xffu;
+        if (psm != GS_PSM_CT32 || (byte != 0u && byte != 0xffu))
+            return 0u;
+        channels |= (byte & 1u) << channel;
+    }
+    return channels;
+}
+
+// Texture copies cannot cross these two, but a shader can.
+bool reinterprets(uint32_t from, uint32_t to) {
+    return (from == GS_PSM_CT32 && to == GS_PSM_CT16) || (from == GS_PSM_CT16 && to == GS_PSM_CT32);
+}
+
+// Ownership moves between local memory and the GPU on every transfer, draw
+// and present, and getting that wrong shows up as a buffer that is correct
 // but blank. DQ8_GFX_TRACE_TARGETS prints the moves.
 bool traceEnabled() {
     static const bool enabled = [] {
@@ -118,23 +84,37 @@ bool traceEnabled() {
     return enabled;
 }
 
-void traceSurface(const char *what, const GsSurface &surface, uint64_t extra = 0u) {
+void traceSurface(const char *what, const GsSurface &surface, const GsRegion &region = {}) {
     if (!traceEnabled())
         return;
     std::fprintf(stderr,
-                 "[target] %-10s %s base=%05x fbw=%u psm=%02x %ux%u scale=%u "
-                 "gpuDirty=%ux%u upload=%ux%u undefined=%d extra=%llu\n",
-                 what, surface.depth ? "Z" : "C", surface.base, surface.bufferWidth,
-                 surface.psm, surface.width, surface.height, surface.scale,
-                 surface.gpuDirty.width(), surface.gpuDirty.height(),
-                 surface.needsUpload.width(), surface.needsUpload.height(),
-                 surface.undefined ? 1 : 0, static_cast<unsigned long long>(extra));
+                 "[target] %-11s %s base=%05x fbw=%u psm=%02x %ux%u scale=%u dirty=%u,%u %ux%u "
+                 "region=%u,%u %ux%u\n",
+                 what, surface.depth ? "Z" : "C", surface.base, surface.bufferWidth, surface.psm,
+                 surface.width, surface.height, surface.scale, surface.dirty.x0, surface.dirty.y0,
+                 surface.dirty.width(), surface.dirty.height(), region.x0, region.y0, region.width(),
+                 region.height());
+}
+
+// Adds a rectangle to a list, joining it to a recent one where they meet.
+void addRegion(std::vector<GsRegion> &regions, GsRegion region) {
+    for (size_t back = 0u; back < std::min<size_t>(regions.size(), 4u); ++back) {
+        const size_t index = regions.size() - 1u - back;
+        if (!regions[index].mergeExactly(region))
+            continue;
+        // The grown one may now meet the one before it.
+        region = regions[index];
+        regions.erase(regions.begin() + static_cast<ptrdiff_t>(index));
+        addRegion(regions, region);
+        return;
+    }
+    regions.push_back(region);
 }
 
 } // namespace
 
-GsTargetCache::GsTargetCache(SdlGpuDevice &device, GsVram &vram)
-    : m_device(device), m_vram(vram) {}
+GsTargetCache::GsTargetCache(SdlGpuDevice &device, GsGpuStream &stream, GsVram &vram)
+    : m_device(device), m_stream(stream), m_vram(vram) {}
 
 GsTargetCache::~GsTargetCache() {
     reset();
@@ -151,26 +131,26 @@ void GsTargetCache::setScale(uint32_t scale) {
 
 void GsTargetCache::reset() {
     for (auto &surface : m_surfaces)
-        destroySurface(*surface);
+        releaseTextures(*surface);
     m_surfaces.clear();
-    m_pageGeneration.fill(0u);
-    m_cpuWords.fill({});
-    if (m_upload && m_device.valid())
-        SDL_ReleaseGPUTransferBuffer(m_device.handle(), m_upload);
-    m_upload = nullptr;
-    m_uploadCapacity = 0u;
+    m_slots.fill(nullptr);
+    m_depthPages.reset();
+    ++m_clock;
+    for (GsPage &page : m_pages) {
+        // What only a surface had is gone; local memory is what is left.
+        const bool lost = !page.memory;
+        const uint64_t changed = lost ? m_clock : page.changed;
+        const uint64_t drawn = lost ? m_clock : page.drawn;
+        page = {};
+        page.changed = changed;
+        page.drawn = drawn;
+    }
 }
 
-void GsTargetCache::destroySurface(GsSurface &surface) {
-    if (surface.texture && m_device.valid())
-        SDL_ReleaseGPUTexture(m_device.handle(), surface.texture);
-    surface.texture = nullptr;
-}
-
-void GsTargetCache::recomputePages(GsSurface &surface) {
-    surface.pages.reset();
-    gsMarkPages(surface.pages, surface.base, surface.bufferWidth, surface.psm,
-                surface.width, surface.height);
+void GsTargetCache::releaseTextures(GsSurface &surface) {
+    m_stream.retire(surface.texture);
+    m_stream.retire(surface.native);
+    surface.texture = surface.native = nullptr;
 }
 
 bool GsTargetCache::createTexture(GsSurface &surface, std::string &error) {
@@ -178,1133 +158,888 @@ bool GsTargetCache::createTexture(GsSurface &surface, std::string &error) {
         error = "SDL GPU device is not available";
         return false;
     }
-    if (surface.texture)
-        SDL_ReleaseGPUTexture(m_device.handle(), surface.texture);
-    surface.texture = nullptr;
+    // SAMPLER so a target can be sampled as a texture, which is how
+    // render-to-texture is handled without a round trip through memory.
+    surface.texture = m_device.createTexture(
+        surface.width * surface.scale, surface.height * surface.scale,
+        surface.depth ? m_device.depthFormat() : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+        surface.depth ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET
+                      : SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        error);
+    return surface.texture != nullptr;
+}
 
-    SDL_GPUTextureCreateInfo info{};
-    info.type = SDL_GPU_TEXTURETYPE_2D;
-    info.width = surface.width * surface.scale;
-    info.height = surface.height * surface.scale;
-    info.layer_count_or_depth = 1u;
-    info.num_levels = 1u;
-    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    if (surface.depth) {
-        info.format = m_device.depthFormat();
-        info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+GsSurface *GsTargetCache::find(uint32_t base, uint32_t bufferWidth, uint32_t psm) const {
+    for (const auto &surface : m_surfaces)
+        if (surface->base == base && surface->bufferWidth == bufferWidth && surface->psm == psm)
+            return surface.get();
+    return nullptr;
+}
+
+GsSurface *GsTargetCache::acquire(uint32_t base, uint32_t bufferWidth, uint32_t psm, bool depth,
+                                  uint32_t minHeight, std::string &error) {
+    bufferWidth = std::max(bufferWidth, 1u);
+    if (psm == GS_PSM_CT24)
+        psm = GS_PSM_CT32;
+    const uint32_t cellHeight = gsBlockLayout(psm).pageHeight();
+    // Every page at most once, or it would have two cells to keep in step.
+    const uint32_t maxRows = std::max(std::min(kMaxSurfaceHeight / cellHeight, kGsPageCount / bufferWidth), 1u);
+    const uint32_t rows = std::clamp((minHeight + cellHeight - 1u) / cellHeight, 1u, maxRows);
+
+    GsSurface *surface = find(base, bufferWidth, psm);
+    if (surface && surface->rows() >= rows) {
+        surface->lastUsed = ++m_uses;
+        return surface;
+    }
+    if (surface) {
+        SDL_GPUTexture *previous = surface->texture;
+        const uint32_t height = surface->height;
+        surface->height = rows * cellHeight;
+        if (!createTexture(*surface, error)) {
+            surface->texture = previous;
+            surface->height = height;
+            return nullptr;
+        }
+        if (depth) {
+            surface->undefined = true;
+        } else {
+            m_stream.clear(surface->texture, {0.0f, 0.0f, 0.0f, 0.0f});
+            m_stream.copy({previous, surface->texture, 0u, 0u, 0u, 0u, surface->width * surface->scale,
+                           height * surface->scale});
+        }
+        m_stream.retire(previous);
+        m_stream.retire(surface->native);
+        surface->native = nullptr;
+        traceSurface("grow", *surface);
     } else {
-        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        // SAMPLER so a target can later be sampled as a texture, which is how
-        // render-to-texture is handled without a round trip through memory.
-        info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        auto created = std::make_unique<GsSurface>();
+        created->base = base;
+        created->bufferWidth = bufferWidth;
+        created->psm = psm;
+        created->depth = depth;
+        created->width = std::min(bufferWidth, kMaxSurfaceColumns) * 64u;
+        created->height = rows * cellHeight;
+        created->cellHeight = cellHeight;
+        created->scale = m_scale;
+        if (!depth) {
+            auto slot = std::find(m_slots.begin(), m_slots.end(), nullptr);
+            if (slot == m_slots.end()) {
+                GsSurface *oldest = nullptr;
+                for (GsSurface *candidate : m_slots)
+                    if (!oldest || candidate->lastUsed < oldest->lastUsed)
+                        oldest = candidate;
+                slot = m_slots.begin() + oldest->slot;
+                if (!evict(*oldest, error))
+                    return nullptr;
+            }
+            created->slot = static_cast<uint32_t>(slot - m_slots.begin());
+        }
+        if (!createTexture(*created, error))
+            return nullptr;
+        surface = created.get();
+        if (!depth) {
+            m_slots[surface->slot] = surface;
+            m_stream.clear(surface->texture, {0.0f, 0.0f, 0.0f, 0.0f});
+        }
+        m_surfaces.push_back(std::move(created));
+        ++m_stats.surfacesCreated;
+        traceSurface("create", *surface);
     }
+    if (depth)
+        for (uint32_t row = 0u; row < surface->rows(); ++row)
+            for (uint32_t column = 0u; column < surface->columns(); ++column)
+                m_depthPages.set(surface->pageAt(row, column));
+    surface->lastUsed = ++m_uses;
+    return surface;
+}
 
-    surface.texture = SDL_CreateGPUTexture(m_device.handle(), &info);
-    if (!surface.texture) {
-        error = std::string("SDL_CreateGPUTexture(render target): ") + SDL_GetError();
+bool GsTargetCache::evict(GsSurface &surface, std::string &error) {
+    const uint64_t bit = slotBit(surface);
+    GsPageSet only;
+    for (uint32_t index = 0u; index < kGsPageCount; ++index)
+        if (!m_pages[index].memory && m_pages[index].holders == bit)
+            only.set(index);
+    if (only.any() && !resolve(only, error))
         return false;
+    traceSurface("evict", surface);
+    for (uint32_t index = 0u; index < kGsPageCount; ++index) {
+        GsPage &page = m_pages[index];
+        if ((page.holders & bit) == 0u)
+            continue;
+        if (page.readySlot == static_cast<int8_t>(surface.slot))
+            page.readySlot = -1;
+        page.holders &= ~bit;
+        if (page.holders == 0u)
+            page.pending = 0u;
     }
-    surface.undefined = true;
+    m_slots[surface.slot] = nullptr;
+    releaseTextures(surface);
+    std::erase_if(m_surfaces, [&](const auto &candidate) { return candidate.get() == &surface; });
     return true;
 }
 
-GsSurface *GsTargetCache::acquire(uint32_t base,
-                                  uint32_t bufferWidth,
-                                  uint32_t psm,
-                                  bool depth,
-                                  uint32_t minWidth,
-                                  uint32_t minHeight,
-                                  std::string &error) {
-    bufferWidth = std::max<uint32_t>(bufferWidth, 1u);
-    const uint32_t wantWidth =
-        std::clamp(std::max(minWidth, bufferWidth * 64u), 1u, kMaxSurfaceWidth);
-    const uint32_t wantHeight = std::clamp(minHeight, 1u, kMaxSurfaceHeight);
-
-    for (auto &candidate : m_surfaces) {
-        GsSurface &surface = *candidate;
-        if (surface.base != base || surface.psm != psm || surface.depth != depth ||
-            surface.bufferWidth != bufferWidth)
-            continue;
-
-        if (wantWidth <= surface.width && wantHeight <= surface.height)
-            return &surface;
-
-        // Growing loses the old contents unless they are preserved. Resolving
-        // first and letting the reload path bring them back keeps that simple
-        // and correct; growth happens a handful of times per scene.
-        if (!surface.depth && !surface.gpuDirty.empty() &&
-            !resolveSurface(surface, error))
-            return nullptr;
-        surface.width = std::max(surface.width, wantWidth);
-        surface.height = std::max(surface.height, wantHeight);
-        if (!createTexture(surface, error))
-            return nullptr;
-        recomputePages(surface);
-        surface.gpuDirty.clear();
-        surface.ownedPages.reset();
-        surface.needsUpload = surface.depth ? GsRegion{} : surface.wholeRegion();
-        return &surface;
-    }
-
-    auto created = std::make_unique<GsSurface>();
-    created->base = base;
-    created->bufferWidth = bufferWidth;
-    created->psm = psm;
-    created->depth = depth;
-    created->width = wantWidth;
-    created->height = wantHeight;
-    created->scale = m_scale;
-    if (!createTexture(*created, error))
-        return nullptr;
-    recomputePages(*created);
-    // A colour surface starts by adopting whatever local memory already holds,
-    // which is how a buffer the game filled with transfers becomes drawable.
-    created->needsUpload = depth ? GsRegion{} : created->wholeRegion();
-    ++m_stats.surfacesCreated;
-    traceSurface("create", *created);
-    m_surfaces.push_back(std::move(created));
-    return m_surfaces.back().get();
-}
-
-GsSurface *GsTargetCache::findColorSurface(uint32_t base, uint32_t psm) const {
-    for (const auto &candidate : m_surfaces) {
-        if (!candidate->depth && candidate->base == base && candidate->psm == psm)
-            return candidate.get();
-    }
-    return nullptr;
-}
-
-namespace {
-bool sampleCompatible(const GsSurface &surface, uint32_t base, uint32_t psm, uint32_t bufferWidth) {
-    const bool compatible = surface.psm == psm || (surface.psm == GS_PSM_CT32 && psm == GS_PSM_CT24);
-    return !surface.depth && surface.base == base && compatible &&
-           surface.bufferWidth == std::max<uint32_t>(bufferWidth, 1u) && !surface.undefined;
-}
-}
-
-GsSurface *GsTargetCache::sampleCandidate(uint32_t base, uint32_t psm, uint32_t bufferWidth) const {
-    for (const auto &candidate : m_surfaces)
-        if (sampleCompatible(*candidate, base, psm, bufferWidth))
-            return candidate.get();
-    return nullptr;
-}
-
-GsSurface *GsTargetCache::findSampleSource(uint32_t base, uint32_t psm,
-                                           uint32_t bufferWidth) {
-    for (const auto &candidate : m_surfaces) {
-        GsSurface &surface = *candidate;
-        if (!sampleCompatible(surface, base, psm, bufferWidth))
-            continue;
-
-        // Native CT32 can upload exact CPU patches alongside owned GPU pages.
-        // Other mixed views still require a resolve before sampling.
-        if (!surface.cpuPatches.empty()) {
-            std::string error;
-            if (!applyCpuPatches(surface, error)) continue;
-        }
-        if (!surface.needsUpload.empty()) {
-            if (!surface.gpuDirty.empty() &&
-                !(surface.psm == GS_PSM_CT32 &&
-                  (surface.base & 31u) == 0u && surface.width == surface.bufferWidth * 64u &&
-                  surface.height % 32u == 0u))
-                continue;
-            std::string refreshError;
-            if (!prepareColorView(surface, refreshError) || !refresh(surface, refreshError))
-                continue;
-        }
-        return &surface;
-    }
-    return nullptr;
-}
-
-// Which part of a surface a set of local-memory pages covers. Pages tile the
-// surface in the PSM's page geometry, so this is arithmetic rather than a
-// search; the result is a bounding box, which over-covers a scattered set but
-// never under-covers one.
-GsRegion GsTargetCache::regionForPages(const GsSurface &surface,
-                                       const GsPageSet &pages) const {
-    GsRegion region{};
-    const GsPageExtent extent = gsPageExtent(surface.psm);
-    if (!extent.valid())
-        return surface.wholeRegion();
-
-    const uint32_t pixelsPerRow = std::max<uint32_t>(surface.bufferWidth, 1u) * 64u;
-    const uint32_t pagesPerRow = std::max<uint32_t>(pixelsPerRow / extent.width, 1u);
-    const uint32_t basePage = surface.base >> 5u;
-    const uint32_t pageRows = (surface.height + extent.height - 1u) / extent.height;
-
-    for (uint32_t row = 0u; row < pageRows; ++row) {
-        for (uint32_t column = 0u; column < pagesPerRow; ++column) {
-            const uint32_t page = (basePage + row * pagesPerRow + column) % kGsPageCount;
-            if (!pages.test(page))
-                continue;
-            GsRegion cell{column * extent.width, row * extent.height,
-                          (column + 1u) * extent.width, (row + 1u) * extent.height};
-            cell.x1 = std::min(cell.x1, surface.width);
-            cell.y1 = std::min(cell.y1, surface.height);
-            region.merge(cell);
-        }
-    }
-    return region;
-}
-
-void GsTargetCache::markDrawn(GsSurface &surface, const GsRegion &region) {
-    GsRegion clipped = region;
-    clipped.x1 = std::min(clipped.x1, surface.width);
-    clipped.y1 = std::min(clipped.y1, surface.height);
-    surface.gpuDirty.merge(clipped);
-    surface.undefined = false;
-    GsPageSet writtenPages;
-    gsMarkPages(writtenPages, surface.base, surface.bufferWidth, surface.psm,
-                clipped.width(), clipped.height(), clipped.x0, clipped.y0);
-    surface.ownedPages |= writtenPages;
-    // A word at a time: this runs for every batch drawn.
-    const GsPageSet lowWord(~0ull);
-    for (uint32_t first = 0u; first < kGsPageCount; first += 64u) {
-        for (uint64_t word = ((writtenPages >> first) & lowWord).to_ullong(); word != 0u; word &= word - 1u)
-            ++m_pageGeneration[first + static_cast<uint32_t>(std::countr_zero(word))];
-    }
-    for (auto &candidate : m_surfaces) {
-        GsSurface &other = *candidate;
-        if (&other != &surface && !other.depth && (other.pages & writtenPages).any())
-            other.needsUpload.merge(regionForPages(other, writtenPages));
-    }
-    // The texture is now ahead of local memory here, so a pending upload of the
-    // same region would undo the draw.
-    if (surface.needsUpload.empty())
+void GsTargetCache::clearReady(uint32_t index) {
+    GsPage &page = m_pages[index];
+    if (page.readySlot < 0)
         return;
-    if (clipped.contains(surface.needsUpload))
-        surface.needsUpload.clear();
+    GsSurface &surface = *m_slots[static_cast<size_t>(page.readySlot)];
+    uint32_t row = 0u, column = 0u;
+    if (surface.cellOf(index, row, column))
+        surface.ready[row] &= ~(1u << column);
+    page.readySlot = -1;
 }
 
-void GsTargetCache::invalidate(const GsPageSet &pages, bool preserveOwned) {
-    for (auto &candidate : m_surfaces) {
-        GsSurface &surface = *candidate;
-        if ((surface.pages & pages).none())
-            continue;
-        if (preserveOwned && !surface.depth && !surface.gpuDirty.empty()) {
-            surface.needsUpload.merge(regionForPages(surface, pages & ~surface.ownedPages));
-            continue;
-        }
-        if (surface.depth) {
-            // Depth is never read back, so a host write to its region simply
-            // retires the texture; the next acquire starts clean.
-            traceSurface("depth-discard", surface);
-            surface.undefined = true;
-            surface.gpuDirty.clear();
-            surface.ownedPages.reset();
-            ++m_stats.depthDiscards;
-            continue;
-        }
-
-        const GsRegion written = regionForPages(surface, pages);
-        if (written.empty())
-            continue;
-
-        // Local memory is authoritative for this region now, so the texture
-        // must not be resolved back over it. Anything the GPU still owned there
-        // was resolved before the write landed (see Impl::settleFor); leaving
-        // it marked dirty lets a stale surface overwrite the new contents at
-        // the next resolve, which blanked the display buffer.
-        surface.needsUpload.merge(written);
-        surface.ownedPages &= ~pages;
-        if (surface.ownedPages.none() || written.contains(surface.gpuDirty)) {
-            surface.gpuDirty.clear();
-            surface.ownedPages.reset();
-        }
-        traceSurface("invalidate", surface);
+GsSurface *GsTargetCache::holderOf(const GsPage &page, uint32_t preferredPsm) const {
+    GsSurface *any = nullptr;
+    for (uint64_t mask = page.holders; mask != 0u; mask &= mask - 1u) {
+        GsSurface *surface = m_slots[static_cast<size_t>(std::countr_zero(mask))];
+        if (surface->psm == preferredPsm)
+            return surface;
+        if (!any)
+            any = surface;
     }
+    return any;
 }
 
-namespace {
-// Whole CT32 pages: each GS page is one 64x32 cell of the surface (a block
-// scale times that when upscaled), so host writes can be patched in and
-// uploads done page by page. `anyScale` accepts an upscaled one too.
-bool nativeCt32(const GsSurface &surface, bool anyScale = false) {
-    return surface.psm == GS_PSM_CT32 && (anyScale || surface.scale == 1u) && (surface.base & 31u) == 0u &&
-           surface.width == surface.bufferWidth * 64u &&
-           surface.pages.count() == surface.bufferWidth * ((surface.height + 31u) / 32u) &&
-           !surface.undefined;
-}
-}
-
-GsSurface *GsTargetCache::nativeOwner(const GsPageSet &pages, bool allowScaled) {
-    GsSurface *owner = nullptr;
-    for (auto &candidate : m_surfaces) {
-        GsSurface &surface = *candidate;
-        if (surface.depth || surface.gpuDirty.empty() || (surface.ownedPages & pages).none())
-            continue;
-        if (owner)
-            return nullptr;
-        owner = &surface;
-    }
-    if (!owner || !nativeCt32(*owner, allowScaled) || (pages & ~owner->pages).any())
-        return nullptr;
-    return owner;
+uint64_t GsTargetCache::changed(uint32_t index, uint32_t blocks) const {
+    const GsPage &page = m_pages[index];
+    if (blocks == ~0u || page.changed == page.drawn)
+        return page.changed;
+    uint64_t latest = page.drawn;
+    for (; blocks != 0u; blocks &= blocks - 1u)
+        latest = std::max(latest, m_blockChanged[index * kGsBlocksPerPage +
+                                                 static_cast<uint32_t>(std::countr_zero(blocks))]);
+    return latest;
 }
 
-bool GsTargetCache::canPatchHostWrite(const GsPageSet &pages) const {
-    bool owned = false;
-    for (const auto &candidate : m_surfaces) {
-        const GsSurface &surface = *candidate;
-        if (surface.depth || surface.gpuDirty.empty() || (surface.pages & pages).none())
-            continue;
-        owned = true;
-        // Pending uploads are fine: a patch only lands in pages the GPU owns,
-        // and a whole-page surface refreshes only the pages it does not.
-        if (!nativeCt32(surface, true) || surface.height % 32u != 0u)
-            return false;
-    }
-    return owned;
-}
-
-void GsTargetCache::patchHostWrite(const GsPageSet &pages, uint32_t base, uint32_t bw,
-                                  uint32_t x, uint32_t y, uint32_t width,
-                                  uint32_t firstPixel, uint32_t endPixel) {
-    auto patchRect = [&](const GsRegion &rect) {
-        for (uint32_t ty = rect.y0; ty < rect.y1;) {
-            const uint32_t ey = std::min(rect.y1, (ty | 7u) + 1u);
-            for (uint32_t tx = rect.x0; tx < rect.x1;) {
-                const uint32_t ex = std::min(rect.x1, (tx | 7u) + 1u);
-                const uint32_t block = (GSPSMCT32::addrPSMCT32(base, bw, tx, ty) >> 8u) & 0x3fffu;
-                const uint32_t page = block >> 5u;
-                auto &words = m_cpuWords[block];
-                if (words.generation != m_pageGeneration[page])
-                    words = {m_pageGeneration[page], 0u};
-                words.mask |= ct32Words(tx & 7u, ty & 7u, ((ex - 1u) & 7u) + 1u, ((ey - 1u) & 7u) + 1u);
-                for (auto &candidate : m_surfaces) {
-                    GsSurface &surface = *candidate;
-                    if (surface.depth || surface.gpuDirty.empty() || !surface.ownedPages.test(page))
-                        continue;
-                    const uint32_t relativePage = (page + kGsPageCount - (surface.base >> 5u)) % kGsPageCount;
-                    const auto position = kBlockPositions[block & 31u];
-                    const uint32_t dx = (relativePage % surface.bufferWidth) * 64u + position[0] + (tx & 7u);
-                    const uint32_t dy = (relativePage / surface.bufferWidth) * 32u + position[1] + (ty & 7u);
-                    addCpuPatch(surface, {dx, dy, std::min(dx + ex - tx, surface.width),
-                                          std::min(dy + ey - ty, surface.height)});
-                }
-                tx = ex;
-            }
-            ty = ey;
+bool GsTargetCache::holds(const GsSurface &surface, const GsCells &cells) const {
+    for (uint32_t row = cells.first; row < cells.end; ++row) {
+        // Ready implies held, and is what most cells of a live target are.
+        for (uint32_t mask = cells.rows[row] & ~surface.ready[row]; mask != 0u; mask &= mask - 1u) {
+            const GsPage &page = m_pages[surface.pageAt(row, static_cast<uint32_t>(std::countr_zero(mask)))];
+            if ((page.holders & slotBit(surface)) == 0u || page.pending != 0u)
+                return false;
         }
+    }
+    return true;
+}
+
+void GsTargetCache::addCopy(std::vector<CellCopy> &copies, const CellCopy &cell) {
+    if (!copies.empty()) {
+        CellCopy &last = copies.back();
+        if (last.from == cell.from && last.rows == 1u && last.row == cell.row &&
+            last.column + last.columns == cell.column && last.sourceRow == cell.sourceRow &&
+            last.sourceColumn + last.columns == cell.sourceColumn) {
+            ++last.columns;
+            return;
+        }
+    }
+    copies.push_back(cell);
+}
+
+bool GsTargetCache::recordCopies(GsSurface &surface, std::vector<CellCopy> &copies, bool reinterpret,
+                                 std::string &error) {
+    // Rows of the same shape one below the other make one rectangle.
+    size_t count = 0u;
+    for (size_t index = 0u; index < copies.size(); ++index) {
+        const CellCopy cell = copies[index];
+        bool joined = false;
+        for (size_t back = 1u; back <= std::min<size_t>(count, 8u) && !joined; ++back) {
+            CellCopy &above = copies[count - back];
+            joined = above.from == cell.from && above.columns == cell.columns && above.column == cell.column &&
+                     above.sourceColumn == cell.sourceColumn && above.row + above.rows == cell.row &&
+                     above.sourceRow + above.rows == cell.sourceRow;
+            if (joined)
+                above.rows += cell.rows;
+        }
+        if (!joined)
+            copies[count++] = cell;
+    }
+    copies.resize(count);
+    if (copies.empty())
+        return true;
+
+    SDL_GPUGraphicsPipeline *pipeline = nullptr;
+    if (reinterpret && !(pipeline = m_device.screenPipeline(GsScreenShader::Reinterpret, error)))
+        return false;
+    const uint32_t scale = surface.scale;
+    for (const CellCopy &cell : copies) {
+        const GsRegion to = surface.cellRegion(cell.row, cell.column, cell.rows, cell.columns);
+        if (!reinterpret) {
+            const GsRegion from = cell.from->cellRegion(cell.sourceRow, cell.sourceColumn);
+            m_stream.copy({cell.from->texture, surface.texture, from.x0 * scale, from.y0 * scale, to.x0 * scale,
+                           to.y0 * scale, to.width() * scale, to.height() * scale});
+            m_stats.pageCopies += cell.rows * cell.columns;
+            continue;
+        }
+        GsGpuStream::Pass pass{};
+        pass.pipeline = pipeline;
+        pass.target = surface.texture;
+        pass.viewport = {0, 0, int(surface.width * scale), int(surface.height * scale)};
+        pass.scissor = {int(to.x0 * scale), int(to.y0 * scale), int(to.width() * scale), int(to.height() * scale)};
+        pass.textures[0] = cell.from->texture;
+        pass.uniforms = {surface.psm == GS_PSM_CT16 ? 1u : 0u, scale, 0u, 0u, cell.sourceColumn - cell.column,
+                         cell.sourceRow - cell.row};
+        pass.uniformBytes = 32u;
+        m_stream.pass(pass);
+        m_stats.pageReinterprets += cell.rows * cell.columns;
+    }
+    copies.clear();
+    return true;
+}
+
+bool GsTargetCache::makeCurrent(GsSurface &surface, const GsCells &cells, std::string &error) {
+    const uint64_t bit = slotBit(surface);
+    surface.lastUsed = ++m_uses;
+    // A copy between surfaces keeps an upscaled target's detail, so it comes
+    // before local memory even where that is current.
+    const auto copies = [&](const GsPage &page, const GsSurface &from) {
+        return from.psm == surface.psm || (!page.memory && reinterprets(from.psm, surface.psm));
     };
-    // A byte payload may finish midway through a row or even a packed pixel.
-    // Only completed pixels reported by the transfer engine are authoritative.
-    if (firstPixel < endPixel && firstPixel % width != 0u) {
-        const uint32_t count = std::min(endPixel - firstPixel, width - firstPixel % width);
-        patchRect({x + firstPixel % width, y + firstPixel / width,
-                   x + firstPixel % width + count, y + firstPixel / width + 1u});
-        firstPixel += count;
-    }
-    const uint32_t rows = (endPixel - firstPixel) / width;
-    if (rows != 0u) {
-        patchRect({x, y + firstPixel / width, x + width, y + firstPixel / width + rows});
-        firstPixel += rows * width;
-    }
-    if (firstPixel < endPixel)
-        patchRect({x, y + firstPixel / width, x + endPixel - firstPixel, y + firstPixel / width + 1u});
-    invalidate(pages, true);
-}
 
-void GsTargetCache::markReadPagesCt32(GsPageSet &pages, uint32_t base, uint32_t bw,
-                                     const GsRegion &region) const {
-    for (uint32_t y = region.y0; y < region.y1;) {
-        const uint32_t ey = std::min(region.y1, (y | 7u) + 1u);
-        for (uint32_t x = region.x0; x < region.x1;) {
-            const uint32_t ex = std::min(region.x1, (x | 7u) + 1u);
-            const uint32_t block = (GSPSMCT32::addrPSMCT32(base, bw, x, y) >> 8u) & 0x3fffu;
-            const uint32_t page = block >> 5u;
-            const auto &words = m_cpuWords[block];
-            const uint64_t wanted = ct32Words(x & 7u, y & 7u, ((ex - 1u) & 7u) + 1u, ((ey - 1u) & 7u) + 1u);
-            if (words.generation != m_pageGeneration[page] || (words.mask & wanted) != wanted)
-                pages.set(page);
-            x = ex;
+    // Pages nothing but local memory can give, or that the GPU cannot merge
+    // with what the CPU wrote. One wait does for all of them.
+    GsPageSet unread;
+    m_patched.clear();
+    cells.forEach([&](uint32_t row, uint32_t column) {
+        const uint32_t index = surface.pageAt(row, column);
+        GsPage &page = m_pages[index];
+        if ((surface.ready[row] & (1u << column)) != 0u)
+            return;
+        settle(page);
+        GsSurface *holder = (page.holders & bit) != 0u ? &surface : holderOf(page, surface.psm);
+        if (!holder)
+            return;
+        if (!copies(page, *holder)) {
+            if (!page.memory)
+                unread.set(index);
+            return;
         }
-        y = ey;
+        if (page.pending == 0u)
+            return;
+        if (cutsChannels(*holder, index)) {
+            unread.set(index);
+            ++m_stats.fragmentResolves;
+        }
+        auto patched = std::find_if(m_patched.begin(), m_patched.end(),
+                                    [&](const auto &entry) { return entry.first == holder; });
+        if (patched == m_patched.end())
+            patched = m_patched.insert(m_patched.end(), {holder, GsCells{}});
+        uint32_t holderRow = 0u, holderColumn = 0u;
+        holder->cellOf(index, holderRow, holderColumn);
+        patched->second.add(holderRow, 1u << holderColumn);
+    });
+    if (unread.any() && !resolve(unread, error))
+        return false;
+    for (const auto &[holder, stale] : m_patched)
+        if (!flushPending(*holder, stale, error))
+            return false;
+
+    GsCells uploads;
+    m_copies.clear();
+    m_reinterprets.clear();
+    cells.forEach([&](uint32_t row, uint32_t column) {
+        const uint32_t index = surface.pageAt(row, column);
+        GsPage &page = m_pages[index];
+        if ((surface.ready[row] & (1u << column)) != 0u || (page.holders & bit) != 0u)
+            return;
+        GsSurface *from = holderOf(page, surface.psm);
+        if (from && copies(page, *from)) {
+            uint32_t sourceRow = 0u, sourceColumn = 0u;
+            from->cellOf(index, sourceRow, sourceColumn);
+            from->lastUsed = m_uses;
+            addCopy(from->psm == surface.psm ? m_copies : m_reinterprets,
+                    {from, sourceRow, sourceColumn, row, column, 1u, 1u});
+        } else {
+            uploads.add(row, 1u << column);
+        }
+        clearReady(index);
+        if (page.pending != 0u) {
+            // The others lack what this one just got from local memory.
+            page.holders = 0u;
+            page.pending = 0u;
+        }
+        page.holders |= bit;
+        if (!page.memory)
+            surface.dirty.merge(surface.cellRegion(row, column));
+    });
+    if (!recordCopies(surface, m_copies, false, error) || !recordCopies(surface, m_reinterprets, true, error))
+        return false;
+    bool done = true;
+    uploads.forEachRun([&](uint32_t row, uint32_t column, uint32_t rows, uint32_t columns) {
+        done = done && uploadRegion(surface, surface.cellRegion(row, column, rows, columns), error);
+    });
+    return done;
+}
+
+bool GsTargetCache::prepareDraw(GsSurface &surface, const GsCells &touched, const GsRegion &written,
+                                const GsRegion &replaced, std::string &error) {
+    surface.lastUsed = ++m_uses;
+    surface.dirty.merge(written.intersection(surface.wholeRegion()));
+    GsCells unready, stale;
+    for (uint32_t row = touched.first; row < touched.end; ++row) {
+        const uint32_t mask = touched.rows[row] & ~surface.ready[row];
+        if (mask == 0u)
+            continue;
+        unready.add(row, mask);
+        uint32_t needed = mask;
+        if (!replaced.empty())
+            for (uint32_t left = mask; left != 0u; left &= left - 1u) {
+                const auto column = static_cast<uint32_t>(std::countr_zero(left));
+                if (replaced.contains(surface.cellRegion(row, column)))
+                    needed &= ~(1u << column);
+            }
+        if (needed != 0u)
+            stale.add(row, needed);
+    }
+    if (unready.empty())
+        return true;
+    if (!stale.empty() && !makeCurrent(surface, stale, error))
+        return false;
+    ++m_clock;
+    unready.forEach([&](uint32_t row, uint32_t column) {
+        const uint32_t index = surface.pageAt(row, column);
+        clearReady(index);
+        GsPage &page = m_pages[index];
+        // Where local memory was current it still is outside the draw; where
+        // it was not, the cell joined `dirty` when it was copied in. That
+        // leaves cells this draw replaces, which `written` covers.
+        page.holders = slotBit(surface);
+        page.memory = false;
+        page.whole = page.partial = page.pending = 0u;
+        page.changed = page.drawn = m_clock;
+        page.readySlot = static_cast<int8_t>(surface.slot);
+        surface.ready[row] |= 1u << column;
+    });
+    return true;
+}
+
+GsSurface *GsTargetCache::gather(const GsPageSet &pages, uint32_t base, uint32_t bufferWidth,
+                                 std::string &error) {
+    uint64_t holders = ~uint64_t(0u);
+    uint32_t last = 0u;
+    const uint32_t basePage = base >> 5u;
+    bufferWidth = std::max(bufferWidth, 1u);
+    for (uint32_t index = 0u; index < kGsPageCount; ++index) {
+        if (!pages.test(index))
+            continue;
+        holders &= m_pages[index].holders;
+        last = std::max(last, (index + kGsPageCount - basePage) % kGsPageCount);
+    }
+    GsSurface *surface = nullptr;
+    for (uint64_t mask = holders; mask != 0u && !surface; mask &= mask - 1u) {
+        GsSurface *candidate = m_slots[static_cast<size_t>(std::countr_zero(mask))];
+        if (candidate && candidate->psm == GS_PSM_CT32)
+            surface = candidate;
+    }
+    if (!surface)
+        surface = acquire(basePage << 5u, bufferWidth, GS_PSM_CT32, false, (last / bufferWidth + 1u) * 32u, error);
+    if (!surface)
+        return nullptr;
+    GsCells cells;
+    for (uint32_t index = 0u; index < kGsPageCount; ++index) {
+        uint32_t row = 0u, column = 0u;
+        if (!pages.test(index))
+            continue;
+        if (!surface->cellOf(index, row, column)) {
+            error = "no view covers these pages";
+            return nullptr;
+        }
+        cells.add(row, 1u << column);
+    }
+    return makeCurrent(*surface, cells, error) ? surface : nullptr;
+}
+
+bool GsTargetCache::createNative(GsSurface &surface, std::string &error) {
+    if (!surface.native)
+        surface.native = m_device.createTexture(surface.width, surface.height, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                                                error);
+    return surface.native != nullptr;
+}
+
+bool GsTargetCache::uploadRegion(GsSurface &surface, const GsRegion &region, std::string &error) {
+    if (surface.scale == 1u)
+        return uploadPixels(surface, region, surface.texture, error);
+    return createNative(surface, error) && uploadPixels(surface, region, surface.native, error) &&
+           spreadPixels(surface, region, kAllChannels, error);
+}
+
+// Gives each pixel of `native` its block of the surface, or only some of its
+// channels.
+bool GsTargetCache::spreadPixels(GsSurface &surface, const GsRegion &region, uint32_t channels, std::string &error) {
+    const uint32_t scale = surface.scale;
+    GsGpuStream::Pass pass{};
+    pass.pipeline =
+        m_device.screenPipeline(GsScreenShader::Reinterpret, error, static_cast<uint8_t>(channels));
+    if (!pass.pipeline)
+        return false;
+    pass.target = surface.texture;
+    pass.viewport = {0, 0, int(surface.width * scale), int(surface.height * scale)};
+    pass.scissor = {int(region.x0 * scale), int(region.y0 * scale), int(region.width() * scale),
+                    int(region.height() * scale)};
+    pass.textures[0] = surface.native;
+    pass.uniforms = {3u, scale};  // MODE_SPREAD
+    pass.uniformBytes = 32u;
+    m_stream.pass(pass);
+    return true;
+}
+
+// Local memory's pixels, to the same place in a texture with one for each.
+bool GsTargetCache::uploadPixels(const GsSurface &surface, const GsRegion &region, SDL_GPUTexture *texture,
+                                 std::string &error) {
+    const GsGpuStream::Staging staging =
+        m_stream.upload(texture, region.x0, region.y0, region.width(), region.height(), false, error);
+    if (!staging.data)
+        return false;
+
+    const GsBlockLayout &layout = gsBlockLayout(surface.psm);
+    const bool wide = surface.psm == GS_PSM_CT32;
+    const uint32_t firstBlock = region.x0 / layout.width, lastBlock = (region.x1 - 1u) / layout.width;
+    const uint32_t stride = (lastBlock - firstBlock + 1u) * layout.width;
+    // A row of blocks goes through here first: staging memory wants whole
+    // rows in order.
+    m_rowScratch.resize(size_t(stride) * layout.height);
+    for (uint32_t blockY = region.y0 / layout.height; blockY * layout.height < region.y1; ++blockY) {
+        const uint32_t cellRow = blockY / layout.rows;
+        for (uint32_t blockX = firstBlock; blockX <= lastBlock; ++blockX) {
+            const uint32_t page = surface.pageAt(cellRow, blockX / layout.columns);
+            const uint32_t place = layout.place[(blockY % layout.rows) * layout.columns + blockX % layout.columns];
+            const uint8_t *block = m_vram.data() + page * kGsPageBytes + place * kGsBlockBytes;
+            uint32_t *out = m_rowScratch.data() + (blockX - firstBlock) * layout.width;
+            if (wide) {
+                gsReadBlock32(block, out, stride);
+                continue;
+            }
+            uint16_t packed[128];
+            gsReadBlock16(block, packed, 16u);
+            for (uint32_t y = 0u; y < 8u; ++y)
+                for (uint32_t x = 0u; x < 16u; ++x)
+                    out[y * stride + x] = unpackColor16(packed[y * 16u + x]);
+        }
+        const uint32_t top = std::max(region.y0, blockY * layout.height);
+        const uint32_t bottom = std::min(region.y1, (blockY + 1u) * layout.height);
+        for (uint32_t y = top; y < bottom; ++y)
+            std::memcpy(staging.data + size_t(y - region.y0) * staging.rowBytes,
+                        m_rowScratch.data() + size_t(y % layout.height) * stride +
+                            (region.x0 - firstBlock * layout.width),
+                        size_t(region.width()) * 4u);
+    }
+
+    ++m_stats.colorRefreshes;
+    m_stats.refreshedPixels += uint64_t(region.width()) * region.height();
+    traceSurface("refresh", surface, region);
+    return true;
+}
+
+uint32_t *GsTargetCache::maskWords(uint32_t page, uint32_t block) {
+    if (m_maskWords.empty())
+        m_maskWords.resize(kGsVramBytes / 4u);
+    return m_maskWords.data() + (page * kGsBlocksPerPage + block) * (kGsBlockBytes / 4u);
+}
+
+void GsTargetCache::maskPixels(uint32_t base, uint32_t bufferWidth, uint32_t psm, const GsRegion &region) {
+    const GsBlockLayout &layout = gsBlockLayout(psm);
+    const uint32_t pagesPerRow = layout.pagesPerRow(bufferWidth);
+    const uint32_t bits = pixelBits(psm);
+    for (uint32_t blockY = region.y0 / layout.height; blockY * layout.height < region.y1; ++blockY) {
+        for (uint32_t blockX = region.x0 / layout.width; blockX * layout.width < region.x1; ++blockX) {
+            const uint32_t cell = (blockY / layout.rows) * pagesPerRow + blockX / layout.columns;
+            const uint32_t place = layout.place[(blockY % layout.rows) * layout.columns + blockX % layout.columns];
+            const uint32_t block = (base + cell * kGsBlocksPerPage + place) % kGsBlockCount;
+            const uint32_t bit = 1u << (block & 31u);
+            GsPage &page = m_pages[block >> 5u];
+            if (page.memory || (page.whole & bit) != 0u)
+                continue;
+            uint32_t *words = maskWords(block >> 5u, block & 31u);
+            if ((page.partial & bit) == 0u)
+                std::fill_n(words, kGsBlockBytes / 4u, 0u);
+            page.partial |= bit;
+            const GsRegion all{blockX * layout.width, blockY * layout.height, (blockX + 1u) * layout.width,
+                               (blockY + 1u) * layout.height};
+            const GsRegion pixels = region.intersection(all);
+            if (pixels.contains(all) && !gsFillsBlocks(psm)) {
+                // Some bits of every word, and the same ones in each.
+                const uint32_t written = bits << gsPixelPlace(psm, 0u, 0u).shift;
+                for (uint32_t index = 0u; index < kGsBlockBytes / 4u; ++index)
+                    words[index] |= written;
+            } else {
+                for (uint32_t y = pixels.y0; y < pixels.y1; ++y)
+                    for (uint32_t x = pixels.x0; x < pixels.x1; ++x) {
+                        const GsPixelPlace place = gsPixelPlace(psm, x % layout.width, y % layout.height);
+                        words[place.word] |= bits << place.shift;
+                    }
+            }
+            if (std::all_of(words, words + kGsBlockBytes / 4u, [](uint32_t word) { return word == ~0u; })) {
+                page.whole |= bit;
+                page.partial &= ~bit;
+                settle(page);
+            }
+        }
     }
 }
 
-bool GsTargetCache::ownsAny(const GsPageSet &pages) const {
-    for (const auto &candidate : m_surfaces) {
-        if (candidate->depth || candidate->gpuDirty.empty())
+void GsTargetCache::settle(GsPage &page) {
+    if (!page.memory && page.whole == ~0u) {
+        page.memory = true;
+        page.whole = page.partial = 0u;
+    }
+    if (page.memory && page.pending == ~0u) {
+        page.holders = 0u;
+        page.pending = 0u;
+    }
+}
+
+void GsTargetCache::hostWrite(uint32_t base, uint32_t bufferWidth, uint32_t psm, const GsRegion &region) {
+    // Local memory ignores writes in a format the GS does not have.
+    if (region.empty() || !gsBlockLayout(psm).valid())
+        return;
+    ++m_clock;
+    const bool fills = gsFillsBlocks(psm);
+    bool cut = false;
+    GsPageSet discards;
+    gsForEachPage(base, bufferWidth, psm, region.x0, region.y0, region.width(), region.height(),
+                  [&](uint32_t index, uint32_t touched, uint32_t covered) {
+        GsPage &page = m_pages[index];
+        page.changed = m_clock;
+        for (uint32_t blocks = touched; blocks != 0u; blocks &= blocks - 1u)
+            m_blockChanged[index * kGsBlocksPerPage + static_cast<uint32_t>(std::countr_zero(blocks))] = m_clock;
+        if (m_depthPages.test(index))
+            discards.set(index);
+        if (page.holders == 0u)
+            return;
+        clearReady(index);
+        page.pending |= touched;
+        if (!page.memory) {
+            if (fills) {
+                page.whole |= covered;
+                page.partial &= ~covered;
+            }
+            cut = cut || (touched & ~page.whole) != 0u;
+        }
+        settle(page);
+    });
+    if (cut)
+        maskPixels(base, bufferWidth, psm, region);
+    if (discards.none())
+        return;
+    // Depth is never read back, so the next draw into it starts clean.
+    for (auto &surface : m_surfaces) {
+        if (!surface->depth || surface->undefined)
             continue;
-        if ((candidate->ownedPages & pages).any())
-            return true;
+        for (uint32_t index = 0u; index < kGsPageCount && !surface->undefined; ++index) {
+            uint32_t row = 0u, column = 0u;
+            surface->undefined = discards.test(index) && surface->cellOf(index, row, column);
+        }
+        if (surface->undefined) {
+            ++m_stats.depthDiscards;
+            traceSurface("discard", *surface);
+        }
+    }
+}
+
+void GsTargetCache::addStalePages(uint32_t base, uint32_t bufferWidth, uint32_t psm, const GsRegion &region,
+                                  GsPageSet &pages) const {
+    gsForEachPage(base, bufferWidth, psm, region.x0, region.y0, region.width(), region.height(),
+                  [&](uint32_t index, uint32_t touched, uint32_t) {
+        if (!memoryHas(index, touched))
+            pages.set(index);
+    });
+}
+
+bool GsTargetCache::memoryHasPixel(uint32_t base, uint32_t bufferWidth, uint32_t psm, uint32_t x,
+                                   uint32_t y) const {
+    bool has = false;
+    gsForEachPage(base, bufferWidth, psm, x, y, 1u, 1u, [&](uint32_t index, uint32_t block, uint32_t) {
+        has = memoryHas(index, block);
+        if (has || (m_pages[index].partial & block) == 0u)
+            return;
+        const GsBlockLayout &layout = gsBlockLayout(psm);
+        const GsPixelPlace place = gsPixelPlace(psm, x % layout.width, y % layout.height);
+        const uint32_t bits = pixelBits(psm) << place.shift;
+        const size_t first = (index * kGsBlocksPerPage + static_cast<uint32_t>(std::countr_zero(block))) *
+                             size_t(kGsBlockBytes / 4u);
+        has = (m_maskWords[first + place.word] & bits) == bits;
+    });
+    return has;
+}
+
+// Whether the CPU wrote only part of a channel anywhere, as a surface has
+// them. The rest of it takes a readback to get.
+bool GsTargetCache::cutsChannels(const GsSurface &surface, uint32_t index) {
+    const GsPage &page = m_pages[index];
+    if (page.memory)
+        return false;
+    const auto cut = [&](uint32_t bits) { return bits != 0u && channelsOf(bits, surface.psm) == 0u; };
+    uint32_t last = 0u;
+    for (uint32_t blocks = page.pending & ~page.whole; blocks != 0u; blocks &= blocks - 1u) {
+        const uint32_t *words = maskWords(index, static_cast<uint32_t>(std::countr_zero(blocks)));
+        for (uint32_t word = 0u; word < kGsBlockBytes / 4u; ++word) {
+            if (words[word] == last)
+                continue;
+            last = words[word];
+            if (surface.psm == GS_PSM_CT32 ? cut(last) : cut(last & 0xffffu) || cut(last >> 16u))
+                return true;
+        }
     }
     return false;
 }
 
-bool GsTargetCache::resolve(const GsPageSet &pages, std::string &error) {
-    std::vector<GsSurface *> surfaces;
-    for (auto &candidate : m_surfaces) {
-        GsSurface &surface = *candidate;
-        if (surface.depth || surface.gpuDirty.empty())
+// Gives a surface what the CPU wrote into these cells since, which makes it
+// their only holder. The GPU keeps the channels the CPU left alone.
+bool GsTargetCache::flushPending(GsSurface &surface, const GsCells &cells, std::string &error) {
+    const GsBlockLayout &layout = gsBlockLayout(surface.psm);
+    const uint32_t bits = pixelBits(surface.psm);
+    for (std::vector<GsRegion> &regions : m_written)
+        regions.clear();
+    cells.forEach([&](uint32_t row, uint32_t column) {
+        const uint32_t index = surface.pageAt(row, column);
+        const GsRegion cell = surface.cellRegion(row, column);
+        GsPage &page = m_pages[index];
+        for (uint32_t blockY = 0u; blockY < layout.rows; ++blockY) {
+            for (uint32_t blockX = 0u; blockX < layout.columns; ++blockX) {
+                const uint32_t place = layout.place[blockY * layout.columns + blockX];
+                const uint32_t bit = 1u << place;
+                if ((page.pending & bit) == 0u)
+                    continue;
+                const uint32_t left = cell.x0 + blockX * layout.width, top = cell.y0 + blockY * layout.height;
+                const GsRegion block{left, top, left + layout.width, top + layout.height};
+                if (page.memory || (page.whole & bit) != 0u) {
+                    addRegion(m_written[kAllChannels], block);
+                    continue;
+                }
+                const uint32_t *words = maskWords(index, place);
+                if (surface.psm == GS_PSM_CT32 && std::all_of(words + 1, words + kGsBlockBytes / 4u,
+                                                              [&](uint32_t word) { return word == words[0]; })) {
+                    addRegion(m_written[channelsOf(words[0], surface.psm)], block);
+                    continue;
+                }
+                const auto written = [&](uint32_t x, uint32_t y) {
+                    const GsPixelPlace at = gsPixelPlace(surface.psm, x, y);
+                    return (words[at.word] >> at.shift) & bits;
+                };
+                for (uint32_t y = 0u; y < layout.height; ++y) {
+                    for (uint32_t x = 0u, end = 0u; x < layout.width; x = end) {
+                        const uint32_t first = written(x, y);
+                        for (end = x + 1u; end < layout.width && written(end, y) == first;)
+                            ++end;
+                        if (first != 0u)
+                            addRegion(m_written[channelsOf(first, surface.psm)],
+                                      {left + x, top + y, left + end, top + y + 1u});
+                    }
+                }
+            }
+        }
+        clearReady(index);
+        page.pending = 0u;
+        page.holders = slotBit(surface);
+    });
+
+    for (const GsRegion &region : m_written[kAllChannels])
+        if (!uploadRegion(surface, region, error))
+            return false;
+    for (uint32_t channels = 1u; channels < kAllChannels; ++channels) {
+        GsRegion bounds;
+        for (const GsRegion &region : m_written[channels])
+            bounds.merge(region);
+        if (bounds.empty())
             continue;
-        if ((surface.ownedPages & pages).none())
-            continue;
-        // Only the part the caller is about to read, intersected with the part
-        // the GPU actually owns.
-        const GsRegion wanted = regionForPages(surface, pages);
-        if (!wanted.intersects(surface.gpuDirty))
-            continue;
-        surfaces.push_back(&surface);
+        if (!createNative(surface, error) || !uploadPixels(surface, bounds, surface.native, error))
+            return false;
+        for (const GsRegion &region : m_written[channels])
+            if (!spreadPixels(surface, region, channels, error))
+                return false;
     }
-    return resolveSurfaces(surfaces, error);
+    return true;
+}
+
+void GsTargetCache::writeBack(const GsSurface &surface, uint32_t row, uint32_t column, const GsRegion &region,
+                              const uint8_t *pixels, uint32_t rowBytes) {
+    const uint32_t index = surface.pageAt(row, column);
+    const GsPage &page = m_pages[index];
+    const GsRegion cell = surface.cellRegion(row, column);
+    const GsBlockLayout &layout = gsBlockLayout(surface.psm);
+    const bool wide = surface.psm == GS_PSM_CT32;
+    uint8_t *memory = m_vram.data() + index * kGsPageBytes;
+    for (uint32_t blockY = (region.y0 - cell.y0) / layout.height; cell.y0 + blockY * layout.height < region.y1;
+         ++blockY) {
+        for (uint32_t blockX = (region.x0 - cell.x0) / layout.width; cell.x0 + blockX * layout.width < region.x1;
+             ++blockX) {
+            const uint32_t place = layout.place[blockY * layout.columns + blockX];
+            const uint32_t bit = 1u << place;
+            // The CPU has replaced all of it since.
+            if ((page.whole & bit) != 0u)
+                continue;
+            const uint32_t left = cell.x0 + blockX * layout.width, top = cell.y0 + blockY * layout.height;
+            const GsRegion block{left, top, left + layout.width, top + layout.height};
+            const GsRegion part = block.intersection(region);
+            const uint8_t *in = pixels + size_t(part.y0 - region.y0) * rowBytes + (part.x0 - region.x0) * 4u;
+            uint8_t *out = memory + place * kGsBlockBytes;
+            if ((page.partial & bit) == 0u && part.contains(block)) {
+                if (wide) {
+                    gsWriteBlock(GS_PSM_CT32, out, in, rowBytes);
+                    continue;
+                }
+                uint16_t packed[128];
+                for (uint32_t y = 0u; y < 8u; ++y)
+                    for (uint32_t x = 0u; x < 16u; ++x)
+                        packed[y * 16u + x] = packColor16(in + size_t(y) * rowBytes + x * 4u);
+                gsWriteBlock(GS_PSM_CT16, out, reinterpret_cast<const uint8_t *>(packed), sizeof(packed) / 8u);
+                continue;
+            }
+            const uint32_t *written = (page.partial & bit) != 0u ? maskWords(index, place) : nullptr;
+            for (uint32_t y = part.y0; y < part.y1; ++y) {
+                const uint8_t *pixel = pixels + size_t(y - region.y0) * rowBytes + (part.x0 - region.x0) * 4u;
+                for (uint32_t x = part.x0; x < part.x1; ++x, pixel += 4u) {
+                    const GsPixelPlace at = gsPixelPlace(surface.psm, x - left, y - top);
+                    uint32_t mask = wide ? ~0u : 0xffffu << at.shift;
+                    if (written)
+                        mask &= ~written[at.word];
+                    const uint32_t value = wide ? load32(pixel) : uint32_t(packColor16(pixel)) << at.shift;
+                    const uint32_t word = (load32(out + at.word * 4u) & ~mask) | (value & mask);
+                    std::memcpy(out + at.word * 4u, &word, sizeof(word));
+                }
+            }
+        }
+    }
+}
+
+bool GsTargetCache::resolve(const GsPageSet &pages, std::string &error) {
+    struct Read {
+        GsSurface *surface;
+        GsCells cells;
+    };
+    struct Rows {
+        GsSurface *surface;
+        GsRegion region;
+        GsGpuStream::Download download;
+    };
+    std::vector<Read> reads;
+    GsPageSet stale;
+    for (uint32_t index = 0u; index < kGsPageCount; ++index) {
+        const GsPage &page = m_pages[index];
+        if (!pages.test(index) || page.memory)
+            continue;
+        stale.set(index);
+        GsSurface *surface = holderOf(page, GS_PSM_CT32);
+        uint32_t row = 0u, column = 0u;
+        if (!surface || !surface->cellOf(index, row, column))
+            continue;
+        auto read = std::find_if(reads.begin(), reads.end(), [&](const Read &r) { return r.surface == surface; });
+        if (read == reads.end())
+            read = reads.insert(reads.end(), Read{surface, {}});
+        read->cells.add(row, 1u << column);
+    }
+    if (stale.none())
+        return true;
+
+    std::vector<Rows> rows;
+    for (const Read &read : reads) {
+        GsSurface &surface = *read.surface;
+        // Outside `dirty` nothing was drawn, and local memory still has it.
+        m_regions.clear();
+        read.cells.forEachRun([&](uint32_t row, uint32_t column, uint32_t rowCount, uint32_t columnCount) {
+            const GsRegion region = surface.cellRegion(row, column, rowCount, columnCount).intersection(surface.dirty);
+            if (!region.empty())
+                m_regions.push_back(region);
+        });
+        if (m_regions.empty())
+            continue;
+        ++m_stats.colorResolves;
+        SDL_GPUTexture *texture = surface.texture;
+        if (surface.scale > 1u) {
+            SDL_GPUGraphicsPipeline *pipeline = m_device.screenPipeline(GsScreenShader::Reinterpret, error);
+            if (!pipeline || !createNative(surface, error))
+                return false;
+            for (const GsRegion &region : m_regions) {
+                GsGpuStream::Pass pass{};
+                pass.pipeline = pipeline;
+                pass.target = surface.native;
+                pass.viewport = {0, 0, int(surface.width), int(surface.height)};
+                pass.scissor = {int(region.x0), int(region.y0), int(region.width()), int(region.height())};
+                pass.textures[0] = surface.texture;
+                pass.uniforms = {2u, surface.scale};
+                pass.uniformBytes = 32u;
+                m_stream.pass(pass);
+            }
+            texture = surface.native;
+        }
+        for (const GsRegion &region : m_regions) {
+            rows.push_back({&surface, region,
+                            m_stream.download(texture, region.x0, region.y0, region.width(), region.height())});
+            m_stats.resolvedPixels += uint64_t(region.width()) * region.height();
+            traceSurface("resolve", surface, region);
+        }
+    }
+    if (!rows.empty()) {
+        if (!m_stream.finish(error))
+            return false;
+        for (const Rows &read : rows) {
+            const GsSurface &surface = *read.surface;
+            const uint8_t *pixels = m_stream.downloaded(read.download);
+            GsCells cells;
+            surface.addCells(read.region, cells);
+            cells.forEach([&](uint32_t row, uint32_t column) {
+                const GsRegion part = surface.cellRegion(row, column).intersection(read.region);
+                writeBack(surface, row, column, part,
+                          pixels + size_t(part.y0 - read.region.y0) * read.download.rowBytes +
+                              size_t(part.x0 - read.region.x0) * 4u,
+                          read.download.rowBytes);
+            });
+        }
+    }
+    for (uint32_t index = 0u; index < kGsPageCount; ++index) {
+        if (!stale.test(index))
+            continue;
+        clearReady(index);
+        m_pages[index].memory = true;
+        m_pages[index].whole = m_pages[index].partial = 0u;
+    }
+    // With nothing left that local memory lacks, `dirty` can start over.
+    for (const Read &read : reads) {
+        GsSurface &surface = *read.surface;
+        GsCells cells;
+        surface.addCells(surface.dirty, cells);
+        bool clean = true;
+        cells.forEach([&](uint32_t row, uint32_t column) {
+            const GsPage &page = m_pages[surface.pageAt(row, column)];
+            clean = clean && (page.memory || (page.holders & slotBit(surface)) == 0u);
+        });
+        if (clean)
+            surface.dirty.clear();
+    }
+    return true;
 }
 
 bool GsTargetCache::resolveAll(std::string &error) {
-    std::vector<GsSurface *> surfaces;
-    for (auto &candidate : m_surfaces) {
-        GsSurface &surface = *candidate;
-        if (surface.depth || surface.gpuDirty.empty())
+    GsPageSet pages;
+    pages.set();
+    return resolve(pages, error);
+}
+
+bool GsTargetCache::download(GsSurface &surface, std::vector<uint8_t> &out, std::string &error) {
+    return m_stream.play(error) &&
+           m_device.downloadTexture(surface.texture, surface.width * surface.scale, surface.height * surface.scale,
+                                    out, error);
+}
+
+void GsTargetCache::endFrame() {
+    if (++m_frame % kIdleFrames != 0u)
+        return;
+    std::vector<GsSurface *> idle;
+    for (const auto &surface : m_surfaces) {
+        if (surface->depth || surface->lastUsed > m_idleMark)
             continue;
-        surfaces.push_back(&surface);
+        const uint64_t bit = slotBit(*surface);
+        // One that alone has a page stays: dropping it would cost a readback.
+        if (std::none_of(m_pages.begin(), m_pages.end(),
+                         [bit](const GsPage &page) { return !page.memory && page.holders == bit; }))
+            idle.push_back(surface.get());
     }
-    return resolveSurfaces(surfaces, error);
-}
-
-bool GsTargetCache::resolveForHostWrite(const GsPageSet &pages, std::string &error,
-                                        const GsPageSet &covered) {
-    std::vector<GsSurface *> surfaces;
-    for (auto &candidate : m_surfaces) {
-        auto &surface = *candidate;
-        if (surface.depth || surface.gpuDirty.empty() || (surface.pages & pages).none())
-            continue;
-        // Whole CT32 pages refresh page by page, never over a page the GPU
-        // still owns, so only the owned pages the write lands in part of
-        // need their contents in local memory: it replaces the rest of
-        // what it touches. At a scale above 1 a resolve is a full stall and
-        // a downsample, and DQ8 reuses target memory for texture uploads.
-        if (nativeCt32(surface, true) && surface.height % 32u == 0u) {
-            const GsPageSet partial = pages & ~covered & surface.ownedPages;
-            if (partial.none())
-                continue;
-            GsRegion region = regionForPages(surface, partial);
-            region.x0 = std::max(region.x0, surface.gpuDirty.x0);
-            region.y0 = std::max(region.y0, surface.gpuDirty.y0);
-            region.x1 = std::min(region.x1, surface.gpuDirty.x1);
-            region.y1 = std::min(region.y1, surface.gpuDirty.y1);
-            if (!region.empty() && !resolveRegion(surface, region, error))
-                return false;
-            // Local memory now holds them, and the write is about to change
-            // them there: hand them over, so the next write to the same pages
-            // does not stall on another readback.
-            surface.ownedPages &= ~partial;
-            surface.needsUpload.merge(regionForPages(surface, partial));
-            if (surface.ownedPages.none()) {
-                surface.gpuDirty.clear();
-                surface.ownedPages.reset();
-            }
-            continue;
-        }
-        // Include earlier CPU writes: two disjoint invalidations can merge
-        // across a GPU-owned middle even when neither alone touches it.
-        GsRegion upload = surface.needsUpload;
-        upload.merge(regionForPages(surface, pages));
-        if (upload.intersects(surface.gpuDirty))
-            surfaces.push_back(&surface);
-    }
-    return resolveSurfaces(surfaces, error);
-}
-
-bool GsTargetCache::resolveSurfaces(const std::vector<GsSurface *> &surfaces,
-                                    std::string &error) {
-    for (auto *surface : surfaces)
-        if (!applyCpuPatches(*surface, error)) return false;
-    uint64_t bytes = 0u;
-    bool canBatch = surfaces.size() > 1u;
-    for (const auto *surface : surfaces) {
-        canBatch = canBatch && surface->scale == 1u;
-        bytes += (uint64_t(surface->gpuDirty.width()) * surface->gpuDirty.height() * 4u + 255u) & ~uint64_t(255u);
-    }
-    if (!canBatch || bytes > 16u * 1024u * 1024u) {
-        for (auto *surface : surfaces)
-            if (!resolveSurface(*surface, error)) return false;
-        return true;
-    }
-    if (traceEnabled())
-        std::fprintf(stderr, "[target] resolve-batch surfaces=%zu bytes=%llu\n",
-                     surfaces.size(), static_cast<unsigned long long>(bytes));
-
-    SDL_GPUDevice *device = m_device.handle();
-    SDL_GPUTransferBufferCreateInfo info{};
-    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    info.size = static_cast<uint32_t>(bytes);
-    SDL_GPUTransferBuffer *download = SDL_CreateGPUTransferBuffer(device, &info);
-    if (!download) {
-        error = std::string("SDL_CreateGPUTransferBuffer(resolve batch): ") + SDL_GetError();
-        return false;
-    }
-    auto release = [&]() { SDL_ReleaseGPUTransferBuffer(device, download); };
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device);
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(resolve batch): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(resolve batch): ") + SDL_GetError();
-        SDL_CancelGPUCommandBuffer(commands);
-        release();
-        return false;
-    }
-    uint32_t offset = 0u;
-    for (auto *surface : surfaces) {
-        const auto region = surface->gpuDirty;
-        SDL_GPUTextureRegion source{};
-        source.texture = surface->texture;
-        source.x = region.x0;
-        source.y = region.y0;
-        source.w = region.width();
-        source.h = region.height();
-        source.d = 1u;
-        SDL_GPUTextureTransferInfo destination{};
-        destination.transfer_buffer = download;
-        destination.offset = offset;
-        destination.pixels_per_row = source.w;
-        destination.rows_per_layer = source.h;
-        SDL_DownloadFromGPUTexture(copy, &source, &destination);
-        offset += (source.w * source.h * 4u + 255u) & ~255u;
-    }
-    SDL_EndGPUCopyPass(copy);
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    if (!fence) {
-        error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(resolve batch): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    SDL_GPUFence *fences[] = {fence};
-    const bool waited = SDL_WaitForGPUFences(device, true, fences, 1u);
-    SDL_ReleaseGPUFence(device, fence);
-    if (!waited) {
-        error = std::string("SDL_WaitForGPUFences(resolve batch): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    const auto *mapped = static_cast<const uint8_t *>(SDL_MapGPUTransferBuffer(device, download, false));
-    if (!mapped) {
-        error = std::string("SDL_MapGPUTransferBuffer(resolve batch): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    // The textures are independent; preserve the original VRAM writeback order.
-    offset = 0u;
-    for (auto *surface : surfaces) {
-        const auto region = surface->gpuDirty;
-        writeResolved(*surface, region, mapped + offset);
-        offset += (region.width() * region.height() * 4u + 255u) & ~255u;
-    }
-    SDL_UnmapGPUTransferBuffer(device, download);
-    release();
-    return true;
-}
-
-bool GsTargetCache::resolveSurface(GsSurface &surface, std::string &error) {
-    if (surface.gpuDirty.empty())
-        return true;
-    return resolveRegion(surface, surface.gpuDirty, error);
-}
-
-bool GsTargetCache::resolveRegion(GsSurface &surface, GsRegion region,
-                                  std::string &error) {
-    if (region.empty())
-        return true;
-    if (!applyCpuPatches(surface, error))
-        return false;
-    if (!downloadScaled(surface, region, m_staging, error))
-        return false;
-    writeResolved(surface, region, m_staging.data());
-    return true;
-}
-
-void GsTargetCache::writeResolved(GsSurface &surface, GsRegion region,
-                                  const uint8_t *pixels) {
-    if (traceEnabled()) {
-        uint64_t nonBlack = 0u;
-        const size_t bytes = size_t(region.width()) * region.height() * 4u;
-        for (size_t i = 0u; i < bytes; i += 4u) {
-            if (pixels[i] != 0u || pixels[i + 1u] != 0u || pixels[i + 2u] != 0u)
-                ++nonBlack;
-        }
-        traceSurface("resolve", surface, nonBlack);
-    }
-
-    const uint32_t regionWidth = region.width();
-    GsPageSet resolvedPages;
-    gsMarkPages(resolvedPages, surface.base, surface.bufferWidth, surface.psm,
-                region.width(), region.height(), region.x0, region.y0);
-    if (surface.psm == GS_PSM_CT32 && (resolvedPages & ~surface.ownedPages).none()) {
-        GSMem::WriteRunCT32(m_vram.data(), surface.base, surface.bufferWidth,
-                            region.x0, region.x1, region.x0, region.y0,
-                            pixels, regionWidth * region.height());
-    } else {
-        for (uint32_t y = region.y0; y < region.y1; ++y) {
-            const uint8_t *row =
-                pixels + static_cast<size_t>(y - region.y0) * regionWidth * 4u;
-            for (uint32_t x = region.x0; x < region.x1; ++x) {
-                if (surface.psm == GS_PSM_CT32) {
-                    const uint32_t page = (GSPSMCT32::addrPSMCT32(surface.base,
-                        surface.bufferWidth, x, y) >> 13u) % kGsPageCount;
-                    if (!surface.ownedPages.test(page)) continue;
-                }
-                m_vram.write(surface.psm, surface.base, surface.bufferWidth, x, y,
-                             packColorToPsm(surface.psm, row + (x - region.x0) * 4u));
-            }
-        }
-    }
-
-    if (region.contains(surface.gpuDirty)) {
-        surface.gpuDirty.clear();
-        surface.ownedPages.reset();
-    }
-    ++m_stats.colorResolves;
-    m_stats.resolvedPixels += static_cast<uint64_t>(regionWidth) * region.height();
-}
-
-bool GsTargetCache::refresh(GsSurface &surface, std::string &error) {
-    if (!applyCpuPatches(surface, error))
-        return false;
-    if (surface.needsUpload.empty())
-        return true;
-    const GsRegion region = surface.needsUpload;
-    if (surface.depth) {
-        surface.needsUpload.clear();
-        return true;
-    }
-
-    if (surface.psm == GS_PSM_CT32 &&
-        (surface.base & 31u) == 0u && surface.width == surface.bufferWidth * 64u &&
-        surface.ownedPages.any()) {
-        for (uint32_t row = 0u; row < (surface.height + 31u) / 32u; ++row) {
-            for (uint32_t column = 0u; column < surface.bufferWidth; ++column) {
-                const uint32_t page = ((surface.base >> 5u) + row * surface.bufferWidth + column) % kGsPageCount;
-                if (surface.ownedPages.test(page)) continue;
-                addCpuPatch(surface, {std::max(column * 64u, region.x0),
-                    std::max(row * 32u, region.y0),
-                    std::min((column + 1u) * 64u, region.x1),
-                    std::min((row + 1u) * 32u, region.y1)});
-            }
-        }
-        if (!applyCpuPatches(surface, error)) return false;
-        surface.needsUpload.clear();
-        surface.undefined = false;
-        return true;
-    }
-
-    const uint32_t regionWidth = region.width();
-    const uint32_t regionHeight = region.height();
-    m_staging.resize(static_cast<size_t>(regionWidth) * regionHeight * 4u);
-    for (uint32_t y = region.y0; y < region.y1; ++y) {
-        uint8_t *row =
-            m_staging.data() + static_cast<size_t>(y - region.y0) * regionWidth * 4u;
-        if (surface.psm == GS_PSM_CT32 || surface.psm == GS_PSM_CT24) {
-            GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth,
-                               region.x0, y, regionWidth, row);
-            if (surface.psm == GS_PSM_CT24) {
-                for (uint32_t x = 0; x < regionWidth; ++x)
-                    row[x * 4u + 3u] = 0u;
-            }
-            continue;
-        }
-        for (uint32_t x = region.x0; x < region.x1; ++x) {
-            const uint32_t value =
-                m_vram.read(surface.psm, surface.base, surface.bufferWidth, x, y);
-            unpackPsmToColor(surface.psm, value, row + (x - region.x0) * 4u);
-        }
-    }
-
-    if (traceEnabled())
-        traceSurface("refresh", surface, static_cast<uint64_t>(regionWidth) * regionHeight);
-
-    if (!uploadNative(surface, region, m_staging, error))
-        return false;
-    surface.needsUpload.clear();
-    surface.undefined = false;
-    ++m_stats.colorRefreshes;
-    m_stats.refreshedPixels += static_cast<uint64_t>(regionWidth) * regionHeight;
-    return true;
-}
-
-bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error) {
-    std::vector<GsSurface *> surfaces;
-    for (auto &candidate : m_surfaces) {
-        GsSurface &other = *candidate;
-        if (&other == &surface || other.depth || other.gpuDirty.empty() ||
-            (other.ownedPages & surface.pages).none())
-            continue;
-        surfaces.push_back(&other);
-    }
-    if (surfaces.size() == 1u && surface.gpuDirty.empty()) {
-        GsSurface &source = *surfaces.front();
-        const bool to16 = source.psm == GS_PSM_CT32 && surface.psm == GS_PSM_CT16;
-        const bool to32 = source.psm == GS_PSM_CT16 && surface.psm == GS_PSM_CT32;
-        const uint32_t height32 = to16 ? source.height : surface.height;
-        const uint32_t height16 = to16 ? surface.height : source.height;
-        if ((to16 || to32) && source.scale == surface.scale &&
-            source.base == surface.base && (source.base & 31u) == 0u &&
-            source.bufferWidth == surface.bufferWidth && source.width == surface.width &&
-            source.width == source.bufferWidth * 64u && height32 % 32u == 0u &&
-            height16 == height32 * 2u && source.pages == surface.pages &&
-            source.pages.count() == source.bufferWidth * (height32 / 32u) &&
-            source.needsUpload.empty() && !source.undefined) {
-            // The complete texture is authoritative: GPU-owned pixels plus
-            // unchanged pixels imported from VRAM. Reinterpret those same GS
-            // bytes and move ownership, so later resolves cannot write an old
-            // view over the new format's draws. Mixed owners retain readback.
-            if (!applyCpuPatches(source, error) ||
-                !m_device.reinterpretColor(source.texture, surface.texture,
-                                           surface.width, surface.height, to16, surface.scale, error))
-                return false;
-            source.gpuDirty.clear();
-            source.ownedPages.reset();
-            surface.needsUpload.clear();
-            markDrawn(surface, surface.wholeRegion());
-            traceSurface("reinterpret", surface, source.psm);
-            return true;
-        }
-    }
-    // Whole CT32 pages at the surface's own scale: GPU page copies between
-    // them keep an upscaled target's detail, where a resolve would bring it
-    // down to native and stall for the readback.
-    auto nativePages = [&surface](const GsSurface &s) {
-        return s.psm == GS_PSM_CT32 && s.scale == surface.scale && (s.base & 31u) == 0u &&
-               s.width == s.bufferWidth * 64u && s.height % 32u == 0u &&
-               s.pages.count() == s.bufferWidth * (s.height / 32u);
-    };
-    if (!surfaces.empty() && nativePages(surface) &&
-        std::all_of(surfaces.begin(), surfaces.end(), [&](const GsSurface *s) {
-            return nativePages(*s) && !s->undefined;
-        })) {
-        return importColorPages(surface, surfaces, error);
-    }
-    if (!resolveSurfaces(surfaces, error))
-        return false;
-    for (auto *other : surfaces) {
-        surface.needsUpload.merge(regionForPages(surface, other->pages));
-    }
-    return true;
-}
-
-bool GsTargetCache::importColorPages(GsSurface &surface,
-                                    const std::vector<GsSurface *> &sources,
-                                    std::string &error) {
-    if (!applyCpuPatches(surface, error)) return false;
-    GsPageSet gpuPages = surface.ownedPages;
-    for (auto *source : sources) {
-        if (!applyCpuPatches(*source, error)) return false;
-        gpuPages |= source->ownedPages;
-    }
-    // Import CPU pages around the GPU-owned pages, then fill those holes with
-    // GPU copies. A bounding upload would silently overwrite resident data.
-    for (uint32_t row = 0u; row < surface.height / 32u; ++row) {
-        for (uint32_t column = 0u; column < surface.bufferWidth; ++column) {
-            const uint32_t page = ((surface.base >> 5u) + row * surface.bufferWidth + column) % kGsPageCount;
-            if (gpuPages.test(page)) continue;
-            GsRegion region{column * 64u, row * 32u, (column + 1u) * 64u, (row + 1u) * 32u};
-            region.x0 = std::max(region.x0, surface.needsUpload.x0);
-            region.y0 = std::max(region.y0, surface.needsUpload.y0);
-            region.x1 = std::min(region.x1, surface.needsUpload.x1);
-            region.y1 = std::min(region.y1, surface.needsUpload.y1);
-            addCpuPatch(surface, region);
-        }
-    }
-    if (!applyCpuPatches(surface, error)) return false;
-    auto fail = [&](const char *operation) {
-        error = std::string(operation) + "(target page import): " + SDL_GetError();
-        return false;
-    };
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(m_device.handle());
-    if (!commands) return fail("SDL_AcquireGPUCommandBuffer");
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        SDL_CancelGPUCommandBuffer(commands);
-        return fail("SDL_BeginGPUCopyPass");
-    }
-    for (auto *source : sources) {
-        const GsPageSet shared = source->ownedPages & surface.pages;
-        for (uint32_t page = 0u; page < kGsPageCount; ++page) {
-            if (!shared.test(page)) continue;
-            const uint32_t srcPage = (page + kGsPageCount - (source->base >> 5u)) % kGsPageCount;
-            const uint32_t dstPage = (page + kGsPageCount - (surface.base >> 5u)) % kGsPageCount;
-            const uint32_t scale = std::max(surface.scale, 1u);
-            SDL_GPUTextureLocation from{};
-            from.texture = source->texture;
-            from.x = (srcPage % source->bufferWidth) * 64u * scale;
-            from.y = (srcPage / source->bufferWidth) * 32u * scale;
-            SDL_GPUTextureLocation to{};
-            to.texture = surface.texture;
-            to.x = (dstPage % surface.bufferWidth) * 64u * scale;
-            to.y = (dstPage / surface.bufferWidth) * 32u * scale;
-            SDL_CopyGPUTextureToTexture(copy, &from, &to, 64u * scale, 32u * scale, 1u, false);
-        }
-    }
-    SDL_EndGPUCopyPass(copy);
-    if (!SDL_SubmitGPUCommandBuffer(commands)) return fail("SDL_SubmitGPUCommandBuffer");
-    for (auto *source : sources) {
-        const GsPageSet shared = source->ownedPages & surface.pages;
-        surface.ownedPages |= shared;
-        surface.gpuDirty.merge(regionForPages(surface, shared));
-        source->ownedPages &= ~shared;
-        if (source->ownedPages.none()) {
-            source->gpuDirty.clear();
-        } else {
-            const auto remaining = regionForPages(*source, source->ownedPages);
-            source->gpuDirty.x0 = std::max(source->gpuDirty.x0, remaining.x0);
-            source->gpuDirty.y0 = std::max(source->gpuDirty.y0, remaining.y0);
-            source->gpuDirty.x1 = std::min(source->gpuDirty.x1, remaining.x1);
-            source->gpuDirty.y1 = std::min(source->gpuDirty.y1, remaining.y1);
-        }
-        traceSurface("page-import", surface, shared.count());
-    }
-    surface.needsUpload.clear();
-    surface.undefined = false;
-    return true;
-}
-
-bool GsTargetCache::download(GsSurface &surface,
-                             std::vector<uint8_t> &out,
-                             std::string &error) {
-    if (!applyCpuPatches(surface, error))
-        return false;
-    return m_device.downloadTexture(surface.texture, surface.width * surface.scale,
-                                    surface.height * surface.scale, out, error);
-}
-
-// Reads one region of a surface back at GS resolution, as tightly packed RGBA8
-// rows of region.width() pixels.
-//
-// At scale 1 the region comes straight out of the surface. Above it, the region
-// is point-sampled down through a staging texture first, because local memory
-// has nowhere to put the extra samples.
-bool GsTargetCache::downloadScaled(GsSurface &surface,
-                                   const GsRegion &region,
-                                   std::vector<uint8_t> &out,
-                                   std::string &error) {
-    SDL_GPUDevice *device = m_device.handle();
-    if (!device || !surface.texture || region.empty()) {
-        error = "render target has no texture to resolve";
-        return false;
-    }
-
-    const uint32_t width = region.width();
-    const uint32_t height = region.height();
-    const size_t bytes = static_cast<size_t>(width) * height * 4u;
-    out.resize(bytes);
-
-    SDL_GPUTexture *native = surface.texture;
-    SDL_GPUTexture *staging = nullptr;
-    uint32_t sourceX = region.x0;
-    uint32_t sourceY = region.y0;
-
-    if (surface.scale != 1u) {
-        SDL_GPUTextureCreateInfo stagingInfo{};
-        stagingInfo.type = SDL_GPU_TEXTURETYPE_2D;
-        stagingInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        stagingInfo.width = width;
-        stagingInfo.height = height;
-        stagingInfo.layer_count_or_depth = 1u;
-        stagingInfo.num_levels = 1u;
-        stagingInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        stagingInfo.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        staging = SDL_CreateGPUTexture(device, &stagingInfo);
-        if (!staging) {
-            error = std::string("SDL_CreateGPUTexture(resolve staging): ") + SDL_GetError();
-            return false;
-        }
-        native = staging;
-        sourceX = 0u;
-        sourceY = 0u;
-    }
-
-    SDL_GPUTransferBufferCreateInfo transferInfo{};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    transferInfo.size = static_cast<uint32_t>(bytes);
-    SDL_GPUTransferBuffer *download = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-    if (!download) {
-        error = std::string("SDL_CreateGPUTransferBuffer(resolve): ") + SDL_GetError();
-        if (staging)
-            SDL_ReleaseGPUTexture(device, staging);
-        return false;
-    }
-
-    auto release = [&]() {
-        SDL_ReleaseGPUTransferBuffer(device, download);
-        if (staging)
-            SDL_ReleaseGPUTexture(device, staging);
-    };
-
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device);
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(resolve): ") + SDL_GetError();
-        release();
-        return false;
-    }
-
-    if (staging) {
-        SDL_GPUBlitInfo blit{};
-        blit.source.texture = surface.texture;
-        blit.source.x = region.x0 * surface.scale;
-        blit.source.y = region.y0 * surface.scale;
-        blit.source.w = width * surface.scale;
-        blit.source.h = height * surface.scale;
-        blit.destination.texture = staging;
-        blit.destination.w = width;
-        blit.destination.h = height;
-        blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-        blit.filter = SDL_GPU_FILTER_NEAREST;
-        SDL_BlitGPUTexture(commands, &blit);
-    }
-
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(resolve): ") + SDL_GetError();
-        SDL_CancelGPUCommandBuffer(commands);
-        release();
-        return false;
-    }
-    SDL_GPUTextureRegion source{};
-    source.texture = native;
-    source.x = sourceX;
-    source.y = sourceY;
-    source.w = width;
-    source.h = height;
-    source.d = 1u;
-    SDL_GPUTextureTransferInfo destination{};
-    destination.transfer_buffer = download;
-    destination.pixels_per_row = width;
-    destination.rows_per_layer = height;
-    SDL_DownloadFromGPUTexture(copy, &source, &destination);
-    SDL_EndGPUCopyPass(copy);
-
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    if (!fence) {
-        error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(resolve): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    SDL_GPUFence *fences[] = {fence};
-    const bool waited = SDL_WaitForGPUFences(device, true, fences, 1u);
-    SDL_ReleaseGPUFence(device, fence);
-    if (!waited) {
-        error = std::string("SDL_WaitForGPUFences(resolve): ") + SDL_GetError();
-        release();
-        return false;
-    }
-
-    void *mapped = SDL_MapGPUTransferBuffer(device, download, false);
-    if (!mapped) {
-        error = std::string("SDL_MapGPUTransferBuffer(resolve): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    std::memcpy(out.data(), mapped, bytes);
-    SDL_UnmapGPUTransferBuffer(device, download);
-    release();
-    return true;
-}
-
-// Writes one region of GS-resolution pixels into a surface, point-expanding it
-// when the surface is scaled.
-bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
-    if (surface.cpuPatches.empty()) return true;
-    // Patches are in GS pixels; an upscaled surface takes each as a
-    // scale x scale block, like an upload of the whole surface would.
-    const uint32_t scale = std::max(surface.scale, 1u);
-    const auto patchBytes = [scale](const GsRegion &region) {
-        return (region.width() * scale * region.height() * scale * 4u + 255u) & ~255u;
-    };
-    uint32_t bytes = 0u;
-    for (const auto &region : surface.cpuPatches)
-        bytes += patchBytes(region);
-    SDL_GPUDevice *device = m_device.handle();
-    if (!m_upload || m_uploadCapacity < bytes) {
-        if (m_upload) SDL_ReleaseGPUTransferBuffer(device, m_upload);
-        SDL_GPUTransferBufferCreateInfo info{};
-        info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        info.size = bytes;
-        m_upload = SDL_CreateGPUTransferBuffer(device, &info);
-        m_uploadCapacity = m_upload ? bytes : 0u;
-    }
-    auto fail = [&](const char *operation) {
-        error = std::string(operation) + "(target CPU patches): " + SDL_GetError();
-        return false;
-    };
-    if (!m_upload) return fail("SDL_CreateGPUTransferBuffer");
-    auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(device, m_upload, true));
-    if (!mapped) return fail("SDL_MapGPUTransferBuffer");
-    uint32_t offset = 0u;
-    std::vector<uint32_t> row, wide;
-    for (const auto &region : surface.cpuPatches) {
-        const uint32_t width = region.width();
-        for (uint32_t y = region.y0; y < region.y1; ++y) {
-            uint8_t *out = mapped + offset + size_t(y - region.y0) * scale * width * scale * 4u;
-            if (scale == 1u) {
-                GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth,
-                                   region.x0, y, width, out);
-                continue;
-            }
-            row.resize(width);
-            GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth,
-                               region.x0, y, width, reinterpret_cast<uint8_t *>(row.data()));
-            // Expanded aside and only written out: upload buffers are
-            // write-combined, so copying a row back out of one is very slow.
-            wide.resize(size_t(width) * scale);
-            for (uint32_t x = 0u; x < width; ++x)
-                for (uint32_t sx = 0u; sx < scale; ++sx)
-                    wide[size_t(x) * scale + sx] = row[x];
-            for (uint32_t sy = 0u; sy < scale; ++sy)
-                std::memcpy(out + size_t(sy) * width * scale * 4u, wide.data(), size_t(width) * scale * 4u);
-        }
-        offset += patchBytes(region);
-    }
-    SDL_UnmapGPUTransferBuffer(device, m_upload);
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device);
-    if (!commands) return fail("SDL_AcquireGPUCommandBuffer");
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        SDL_CancelGPUCommandBuffer(commands);
-        return fail("SDL_BeginGPUCopyPass");
-    }
-    offset = 0u;
-    uint64_t pixels = 0u;
-    for (const auto &region : surface.cpuPatches) {
-        SDL_GPUTextureTransferInfo source{};
-        source.transfer_buffer = m_upload;
-        source.offset = offset;
-        source.pixels_per_row = region.width() * scale;
-        source.rows_per_layer = region.height() * scale;
-        SDL_GPUTextureRegion destination{};
-        destination.texture = surface.texture;
-        destination.x = region.x0 * scale;
-        destination.y = region.y0 * scale;
-        destination.w = region.width() * scale;
-        destination.h = region.height() * scale;
-        destination.d = 1u;
-        SDL_UploadToGPUTexture(copy, &source, &destination, false);
-        pixels += uint64_t(region.width()) * region.height();
-        offset += patchBytes(region);
-    }
-    SDL_EndGPUCopyPass(copy);
-    if (!SDL_SubmitGPUCommandBuffer(commands)) return fail("SDL_SubmitGPUCommandBuffer");
-    traceSurface("cpu-patch", surface, pixels);
-    surface.cpuPatches.clear();
-    ++m_stats.colorRefreshes;
-    m_stats.refreshedPixels += pixels;
-    return true;
-}
-
-bool GsTargetCache::uploadNative(GsSurface &surface,
-                                 const GsRegion &region,
-                                 const std::vector<uint8_t> &pixels,
-                                 std::string &error) {
-    SDL_GPUDevice *device = m_device.handle();
-    if (!device || !surface.texture || region.empty())
-        return true;
-
-    const uint32_t width = region.width();
-    const uint32_t height = region.height();
-    const size_t bytes = static_cast<size_t>(width) * height * 4u;
-    if (pixels.size() < bytes) {
-        error = "render target upload has too few pixels";
-        return false;
-    }
-
-    SDL_GPUTexture *native = nullptr;
-    if (surface.scale != 1u) {
-        SDL_GPUTextureCreateInfo nativeInfo{};
-        nativeInfo.type = SDL_GPU_TEXTURETYPE_2D;
-        nativeInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-        nativeInfo.width = width;
-        nativeInfo.height = height;
-        nativeInfo.layer_count_or_depth = 1u;
-        nativeInfo.num_levels = 1u;
-        nativeInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        nativeInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-        native = SDL_CreateGPUTexture(device, &nativeInfo);
-        if (!native) {
-            error = std::string("SDL_CreateGPUTexture(refresh staging): ") + SDL_GetError();
-            return false;
-        }
-    }
-
-    auto release = [&]() {
-        if (native)
-            SDL_ReleaseGPUTexture(device, native);
-    };
-
-    if (!m_upload || m_uploadCapacity < bytes) {
-        if (m_upload)
-            SDL_ReleaseGPUTransferBuffer(device, m_upload);
-        SDL_GPUTransferBufferCreateInfo transferInfo{};
-        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        transferInfo.size = static_cast<uint32_t>(bytes);
-        m_upload = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-        m_uploadCapacity = m_upload ? transferInfo.size : 0u;
-        if (!m_upload) {
-            error = std::string("SDL_CreateGPUTransferBuffer(refresh): ") + SDL_GetError();
-            release();
-            return false;
-        }
-    }
-    // Submitted copies retain their storage while a later refresh maps a new cycle.
-    void *mapped = SDL_MapGPUTransferBuffer(device, m_upload, true);
-    if (!mapped) {
-        error = std::string("SDL_MapGPUTransferBuffer(refresh): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    std::memcpy(mapped, pixels.data(), bytes);
-    SDL_UnmapGPUTransferBuffer(device, m_upload);
-
-    SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device);
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(refresh): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(refresh): ") + SDL_GetError();
-        SDL_CancelGPUCommandBuffer(commands);
-        release();
-        return false;
-    }
-    SDL_GPUTextureTransferInfo source{};
-    source.transfer_buffer = m_upload;
-    source.pixels_per_row = width;
-    source.rows_per_layer = height;
-    SDL_GPUTextureRegion destination{};
-    destination.texture = native ? native : surface.texture;
-    destination.x = native ? 0u : region.x0;
-    destination.y = native ? 0u : region.y0;
-    destination.w = width;
-    destination.h = height;
-    destination.d = 1u;
-    SDL_UploadToGPUTexture(copy, &source, &destination, false);
-    SDL_EndGPUCopyPass(copy);
-
-    if (native) {
-        SDL_GPUBlitInfo blit{};
-        blit.source.texture = native;
-        blit.source.w = width;
-        blit.source.h = height;
-        blit.destination.texture = surface.texture;
-        blit.destination.x = region.x0 * surface.scale;
-        blit.destination.y = region.y0 * surface.scale;
-        blit.destination.w = width * surface.scale;
-        blit.destination.h = height * surface.scale;
-        // A partial refresh must preserve the other target pixels.
-        blit.load_op = SDL_GPU_LOADOP_LOAD;
-        blit.filter = SDL_GPU_FILTER_NEAREST;
-        SDL_BlitGPUTexture(commands, &blit);
-    }
-
-    const bool submitted = SDL_SubmitGPUCommandBuffer(commands);
-    release();
-    if (!submitted)
-        error = std::string("SDL_SubmitGPUCommandBuffer(refresh): ") + SDL_GetError();
-    return submitted;
+    std::string error;
+    for (GsSurface *surface : idle)
+        evict(*surface, error);
+    m_idleMark = m_uses;
 }
 
 } // namespace dq8::gfx
