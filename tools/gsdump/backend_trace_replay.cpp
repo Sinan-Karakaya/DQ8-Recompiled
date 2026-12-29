@@ -4,6 +4,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_threaded_backend.h"
+#include <algorithm>
 #include <chrono>
 #include <cfenv>
 #include <cstdlib>
@@ -24,6 +25,88 @@ template <class T> T decode(const std::vector<uint8_t> &data) {
     T value{};
     std::memcpy(&value, data.data(), sizeof(T));
     return value;
+}
+
+struct Record {
+    GsTraceOp op;
+    std::vector<uint8_t> data;
+};
+
+std::vector<Record> load(std::ifstream &file) {
+    std::vector<Record> trace;
+    while (file.peek() != std::char_traits<char>::eof()) {
+        Record record;
+        uint32_t size = 0;
+        read(file, &record.op, sizeof(record.op));
+        read(file, &size, sizeof(size));
+        if (size > 16u * 1024u * 1024u) throw std::runtime_error("Oversized record");
+        // A clear's colour follows its record.
+        record.data.resize(size + (record.op == GsTraceOp::Clear ? sizeof(uint32_t) : 0u));
+        read(file, record.data.data(), record.data.size());
+        trace.push_back(std::move(record));
+    }
+    return trace;
+}
+
+// The primitives of a trace in runs, like the frontend hands them over.
+struct Runs {
+    struct Run {
+        GSDrawState state;
+        std::vector<GSVertex> vertices;
+        uint32_t primitives = 0u, verticesPerPrimitive = 0u;
+    };
+    std::vector<Run> runs;
+
+    explicit Runs(const std::vector<Record> &trace) {
+        bool extends = false;
+        for (const auto &record : trace) {
+            if (record.op != GsTraceOp::Submit) {
+                extends = false;
+                continue;
+            }
+            const auto primitive = decode<GSPrimitiveBatch>(record.data);
+            if (!extends || !(runs.back().state == primitive.state) ||
+                runs.back().verticesPerPrimitive != primitive.vertexCount)
+                runs.push_back({primitive.state, {}, 0u, primitive.vertexCount});
+            Run &run = runs.back();
+            run.vertices.insert(run.vertices.end(), primitive.vertices.begin(),
+                                primitive.vertices.begin() + primitive.vertexCount);
+            ++run.primitives;
+            extends = true;
+        }
+    }
+};
+
+// Replays the whole trace again at full speed. Returns the wall time of each
+// presented frame.
+std::vector<double> replayTimed(GSRasterBackend &backend, const std::vector<Record> &trace, const Runs &primitives) {
+    std::vector<double> frames;
+    auto run = primitives.runs.begin();
+    auto start = std::chrono::steady_clock::now();
+    for (size_t i = 0u; i < trace.size(); ++i) {
+        const auto &data = trace[i].data;
+        switch (trace[i].op) {
+        case GsTraceOp::Submit:
+            backend.SubmitRun({&run->state, run->vertices.data(), run->primitives, run->verticesPerPrimitive});
+            i += run->primitives - 1u;
+            ++run;
+            break;
+        case GsTraceOp::Transfer: backend.BeginTransfer(decode<GSTransferCommand>(data)); break;
+        case GsTraceOp::Upload: backend.UploadImage(data.data(), static_cast<uint32_t>(data.size())); break;
+        case GsTraceOp::Flush: backend.Flush(); break;
+        case GsTraceOp::Sync: backend.Sync(decode<GSSyncReason>(data)); break;
+        case GsTraceOp::Present: {
+            backend.Present(decode<GSPresentationRequest>(data));
+            const auto now = std::chrono::steady_clock::now();
+            frames.push_back(std::chrono::duration<double>(now - start).count());
+            start = now;
+            break;
+        }
+        case GsTraceOp::TextureFlush: break;
+        default: throw std::runtime_error("This trace has records a timed pass does not replay");
+        }
+    }
+    return frames;
 }
 } // namespace
 
@@ -53,6 +136,8 @@ int main(int argc, char **argv) try {
         auto hardware = createSdlGpuBackend(error);
         if (!hardware) throw std::runtime_error(error);
         gpu = hardware.get();
+        if (const char *scale = std::getenv("DQ8_GS_REPLAY_SCALE"))
+            gpu->setResolutionScale(static_cast<uint32_t>(std::stoul(scale)));
         backend = std::move(hardware);
     }
     const char *workerValue = std::getenv("DQ8_GS_WORKER");
@@ -68,13 +153,9 @@ int main(int argc, char **argv) try {
     const uint64_t probeDraw = probeValue ? std::stoull(probeValue) : std::numeric_limits<uint64_t>::max();
     uint64_t records = 0, draws = 0, frames = 0;
     double seconds = 0;
-    while (file.peek() != std::char_traits<char>::eof()) {
-        GsTraceOp op;
-        read(file, &op, sizeof(op));
-        read(file, &size, sizeof(size));
-        if (size > 16u * 1024u * 1024u) throw std::runtime_error("Oversized record");
-        std::vector<uint8_t> data(size);
-        read(file, data.data(), data.size());
+    const std::vector<Record> trace = load(file);
+    for (const auto &[op, data] : trace) {
+        size = static_cast<uint32_t>(data.size());
         ++records;
         if (traceTransfers)
             std::fprintf(stderr, "[replay] record=%llu frame=%llu op=%u bytes=%u\n",
@@ -158,8 +239,9 @@ int main(int argc, char **argv) try {
         case GsTraceOp::Sync: backend->Sync(decode<GSSyncReason>(data)); break;
         case GsTraceOp::Clear: {
             uint32_t rgba;
-            read(file, &rgba, sizeof(rgba));
-            backend->ClearFramebuffer(decode<GSContext>(data), rgba); break;
+            const auto colour = data.end() - sizeof(rgba);
+            std::memcpy(&rgba, &*colour, sizeof(rgba));
+            backend->ClearFramebuffer(decode<GSContext>({data.begin(), colour}), rgba); break;
         }
         case GsTraceOp::Write: {
             const auto a = decode<std::array<uint32_t, 6>>(data);
@@ -195,7 +277,7 @@ int main(int argc, char **argv) try {
     }
     if (worker) {
         const auto start = std::chrono::steady_clock::now();
-        backend->Sync(GSSyncReason::Finish);
+        backend->Sync(GSSyncReason::DebugReadback);
         seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::printf("execution=worker (backend-seconds measures caller time, not worker CPU time)\n");
     }
@@ -226,8 +308,7 @@ int main(int argc, char **argv) try {
             static_cast<unsigned long long>(s.gpuComposedPresents));
         std::printf("approximations: blends=%llu saturated=%llu destination-alpha-factor=%llu "
                     "bit-masks=%llu destination-alpha-test=%llu alpha-fail=%llu "
-                    "color-wrap=%llu untranslated-textures=%llu widened-alpha-replays=%llu "
-                    "interrupted-covered-transfers=%llu\n",
+                    "color-wrap=%llu untranslated-textures=%llu widened-alpha-replays=%llu\n",
             static_cast<unsigned long long>(s.inexactBlends),
             static_cast<unsigned long long>(s.saturatedBlendFactors),
             static_cast<unsigned long long>(s.destinationAlphaFactors),
@@ -236,8 +317,41 @@ int main(int argc, char **argv) try {
             static_cast<unsigned long long>(s.alphaFailModes),
             static_cast<unsigned long long>(s.disabledColorClamps),
             static_cast<unsigned long long>(s.untranslatedTextures),
-            static_cast<unsigned long long>(s.widenedAlphaReplays),
-            static_cast<unsigned long long>(s.interruptedCoveredTransfers));
+            static_cast<unsigned long long>(s.widenedAlphaReplays));
+    }
+    // DQ8_GS_REPLAY_PASSES=N: replay N more times and report each frame's
+    // median time, with textures, targets and pipelines already made.
+    const char *passes = std::getenv("DQ8_GS_REPLAY_PASSES");
+    std::vector<std::vector<double>> times(frames);
+    if (gpu) gpu->resetStats();
+    const Runs primitives(trace);
+    for (uint64_t pass = 0; passes && pass < std::stoull(passes); ++pass) {
+        const auto pacing = replayTimed(*backend, trace, primitives);
+        for (size_t i = 0; i < times.size() && i < pacing.size(); ++i)
+            times[i].push_back(pacing[i]);
+    }
+    if (!times.empty() && !times[0].empty()) {
+        std::printf("frame-ms:");
+        for (auto &frame : times) {
+            std::nth_element(frame.begin(), frame.begin() + ptrdiff_t(frame.size() / 2u), frame.end());
+            std::printf(" %.2f", frame[frame.size() / 2u] * 1e3);
+        }
+        std::printf(" (median of %zu passes)\n", times[0].size());
+        if (gpu && !gpu->lastError().empty()) throw std::runtime_error(gpu->lastError());
+        if (gpu) {
+            const auto s = gpu->stats();
+            const auto each = [&](uint64_t total) { return double(total) / double(times[0].size()); };
+            std::printf("per pass: draws=%.0f passes=%.0f submissions=%.0f gpu-waits=%.0f resolves=%.0f "
+                        "refreshes=%.0f (%.0f Kpx) page-copies=%.0f feedback-copies=%.0f\n"
+                        "textures per pass: lookups=%.0f unchanged=%.0f same-contents=%.0f builds=%.0f "
+                        "updates=%.0f texels=%.0fK from-targets=%.0f readbacks=%.0f\n",
+                each(s.drawCalls), each(s.renderPasses), each(s.submissions), each(s.gpuWaits),
+                each(s.colorResolves), each(s.colorRefreshes), each(s.refreshedPixels) / 1024.0,
+                each(s.pageCopies), each(s.feedbackCopies), each(s.textureLookups),
+                each(s.textureHits - s.textureContentHits), each(s.textureContentHits), each(s.textureBuilds),
+                each(s.texturePartialUpdates), each(s.texelsExpanded) / 1024.0,
+                each(s.texturesFromRenderTargets), each(s.textureReadbacks));
+        }
     }
 } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what()); return 1;

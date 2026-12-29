@@ -6,8 +6,10 @@
 #pragma once
 
 #include "runtime/gs/gs_backend.h"
+#include "gfx/backends/sdlgpu/sdlgpu_stats.h"
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -15,93 +17,6 @@
 namespace dq8::gfx {
 
 class SdlPadInput;
-
-struct SdlGpuStats {
-    uint64_t presents = 0u;
-    // Local-to-local transfers done on the GPU, not through local memory.
-    uint64_t gpuLocalCopies = 0u;
-    // Frames shown straight from a render target, with no readback or CPU
-    // compose, versus ones that had to be composed on the CPU first.
-    uint64_t nativePresents = 0u;
-    uint64_t composedPresents = 0u;
-    uint64_t gpuComposedPresents = 0u;
-    // Host->local transfers, which is how a movie frame arrives: DQ8 uploads
-    // one per 16x16 tile, ~900 per frame.
-    uint64_t transfersBegun = 0u;
-    uint64_t transferBytes = 0u;
-    uint64_t transferFlushes = 0u;
-
-    uint64_t primitivesSubmitted = 0u;
-    uint64_t primitivesDrawn = 0u;
-    uint64_t trianglesDrawn = 0u;
-    uint64_t batches = 0u;
-    uint64_t renderPasses = 0u;
-    uint64_t drawCalls = 0u;
-
-    // Places where GS semantics are approximated rather than reproduced. Each
-    // one is a known gap; a nonzero count says how much a scene depends on it.
-    uint64_t inexactBlends = 0u;
-    // Blends whose source factor exceeds 1.0 because the GS divides alpha by
-    // 128, not 255. A fixed-point colour attachment clamps blend factors to
-    // [0,1], so these saturate; a floating-point render target would carry them.
-    uint64_t saturatedBlendFactors = 0u;
-    // Blends weighted by destination alpha. The same /128 scale applies, but
-    // the value lives in the render target where the shader cannot reach it,
-    // so the factor comes out at 128/255 of what the GS would use.
-    uint64_t destinationAlphaFactors = 0u;
-    uint64_t partialChannelMasks = 0u;
-    uint64_t destinationAlphaTests = 0u;
-    uint64_t alphaFailModes = 0u;
-    uint64_t disabledColorClamps = 0u;
-    uint64_t texturedPrimitives = 0u;
-    uint64_t untranslatedTextures = 0u;
-    uint64_t secondaryDisplayCircuits = 0u;
-    // Alpha-only replays of a strict depth test, widened to pass at equal depth:
-    // an equal-depth fragment that failed the colour pass can still write alpha.
-    uint64_t widenedAlphaReplays = 0u;
-    // Host writes that skipped resolving the pages their rectangle covers, then
-    // met a draw or another transfer before their last pixel: the part not yet
-    // written comes from local memory, which can be older than the GPU's copy.
-    uint64_t interruptedCoveredTransfers = 0u;
-
-    uint64_t colorResolves = 0u;
-    uint64_t colorRefreshes = 0u;
-    uint64_t resolvedPixels = 0u;
-    uint64_t refreshedPixels = 0u;
-    uint64_t surfacesCreated = 0u;
-    uint64_t pipelinesCreated = 0u;
-
-    uint64_t textureLookups = 0u;
-    uint64_t textureHits = 0u;
-    uint64_t textureBuilds = 0u;
-    uint64_t textureInvalidations = 0u;
-    uint64_t textureInvalidationsFromDraw = 0u;
-    uint64_t textureInvalidationsFromHostWrite = 0u;
-    uint64_t textureEvictions = 0u;
-    uint64_t texelsExpanded = 0u;
-    uint64_t texturePartialUpdates = 0u;
-    uint64_t texelsUpdated = 0u;
-    uint64_t texturesFromRenderTargets = 0u;
-    // Textured draws that bound a live render target instead of rebuilding a
-    // native-resolution copy of it.
-    uint64_t texturesFromLiveTargets = 0u;
-    // Draws that sample their own target use a snapshot or local-memory copy.
-    uint64_t textureFeedbackHazards = 0u;
-    // Ordered target snapshots, including padded samples of other live targets.
-    uint64_t feedbackCopies = 0u;
-
-    double textureHitRate() const {
-        return textureLookups == 0u ? 0.0
-                                    : static_cast<double>(textureHits) /
-                                          static_cast<double>(textureLookups);
-    }
-
-    double averageTrianglesPerDraw() const {
-        return drawCalls == 0u ? 0.0
-                               : static_cast<double>(trianglesDrawn) /
-                                     static_cast<double>(drawCalls);
-    }
-};
 
 class SdlGpuBackend final : public GSRasterBackend {
 public:
@@ -111,11 +26,16 @@ public:
     SdlGpuBackend(const SdlGpuBackend &) = delete;
     SdlGpuBackend &operator=(const SdlGpuBackend &) = delete;
 
+    // A second GS on the same device, with local memory, targets and pictures
+    // of its own; those go to this backend's window, at its scale and options.
+    // Destroy it before this one, on the thread that opened the window.
+    std::unique_ptr<SdlGpuBackend> createCompanion();
+
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
     void Reset() override;
 
     void Submit(const GSPrimitiveBatch &batch) override;
-    void SubmitMany(const GSPrimitiveBatch *const *batches, size_t count) override;
+    void SubmitRun(const GSPrimitiveRun &run) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
 
@@ -123,6 +43,7 @@ public:
     void TextureFlush() override;
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
+    GSPresentationTicket StartHostWork() override;
     bool SupportsPreparedPresentation() const override { return true; }
     GSPresentationTicket PreparePresentation(const GSPresentationRequest &request) override;
     PresentationFrame DisplayPreparedPresentation(const GSPresentationTicket &ticket) override;
@@ -177,6 +98,11 @@ public:
     SDL_Window *window() const;
     SDL_GPUDevice *gpuDevice() const;
     SDL_GPUTextureFormat windowTextureFormat() const;
+    // Of the display the window is on, in Hz; 0 when it is unknown.
+    double displayRefreshRate() const;
+    // When the next picture will be shown, for drawing to leave the GPU to it;
+    // none for a time long past. From any thread.
+    void expectPicture(std::chrono::steady_clock::time_point due);
     SdlPadInput &padInput();
     // Where the game picture was drawn at the last frame, in window pixels.
     SdlGpuRect displayRect() const;
@@ -196,6 +122,7 @@ private:
     friend std::unique_ptr<SdlGpuBackend> createSdlGpuBackend(std::string &error);
 
     struct Impl;
+    explicit SdlGpuBackend(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> m_impl;
 };
 

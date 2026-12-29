@@ -5,8 +5,15 @@
 // formats expanded, TEXA applied. The fragment shader then only has to deal
 // with wrapping and filtering, not with PSM variety.
 //
-// Entries are keyed on everything that changes the texels, and invalidated by
-// local-memory page, so transfers refresh only affected texels on next use.
+// Two levels. A binding is what a draw names: an address, a format, a palette.
+// It remembers which blocks of local memory it reads, so a glance at their
+// versions tells whether anything changed. Behind it is a texture found by its
+// contents, because games stream textures through a small part of local memory
+// and send the same ones again every frame: whatever address they land at, and
+// however often, they are expanded once.
+//
+// Indexed textures whose texels a render target holds are expanded on the GPU
+// from that target. Those belong to their binding and are redone in place.
 #pragma once
 
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
@@ -16,6 +23,7 @@
 
 #include <SDL3/SDL_gpu.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -23,8 +31,8 @@
 
 namespace dq8::gfx {
 
+class GsGpuStream;
 class SdlGpuDevice;
-class GsTargetCache;
 
 struct GsTextureKey {
     uint32_t tbp0 = 0u;
@@ -49,45 +57,32 @@ struct GsTextureKeyHash {
     size_t operator()(const GsTextureKey &key) const;
 };
 
-// Content identity independent of the cache address. Separate texel and CLUT
-// hashes let replacements match base art across palette animation.
-struct GsTextureIdentity {
-    uint64_t texels = 0u;
-    uint64_t clut = 0u;  // zero when the format is not indexed
-
-    bool operator==(const GsTextureIdentity &other) const = default;
-};
-
 struct GsTextureCacheStats {
     uint64_t lookups = 0u;
+    // Nothing the texture reads had changed.
     uint64_t hits = 0u;
+    // Something had, to contents already expanded before.
+    uint64_t contentHits = 0u;
     uint64_t builds = 0u;
-    uint64_t invalidations = 0u;
-    uint64_t invalidationsFromHostWrite = 0u;
-    uint64_t invalidationsFromDraw = 0u;
-    // Entries kept and patched in place rather than discarded, and the texels
-    // that cost. The difference between this and texelsExpanded is the whole
-    // point: a movie writing tiles into a texture should not re-expand the
-    // texture.
+    // Page cells expanded again in place, and the texels that cost.
     uint64_t partialUpdates = 0u;
     uint64_t texelsUpdated = 0u;
-    uint64_t evictions = 0u;
     uint64_t texelsExpanded = 0u;
-    // Textures sourced from a region a render target owns. Correct, but the
-    // resolve costs the extra detail a scaled target holds.
-    uint64_t renderTargetSources = 0u;
-    // Of those, 8-bit indexed ones built on the GPU from the target itself.
+    uint64_t evictions = 0u;
+    // Indexed textures built on the GPU from a render target's texels.
     uint64_t expandedFromTargets = 0u;
+    // Textures that needed a render target or a palette read back: a stall.
+    uint64_t readbacks = 0u;
 
     double hitRate() const {
         return lookups == 0u ? 0.0
-                             : static_cast<double>(hits) / static_cast<double>(lookups);
+                             : static_cast<double>(hits + contentHits) / static_cast<double>(lookups);
     }
 };
 
 class GsTextureCache {
 public:
-    GsTextureCache(SdlGpuDevice &device, GsVram &vram, GsTargetCache &targets);
+    GsTextureCache(SdlGpuDevice &device, GsGpuStream &stream, GsVram &vram, GsTargetCache &targets);
     ~GsTextureCache();
 
     GsTextureCache(const GsTextureCache &) = delete;
@@ -95,123 +90,115 @@ public:
 
     void reset();
 
-    // Returns the GPU texture for this draw state's TEX0/TEXA/TEXCLUT, building
-    // it from local memory on a miss. Null on failure, with `error` filled.
+    // The GPU texture for this draw state's TEX0/TEXA/TEXCLUT, brought up to
+    // date in stream order: draws recorded before see what it was. Null on
+    // failure, with `error` filled.
     SDL_GPUTexture *acquire(const GSDrawState &state, std::string &error);
+    // The same if it needs no work at all, else null.
+    SDL_GPUTexture *current(const GSDrawState &state);
+    // Every page of local memory it reads, those of its palette included.
+    const std::vector<uint16_t> &pages(const GSDrawState &state) { return bindingFor(keyFor(state)).pages; }
+    // Local memory has all of it, so acquire() has nothing to read back.
+    bool inMemory(const GSDrawState &state);
 
-    // Why a range of local memory stopped being trustworthy. Kept apart
-    // because the two have very different fixes: a host write really did
-    // change the texels, whereas a draw only wrote pixels that may share pages
-    // with a texture and often leaves its content identical.
-    enum class InvalidationSource { HostWrite, Draw };
-
-    // Marks entries stale; repeated tile writes coalesce until the next acquire.
-    void invalidate(const GsPageSet &pages, InvalidationSource source);
+    // Once per presented frame, with the stream played: lets go of textures
+    // not used for a while.
+    void endFrame();
 
     const GsTextureCacheStats &stats() const { return m_stats; }
     void resetStats() { m_stats = {}; }
-    size_t size() const { return m_entries.size(); }
-
-    // True when the next miss would clear the cache. Callers holding texture
-    // pointers -- a queued draw does -- must retire them before that happens.
-    bool evictionImminent() const;
-
-    // Pages a draw state's texture would be built from, so a caller can tell
-    // whether queued work still owes it content.
-    GsPageSet sourcePagesFor(const GSDrawState &state) const;
+    size_t size() const { return m_contents.size(); }
 
 private:
-    struct Entry {
+    // The part of a texture in one page-sized cell of its buffer.
+    struct Cell {
+        uint32_t first = 0u;   // block the cell starts at
+        uint32_t blocks = 0u;  // the ones read, counted from there
+        uint64_t hash = 0u;
+    };
+    struct ContentKey {
+        uint64_t texels = 0u;
+        uint64_t palette = 0u;  // or TEXA, for a format without one
+        uint64_t shape = 0u;
+
+        bool operator==(const ContentKey &other) const = default;
+    };
+    struct ContentKeyHash {
+        size_t operator()(const ContentKey &key) const {
+            return static_cast<size_t>(key.texels ^ (key.palette * 0x9e3779b97f4a7c15ull) ^ key.shape);
+        }
+    };
+    struct Content {
         SDL_GPUTexture *texture = nullptr;
-        // Texture pages and palette pages together, for callers that ask
-        // "which pages does this entry read".
-        GsPageSet pages;
-        // The same two kept apart, because what a write to each one means is
-        // different: a texel write changes what the texture shows, a palette
-        // write only might. regionForPages maps texel pages; it has no answer
-        // for a palette page, and treating "no answer" as "untrustworthy" was
-        // dropping textures on every palette rewrite.
-        GsPageSet texelPages;
-        GsPageSet clutPages;
-        GsTextureIdentity identity;
-        // Texels a host write has invalidated but which have not been
-        // re-expanded yet. Empty means the texture is current.
-        GsRegion dirty;
-        GsPageSet dirtyPages;
-        // A palette page was written. On next use the palette window is
-        // re-hashed; when it is unchanged -- the common case, a game
-        // re-uploading the same CLUT every frame -- nothing else happens.
-        bool clutDirty = false;
-        // Set when a refresh saw the palette actually change and cleared by
-        // the next whole-texture upload. The texel hash cannot see a palette
-        // change (it hashes indices), so this is what stops an unchanged-
-        // indices texture from skipping an upload it needs.
-        bool clutUploadPending = false;
-        // Created as a colour target too, so it can be built on the GPU.
-        bool renderable = false;
+        uint32_t width = 0u, height = 0u;
+        uint32_t bindings = 0u;
+        uint64_t created = 0u, lastUsed = 0u;  // frames
+        bool dropped = false;
+    };
+    struct PageBlocks {
+        uint32_t page = 0u;
+        uint32_t blocks = 0u;
+    };
+    struct Binding {
+        std::vector<Cell> cells;  // in reading order, so equal contents hash alike
+        uint32_t columns = 1u;
+        std::vector<PageBlocks> palettePages;
+        std::vector<uint16_t> pages;
+        // GsTargetCache::clock() when everything below was last right.
+        uint64_t checked = 0u;
+        bool hashed = false, paletteHashed = false;
+        uint64_t palette = 0u;
+        ContentKey contentKey{};
+        Content *content = nullptr;
+        // Built on the GPU, and whether it is what the binding shows now.
+        SDL_GPUTexture *own = nullptr;
+        uint64_t ownPalette = 0u;
+        uint64_t ownChecked = 0u;
+        SDL_GPUTexture *shown = nullptr;
+        uint64_t lastUsed = 0u;
+    };
+    struct Palette {
+        SDL_GPUTexture *texture = nullptr;
+        uint64_t lastUsed = 0u;
     };
 
-    bool build(const GsTextureKey &key, Entry &entry, std::string &error);
-    bool resolveSource(const GsTextureKey &key, const GsRegion &region, std::string &error);
-    // Pages a palette read needs current in local memory.
-    void markClutReads(const GsTextureKey &key, GsPageSet &pages) const;
-    // An 8-bit indexed texture whose texels a native CT32 target holds is
-    // built on the GPU from that target rather than read back; `handled`
-    // stays false when the texture is not one of those.
-    bool expandFromTarget(const GsTextureKey &key, Entry &entry, GsRegion region, bool &handled,
-                          std::string &error);
-    // Fills m_clutRgba with the texture's palette as final RGBA.
-    void buildPalette(const GsTextureKey &key);
-    void checkAgainstCpu(const GsTextureKey &key, Entry &entry, const GsRegion &region);
-    // Re-expands and re-uploads only `entry.dirty`.
-    bool update(const GsTextureKey &key, Entry &entry, std::string &error);
-    // Re-hashes the palette window after a write to a palette page, and
-    // schedules a whole-texture re-expand when it really changed.
-    void refreshClut(const GsTextureKey &key, Entry &entry);
-    // Hash of the palette window this texture's indices resolve into.
-    uint64_t hashClutWindow(const GsTextureKey &key) const;
-    // Fills m_staging with RGBA8 for one texel rectangle. Returns the hash of
-    // the raw texels it read, which is the whole texture's identity only when
-    // the region is the whole texture.
-    uint64_t expand(const GsTextureKey &key, const GsRegion &region);
-    bool uploadRegion(SDL_GPUTexture *texture, const GsRegion &region, std::string &error);
-    // Transfer buffers come from a fence-guarded pool: the movie path uploads
-    // dozens of regions a frame, and creating a fresh buffer per region spent
-    // a quarter of the EE thread inside the driver's allocator.
-    SDL_GPUTransferBuffer *takeUploadBuffer(size_t bytes);
-    void recycleUploadBuffer(SDL_GPUTransferBuffer *buffer, SDL_GPUFence *fence);
-    void releaseUploadPool();
-    void markSourcePages(const GsTextureKey &key, GsPageSet &pages) const;
-    void markTexelPages(const GsTextureKey &key, GsPageSet &pages) const;
-    void markClutPages(const GsTextureKey &key, GsPageSet &pages) const;
-    // Which texels of a texture a set of local-memory pages covers.
-    GsRegion regionForPages(const GsTextureKey &key, const GsPageSet &pages) const;
+    Binding &bindingFor(const GsTextureKey &key);
+    bool unchanged(Binding &binding);
+    uint64_t changed(const Cell &cell) const;
+    bool inMemory(const Cell &cell) const;
+    bool paletteInMemory(const GsTextureKey &key, const Binding &binding) const;
+    static GsPageSet pagesOf(const Cell &cell);
+    uint64_t hashOf(const Cell &cell) const;
+    void attach(Binding &binding, const ContentKey &key, Content &content);
+    // Fills m_palette with final RGBA entries; returns their hash.
+    uint64_t buildPalette(const GsTextureKey &key);
+    // Writes a rectangle of the texture as RGBA8 rows.
+    void expand(const GsTextureKey &key, const GsRegion &region, uint8_t *out, uint32_t rowBytes);
+    bool uploadCells(const GsTextureKey &key, SDL_GPUTexture *texture, const GsRegion &region, bool fresh,
+                     std::string &error);
+    bool expandFromTarget(const GsTextureKey &key, Binding &binding, bool &handled, std::string &error);
+    SDL_GPUTexture *paletteTexture(uint64_t hash, std::string &error);
+    SDL_GPUTexture *takeTexture(uint32_t width, uint32_t height, std::string &error);
+    void dump(const GsTextureKey &key);
+    void checkAgainstCpu(const GsTextureKey &key, Binding &binding);
     static GsTextureKey keyFor(const GSDrawState &state);
 
     SdlGpuDevice &m_device;
+    GsGpuStream &m_stream;
     GsVram &m_vram;
     GsTargetCache &m_targets;
-    std::unordered_map<GsTextureKey, Entry, GsTextureKeyHash> m_entries;
-    // sourcePagesFor's last answer: consecutive draws nearly always share a
-    // texture, and the page walk runs twice for each of them.
-    mutable GsTextureKey m_lastSourceKey{};
-    mutable GsPageSet m_lastSourcePages{};
-    mutable bool m_lastSourceValid = false;
-    std::vector<uint8_t> m_staging;
-    // Expand scratch: raw texels for one row (indices for indexed PSMs, whole
-    // words when the indices ride inside a 32-bit layout), and the palette
-    // resolved to final RGBA so the texel loop is one lookup per pixel.
-    std::vector<uint8_t> m_rawRow;
-    std::vector<uint8_t> m_idxRow;
-    std::vector<uint32_t> m_clutRgba;
-
-    struct UploadBuffer {
-        SDL_GPUTransferBuffer *buffer = nullptr;
-        // Non-null while a submitted command buffer may still read the buffer.
-        SDL_GPUFence *fence = nullptr;
-        size_t bytes = 0u;
-    };
-    std::vector<UploadBuffer> m_uploadPool;
+    std::unordered_map<GsTextureKey, Binding, GsTextureKeyHash> m_bindings;
+    std::unordered_map<ContentKey, Content, ContentKeyHash> m_contents;
+    std::unordered_map<uint64_t, Palette> m_palettes;
+    // Textures of dropped contents, for the next one of their size.
+    std::vector<Content> m_spare;
+    uint64_t m_contentBytes = 0u;
+    uint64_t m_frame = 1u;
+    // Consecutive draws mostly name the same texture.
+    GsTextureKey m_lastKey{};
+    Binding *m_lastBinding = nullptr;
+    std::array<uint32_t, 256> m_palette{};
+    std::vector<uint32_t> m_rows;
     GsTextureCacheStats m_stats{};
 };
 

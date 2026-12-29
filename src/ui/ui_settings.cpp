@@ -99,6 +99,7 @@ void apply(Settings &s, const std::string &section, const std::string &key, cons
         else if (key == "integer_scale") parseBool(value, s.display.integerScale);
         else if (key == "remove_line_blend") parseBool(value, s.display.removeLineBlend);
         else if (key == "present") parseNamed(kPresentModes, value, s.display.presentMode);
+        else if (key == "frame_rate") s.frameRate = parseFrameRate(value).value_or(s.frameRate);
     } else if (section == "sound") {
         if (key == "volume") parseNumber(value, s.volume, 0, 100);
         else if (key == "muted") parseBool(value, s.muted);
@@ -147,7 +148,8 @@ std::string serializeSettings(const Settings &s) {
         << "\nfilter = " << nameOf(kFilters, s.display.filter)
         << "\ninteger_scale = " << flag(s.display.integerScale)
         << "\nremove_line_blend = " << flag(s.display.removeLineBlend)
-        << "\npresent = " << nameOf(kPresentModes, s.display.presentMode) << "\n\n"
+        << "\npresent = " << nameOf(kPresentModes, s.display.presentMode)
+        << "\nframe_rate = " << frameRateName(s.frameRate) << "\n\n"
         << "[sound]\nvolume = " << s.volume << "\nmuted = " << flag(s.muted)
         << "\nmute_in_background = " << flag(s.muteInBackground) << "\n\n"
         << "[controls]\nkeyboard = " << flag(s.pad.keyboardEnabled)

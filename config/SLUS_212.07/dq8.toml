@@ -249,7 +249,9 @@ stubs = [
     "memcpy@0x00132690",
     "memmove@0x00132740",
     "memset@0x00132848",
-    "rand@0x001343F8",
+    # rand is deliberately NOT stubbed: the runtime's returns 15 bits where the
+    # console's returns 31, so the game's numbers between 0 and 1 all came out
+    # as 0. It also ignores the game's seed.
     "strcasecmp@0x001352A0",
     "strcat@0x00135378",
     "strchr@0x001354A8",

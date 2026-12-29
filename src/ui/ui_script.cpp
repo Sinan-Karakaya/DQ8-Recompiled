@@ -128,6 +128,8 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         requestScale(static_cast<uint32_t>(std::clamp(std::atoi(first.c_str()), 1, 8)));
     } else if (command == "fps") {
         m_settings.showFps = on;
+    } else if (command == "framerate" && parseFrameRate(first)) {
+        setFrameRate(*parseFrameRate(first));
     } else if (command == "pause") {
         setUserPaused(on);
     } else if (command == "fastforward") {

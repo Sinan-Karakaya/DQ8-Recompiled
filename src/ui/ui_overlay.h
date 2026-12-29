@@ -39,8 +39,12 @@ struct HostServices {
     std::function<void(bool)> setPaused;
     // The game's speed against real time; 0 runs it as fast as it can go.
     std::function<void(double)> setSpeed;
-    // Frames the game has finished drawing, for the counter; presents are
-    // counted instead when it is empty.
+    // Pictures a second, or one of FrameRate's names: more than the game draws
+    // are drawn between its own, at the same speed.
+    std::function<int()> frameRate;
+    std::function<void(int)> setFrameRate;
+    // Frames finished, the game's and those between them, for the counter;
+    // presents are counted instead when it is empty.
     std::function<uint64_t()> completedRenders;
     // The guest's vsync clock, which DQ8_UI_SCRIPT is timed against, as
     // DQ8_PAD_SCRIPT is; presents are counted instead when it is empty.
@@ -79,6 +83,7 @@ public:
     void notify(std::string text, Icon icon = Icon::Info, double seconds = 3.0);
     void setUserPaused(bool paused);
     void setFastForward(bool on);
+    void setFrameRate(int rate);
     // Waits for the next key or controller input and binds it.
     void beginBindingCapture(gfx::PadInput input, bool keyboard, int slot);
     void takeScreenshot(bool withMenu);
@@ -127,6 +132,7 @@ private:
     void drawStatus();
     void drawSettingsWindow();
     void drawDisplayPage();
+    void drawFrameRateSetting();
     void drawSoundPage();
     void drawControlsPage();
     void drawBindingTable(bool keyboard);

@@ -4,6 +4,7 @@
 // they are checked here rather than in the GPU tests: a failure in this file is
 // a GS semantics bug, never a driver one.
 
+#include "gfx/gs/gs_blocks.h"
 #include "gfx/gs/gs_transfer.h"
 #include "gfx/gs/gs_vram.h"
 
@@ -14,16 +15,23 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
 constexpr uint32_t kVramBytes = dq8::gfx::kGsVramBytes;
 
+// The product's top byte, not its bottom one: for that MSVC mixes SSE into
+// AVX-512, and an Intel CPU took a minute over these tests instead of seconds.
+uint8_t scramble(size_t index, uint32_t factor) {
+    return static_cast<uint8_t>((static_cast<uint32_t>(index) * factor) >> 24u);
+}
+
 std::vector<uint8_t> seedVram(uint32_t salt) {
     std::vector<uint8_t> vram(kVramBytes);
     for (uint32_t i = 0u; i < kVramBytes; ++i)
-        vram[i] = static_cast<uint8_t>((i * 37u) ^ (i >> 7u) ^ (i >> 17u) ^ salt);
+        vram[i] = static_cast<uint8_t>(scramble(i, 0x9e3779b1u) ^ salt);
     return vram;
 }
 
@@ -97,7 +105,7 @@ struct Harness {
 std::vector<uint8_t> makePayload(size_t bytes, uint32_t salt) {
     std::vector<uint8_t> payload(bytes);
     for (size_t i = 0u; i < bytes; ++i)
-        payload[i] = static_cast<uint8_t>((i * 101u) ^ (i >> 5u) ^ salt);
+        payload[i] = static_cast<uint8_t>(scramble(i, 0x85ebca6bu) ^ salt);
     return payload;
 }
 
@@ -121,20 +129,33 @@ constexpr FormatCase kFormats[] = {
 
 // Whole-payload uploads: the carry never engages, so the CPU oracle applies.
 bool hostToLocalCase() {
+    const struct {
+        const char *name;
+        uint32_t base, bufferWidth;
+        uint16_t x, y, width, height;
+    } shapes[] = {
+        {"a few rows", 96u << 5u, 2u, 8u, 5u, 32u, 12u},
+        {"whole blocks", 100u << 5u, 4u, 0u, 0u, 128u, 64u},
+        {"blocks cut at every edge", 100u << 5u, 4u, 6u, 6u, 90u, 60u},
+        {"a palette within a page", (96u << 5u) + 28u, 1u, 0u, 0u, 16u, 16u},
+        {"over the end of memory", (511u << 5u) + 8u, 2u, 3u, 2u, 100u, 70u},
+        {"past the buffer's width", 96u << 5u, 2u, 120u, 9u, 24u, 40u},
+        {"an odd width", 96u << 5u, 2u, 4u, 3u, 33u, 10u},
+    };
     uint32_t salt = 0x11u;
     for (const FormatCase &format : kFormats) {
-        Harness harness(salt++);
-        constexpr uint32_t kWidth = 32u;
-        constexpr uint32_t kHeight = 12u;
-        const size_t payloadBytes =
-            (static_cast<size_t>(kWidth) * kHeight * format.bitsPerPixel) / 8u;
-        harness.begin(makeTransfer(0u, 96u << 5u, 2u, format.psm, 8u, 5u,
-                                   kWidth, kHeight));
-        harness.upload(makePayload(payloadBytes, format.psm), payloadBytes);
+        for (const auto &shape : shapes) {
+            Harness harness(salt++);
+            const size_t payloadBytes =
+                (static_cast<size_t>(shape.width) * shape.height * format.bitsPerPixel) / 8u;
+            harness.begin(makeTransfer(0u, shape.base, shape.bufferWidth, format.psm, shape.x, shape.y,
+                                       shape.width, shape.height));
+            harness.upload(makePayload(payloadBytes, format.psm), payloadBytes);
 
-        const std::string name = std::string("host->local ") + format.name;
-        if (!harness.compare(name.c_str()))
-            return false;
+            const std::string name = std::string("host->local ") + format.name + ", " + shape.name;
+            if (!harness.compare(name.c_str()))
+                return false;
+        }
     }
     return true;
 }
@@ -178,46 +199,54 @@ bool hostToLocalChunkedCase() {
 // invariant is checked against the engine's own whole-payload result, which
 // hostToLocalCase has already matched against the oracle.
 bool payloadCarryCase() {
+    const struct {
+        uint16_t x, y, width, height;
+    } shapes[] = {{5u, 3u, 14u, 6u}, {4u, 0u, 36u, 40u}};
     for (const FormatCase &format : kFormats) {
-        constexpr uint32_t kBase = 120u << 5u;
-        constexpr uint32_t kWidth = 14u;
-        constexpr uint32_t kHeight = 6u;
-        const size_t payloadBytes =
-            (static_cast<size_t>(kWidth) * kHeight * format.bitsPerPixel) / 8u;
-        const std::vector<uint8_t> payload = makePayload(payloadBytes, format.psm);
-        const GSTransferCommand command =
-            makeTransfer(0u, kBase, 2u, format.psm, 5u, 3u, kWidth, kHeight);
+        for (const auto &shape : shapes) {
+            const size_t rowBytes = size_t(shape.width) * format.bitsPerPixel / 8u;
+            const size_t payloadBytes = rowBytes * shape.height;
+            // GIF data comes in quadwords, so some may follow the last pixel.
+            const std::vector<uint8_t> payload = makePayload(payloadBytes + 48u, format.psm);
+            const GSTransferCommand command =
+                makeTransfer(0u, 120u << 5u, 2u, format.psm, shape.x, shape.y, shape.width, shape.height);
 
-        std::vector<uint8_t> whole = seedVram(0x66u);
-        {
-            dq8::gfx::GsVram vram;
-            vram.attach(whole.data(), kVramBytes);
-            dq8::gfx::GsTransferEngine engine(vram);
-            engine.begin(command);
-            engine.upload(payload.data(), static_cast<uint32_t>(payload.size()));
-        }
-
-        for (size_t chunkSize : {size_t{1u}, size_t{3u}, size_t{7u}, size_t{13u}}) {
-            std::vector<uint8_t> split = seedVram(0x66u);
-            dq8::gfx::GsVram vram;
-            vram.attach(split.data(), kVramBytes);
-            dq8::gfx::GsTransferEngine engine(vram);
-            engine.begin(command);
-            for (size_t offset = 0u; offset < payload.size(); offset += chunkSize) {
-                const uint32_t count = static_cast<uint32_t>(
-                    std::min(chunkSize, payload.size() - offset));
-                engine.upload(payload.data() + offset, count);
+            std::vector<uint8_t> whole = seedVram(0x66u);
+            {
+                dq8::gfx::GsVram vram;
+                vram.attach(whole.data(), kVramBytes);
+                dq8::gfx::GsTransferEngine engine(vram);
+                engine.begin(command);
+                engine.upload(payload.data(), static_cast<uint32_t>(payloadBytes));
             }
 
-            if (split != whole) {
-                size_t first = 0u;
-                while (first < split.size() && split[first] == whole[first])
-                    ++first;
-                std::fprintf(stderr,
-                             "FAIL: payload carry %s chunk=%zu: differs from the "
-                             "single-payload result at 0x%zx (%02x vs %02x)\n",
-                             format.name, chunkSize, first, split[first], whole[first]);
-                return false;
+            // The first payload's size and that of all after it.
+            const size_t all = payload.size();
+            const std::pair<size_t, size_t> chunks[] = {
+                {1u, 1u}, {3u, 3u}, {7u, 7u}, {13u, 13u}, {all, all},
+                {5u, all}, {rowBytes * 16u + 5u, all}, {rowBytes * 16u + 12u, all}, {payloadBytes - 1u, all}};
+            for (const auto &[firstChunk, nextChunk] : chunks) {
+                std::vector<uint8_t> split = seedVram(0x66u);
+                dq8::gfx::GsVram vram;
+                vram.attach(split.data(), kVramBytes);
+                dq8::gfx::GsTransferEngine engine(vram);
+                engine.begin(command);
+                for (size_t offset = 0u, chunk = firstChunk; offset < all; offset += chunk, chunk = nextChunk) {
+                    chunk = std::min(chunk, all - offset);
+                    engine.upload(payload.data() + offset, static_cast<uint32_t>(chunk));
+                }
+
+                if (split != whole) {
+                    size_t first = 0u;
+                    while (first < split.size() && split[first] == whole[first])
+                        ++first;
+                    std::fprintf(stderr,
+                                 "FAIL: payload carry %s %ux%u chunks=%zu,%zu: differs from the "
+                                 "single-payload result at 0x%zx (%02x vs %02x)\n",
+                                 format.name, shape.width, shape.height, firstChunk, nextChunk, first, split[first],
+                                 whole[first]);
+                    return false;
+                }
             }
         }
     }
@@ -423,12 +452,165 @@ bool offsetPageMarkingCase() {
     return true;
 }
 
+// The block tables say where a pixel is without going through its address.
+// The accessors do go through it, so they are the reference.
+bool pixelPlaceCase() {
+    using namespace dq8::gfx;
+    std::vector<uint8_t> bytes = seedVram(0x91u);
+    GsVram vram;
+    vram.attach(bytes.data(), bytes.size());
+    for (const FormatCase &format : kFormats) {
+        const GsBlockLayout &layout = gsBlockLayout(format.psm);
+        const uint32_t bw = layout.pageWidth() / 64u;
+        const uint32_t mask = format.bitsPerPixel == 32u ? ~0u : (1u << format.bitsPerPixel) - 1u;
+        for (uint32_t y = 0u; y < layout.pageHeight(); ++y) {
+            for (uint32_t x = 0u; x < layout.pageWidth(); ++x) {
+                const uint32_t block = layout.place[(y / layout.height) * layout.columns + x / layout.width];
+                const GsPixelPlace place = gsPixelPlace(format.psm, x % layout.width, y % layout.height);
+                uint32_t word = 0u;
+                std::memcpy(&word, bytes.data() + block * kGsBlockBytes + place.word * 4u, 4u);
+                const uint32_t expected = vram.read(format.psm, 0u, bw, x, y) & mask;
+                if (((word >> place.shift) & mask) != expected) {
+                    std::fprintf(stderr, "FAIL: %s pixel (%u,%u) is not in block %u word %u bit %u\n", format.name, x,
+                                 y, block, place.word, place.shift);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // The block readers and writers, against the same accessors.
+    uint32_t wide[64], narrow[128];
+    uint16_t half[128];
+    uint8_t index[512];
+    std::vector<uint8_t> copy(kGsBlockBytes);
+    bool matches = true;
+    gsReadBlock32(bytes.data(), wide, 8u);
+    gsReadBlock16(bytes.data(), half, 16u);
+    for (uint32_t i = 0u; i < 64u; ++i)
+        matches = matches && wide[i] == vram.read(GS_PSM_CT32, 0u, 1u, i % 8u, i / 8u);
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        narrow[i] = vram.read(GS_PSM_CT16, 0u, 1u, i % 16u, i / 16u);
+        matches = matches && half[i] == narrow[i];
+    }
+    gsReadBlock8(bytes.data(), index, 16u);
+    for (uint32_t i = 0u; i < 256u; ++i)
+        matches = matches && index[i] == vram.read(GS_PSM_T8, 0u, 2u, i % 16u, i / 16u);
+    gsReadBlock4(bytes.data(), index, 32u);
+    for (uint32_t i = 0u; i < 512u; ++i)
+        matches = matches && index[i] == vram.read(GS_PSM_T4, 0u, 2u, i % 32u, i / 32u);
+    gsWriteBlock(GS_PSM_CT32, copy.data(), reinterpret_cast<const uint8_t *>(wide), 32u);
+    matches = matches && std::equal(copy.begin(), copy.end(), bytes.begin());
+    std::fill(copy.begin(), copy.end(), 0u);
+    gsWriteBlock(GS_PSM_CT16, copy.data(), reinterpret_cast<const uint8_t *>(half), 32u);
+    matches = matches && std::equal(copy.begin(), copy.end(), bytes.begin());
+    if (!matches)
+        std::fprintf(stderr, "FAIL: a block reader or writer disagrees with the pixel accessors\n");
+    return matches;
+}
+
+// Which blocks a rectangle touches and which it covers, against writing it
+// pixel by pixel. Too few touched is a stale texture; one too many covered is
+// a GPU draw overwritten with old memory.
+bool blockWalkCase() {
+    using namespace dq8::gfx;
+    std::vector<uint8_t> bytes(kVramBytes);
+    GsVram vram;
+    vram.attach(bytes.data(), bytes.size());
+    struct Rect {
+        uint32_t x, y, width, height;
+    };
+    constexpr Rect kRects[] = {{0u, 0u, 128u, 128u}, {3u, 5u, 60u, 41u},   {8u, 8u, 8u, 8u},
+                               {64u, 32u, 64u, 32u}, {15u, 15u, 2u, 2u},   {0u, 40u, 256u, 7u},
+                               {16u, 16u, 96u, 50u}, {100u, 60u, 90u, 70u}, {0u, 0u, 1u, 1u}};
+    const std::vector<uint8_t> untouched(kGsPageBytes, 0u), full(kGsBlockBytes, 0xFFu);
+    for (const FormatCase &format : kFormats) {
+        for (uint32_t base : {0u, 31u, 3000u, 16383u}) {
+            for (uint32_t bw : {1u, 2u, 5u, 8u}) {
+                for (const Rect &rect : kRects) {
+                    std::memset(bytes.data(), 0, bytes.size()); // std::fill takes a minute in a debug build
+                    for (uint32_t y = 0u; y < rect.height; ++y)
+                        for (uint32_t x = 0u; x < rect.width; ++x)
+                            vram.write(format.psm, base, bw, rect.x + x, rect.y + y, ~0u);
+                    std::vector<uint32_t> touched(kGsPageCount), covered(kGsPageCount);
+                    gsForEachPage(base, bw, format.psm, rect.x, rect.y, rect.width, rect.height,
+                                  [&](uint32_t page, uint32_t t, uint32_t c) {
+                        touched[page] |= t;
+                        covered[page] |= c;
+                    });
+                    for (uint32_t block = 0u; block < kGsBlockCount; ++block) {
+                        const uint8_t *begin = bytes.data() + block * kGsBlockBytes;
+                        const uint32_t page = block / kGsBlocksPerPage;
+                        if (block % kGsBlocksPerPage == 0u && (touched[page] | covered[page]) == 0u &&
+                            std::memcmp(begin, untouched.data(), kGsPageBytes) == 0) {
+                            block += kGsBlocksPerPage - 1u;
+                            continue;
+                        }
+                        const bool any = std::memcmp(begin, untouched.data(), kGsBlockBytes) != 0;
+                        const bool all = std::memcmp(begin, full.data(), kGsBlockBytes) == 0;
+                        const bool saysAny = (touched[block >> 5u] >> (block & 31u)) & 1u;
+                        const bool saysAll = gsFillsBlocks(format.psm) && ((covered[block >> 5u] >> (block & 31u)) & 1u);
+                        if (any == saysAny && (all || !saysAll))
+                            continue;
+                        std::fprintf(stderr,
+                                     "FAIL: %s base=%u bw=%u rect=%u,%u %ux%u block %u: touched %d says %d, "
+                                     "covered %d says %d\n",
+                                     format.name, base, bw, rect.x, rect.y, rect.width, rect.height, block, any,
+                                     saysAny, all, saysAll);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// The write hook must name exactly the pixels each payload completed: one too
+// many would mark memory the CPU never wrote as newer than the GPU's.
+bool writeReportCase() {
+    using namespace dq8::gfx;
+    constexpr uint32_t kWidth = 14u, kHeight = 6u, kX = 5u, kY = 3u;
+    for (const FormatCase &format : kFormats) {
+        const size_t payloadBytes = (static_cast<size_t>(kWidth) * kHeight * format.bitsPerPixel) / 8u;
+        const std::vector<uint8_t> payload = makePayload(payloadBytes, format.psm);
+        for (size_t chunk : {size_t{1u}, size_t{5u}, size_t{16u}, payloadBytes}) {
+            std::vector<uint8_t> bytes = seedVram(0x45u);
+            GsVram vram;
+            vram.attach(bytes.data(), bytes.size());
+            GsTransferEngine engine(vram);
+            std::vector<uint32_t> reports(kWidth * kHeight);
+            bool inside = true;
+            engine.setWriteHook([&](const GsRect &rect) {
+                inside = inside && rect.psm == format.psm && rect.x >= kX && rect.y >= kY &&
+                         rect.x + rect.width <= kX + kWidth && rect.y + rect.height <= kY + kHeight;
+                for (uint32_t y = rect.y; inside && y < rect.y + rect.height; ++y)
+                    for (uint32_t x = rect.x; x < rect.x + rect.width; ++x)
+                        ++reports[(y - kY) * kWidth + (x - kX)];
+            });
+            engine.begin(makeTransfer(0u, 96u << 5u, 2u, format.psm, kX, kY, kWidth, kHeight));
+            for (size_t offset = 0u; offset < payload.size() && inside; offset += chunk) {
+                engine.upload(payload.data() + offset, static_cast<uint32_t>(std::min(chunk, payload.size() - offset)));
+                const uint32_t written = engine.snapshot().copiedPixels;
+                for (uint32_t pixel = 0u; pixel < reports.size(); ++pixel)
+                    inside = inside && reports[pixel] == (pixel < written ? 1u : 0u);
+            }
+            if (!inside) {
+                std::fprintf(stderr, "FAIL: %s chunk=%zu reported the wrong pixels as written\n", format.name, chunk);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
     if (!hostToLocalCase() || !hostToLocalChunkedCase() || !payloadCarryCase() ||
         !ct24CarryCase() || !localToLocalCase() || !localToHostCase() ||
-        !pageMarkingCase() || !offsetPageMarkingCase())
+        !pageMarkingCase() || !offsetPageMarkingCase() || !pixelPlaceCase() || !blockWalkCase() ||
+        !writeReportCase())
         return 1;
     std::printf("PASS: GS transfer engine matches the CPU oracle\n");
     return 0;

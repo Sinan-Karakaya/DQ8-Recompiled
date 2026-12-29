@@ -29,15 +29,21 @@ int main() {
                 code[1] = sub(sources[comparison][0], sources[comparison][1]);
                 code[3] = sub(sources[comparison][2], sources[comparison][3]);
                 code[13] |= 0x40000000u;
-                for (unsigned sample = 0; sample < 512; ++sample) {
+                for (unsigned sample = 0; sample < 8192; ++sample) {
                     R5900Context ctx{};
                     vu->reset();
                     for (unsigned reg : {1u, 2u, 10u, 11u, 25u}) {
                         float lanes[4];
                         for (unsigned lane = 0; lane < 4; ++lane) {
                             seed = seed * 1664525u + 1013904223u;
-                            lanes[lane] = sample < 256 ? std::bit_cast<float>(edges[(seed >> 16) % 15])
-                                                       : static_cast<float>(static_cast<int32_t>(seed) % 10000);
+                            // The third kind are so small that many differences
+                            // underflow. The last differ by up to 2^64 in size: some
+                            // differences need more bits than a double has.
+                            const uint32_t mixed = seed ^ (seed >> 15), sign = mixed & 0x80000000u;
+                            lanes[lane] = sample < 256    ? std::bit_cast<float>(edges[(seed >> 16) % 15])
+                                          : sample < 512  ? static_cast<float>(static_cast<int32_t>(seed) % 10000)
+                                          : sample < 1024 ? std::bit_cast<float>(sign | (0x00800000u + (mixed >> 7 & 0xffffffu)))
+                                                          : std::bit_cast<float>(sign | (0x30000000u + (mixed >> 2 & 0x1fffffffu)));
                         }
                         ctx.vu0_vf[reg] = _mm_loadu_ps(lanes);
                         std::memcpy(vu->state().vf[reg], lanes, sizeof(lanes));

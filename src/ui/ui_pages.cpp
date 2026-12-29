@@ -174,6 +174,37 @@ void Overlay::drawSettingsWindow() {
     ImGui::PopStyleVar();
 }
 
+void Overlay::drawFrameRateSetting() {
+    const int display = static_cast<int>(std::lround(m_backend.displayRefreshRate()));
+    const bool synced = m_settings.display.presentMode == SDL_GPU_PRESENTMODE_VSYNC;
+    const auto label = [display](int rate) -> std::string {
+        switch (rate) {
+        case FrameRate::kOriginal: return "Original   (PS2)";
+        case FrameRate::kDisplay:
+            return display > 0 ? "Same as the display   (" + std::to_string(display) + ")" : "Same as the display";
+        case FrameRate::kUnlimited: return "Unlimited";
+        default: return std::to_string(rate);
+        }
+    };
+    const int chosen = m_host.frameRate();
+    std::string help = "Draws more pictures between the game's own. Its speed, physics and music stay the same.";
+    if (display > 0 && (chosen == FrameRate::kUnlimited || chosen > display + 1)) {
+        const std::string most = std::to_string(display);
+        if (FrameRate::kHeldToDisplay)
+            help = "macOS shows at most the display's " + most + ", with or without vertical sync.";
+        else if (synced)
+            help = "Vertical sync keeps it at the display's " + most + ". Fast or Off goes beyond.";
+    }
+    settingRow("Frame rate", help.c_str(), "Experimental");
+    if (ImGui::BeginCombo("##framerate", label(chosen).c_str())) {
+        for (const int rate : {FrameRate::kOriginal, 60, 90, 120, 144, 165, 240, FrameRate::kDisplay,
+                               FrameRate::kUnlimited})
+            if (ImGui::Selectable(label(rate).c_str(), rate == chosen))
+                setFrameRate(rate);
+        ImGui::EndCombo();
+    }
+}
+
 void Overlay::drawDisplayPage() {
     sectionHeader("Window");
     if (beginSettings("window")) {
@@ -197,13 +228,15 @@ void Overlay::drawDisplayPage() {
             m_backend.setDisplayOptions(m_settings.display);
             markDirty();
         }
+        if (m_host.frameRate && m_host.setFrameRate)
+            drawFrameRateSetting();
         endSettings();
     }
 
     sectionHeader("Picture");
     if (beginSettings("picture")) {
         settingRow("Internal resolution",
-                   "Draws the game at a multiple of the PS2's own resolution. Above 1\xC3\x97 is slower for now.",
+                   "Draws the game at a multiple of the PS2's own resolution. Higher needs a faster GPU.",
                    "Experimental");
         const uint32_t active = m_backend.activeResolutionScale();
         const uint32_t shown = m_pendingScale != 0u ? m_pendingScale : active;
@@ -357,7 +390,7 @@ void Overlay::drawInterfacePage() {
 
     sectionHeader("Frame rate");
     if (beginSettings("framerate")) {
-        settingRow("Show the frame rate", "Frames the game draws each second. F3 toggles it.");
+        settingRow("Show the frame rate", "Pictures shown each second. F3 toggles it.");
         if (toggle("fps", &m_settings.showFps))
             markDirty();
         settingRow("Position");

@@ -1,5 +1,7 @@
 // Exercise DQ8's 896-tile movie upload with persistent texture-cache entries.
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
+#include "gfx/backends/sdlgpu/sdlgpu_stream.h"
+#include "gfx/backends/sdlgpu/sdlgpu_targets.h"
 #include "gfx/backends/sdlgpu/sdlgpu_textures.h"
 #include "gfx/gs/gs_transfer.h"
 #include <SDL3/SDL.h>
@@ -79,21 +81,27 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
     std::vector<uint8_t> storage(kGsVramBytes);
     GsVram vram;
     vram.attach(storage.data(), storage.size());
-    GsTargetCache targets(device, vram);
-    GsTextureCache textures(device, vram, targets);
+    GsGpuStream stream(device);
+    GsTargetCache targets(device, stream, vram);
+    GsTextureCache textures(device, stream, vram, targets);
     GsTransferEngine transfers(vram);
-    transfers.setInvalidateHook([&](const GsPageSet &pages) {
-        textures.invalidate(pages, GsTextureCache::InvalidationSource::HostWrite);
+    transfers.setWriteHook([&](const GsRect &rect) {
+        targets.hostWrite(rect.base, rect.bufferWidth, rect.psm,
+                          {rect.x, rect.y, rect.x + rect.width, rect.y + rect.height});
     });
     std::string error;
+    // Texture updates wait in the stream until it is played.
+    const auto matches = [&](const GSDrawState &view, uint32_t base) {
+        auto *texture = textures.acquire(view, error);
+        return texture && stream.play(error) && pixelsMatch(device, texture, vram, base);
+    };
     auto state = textureState();
     if (!textures.acquire(state, error))
         return false;
     if (!benchmarkOnly) {
         textures.resetStats();
         tile(transfers, 496, 432, 0x80654321);
-        auto *texture = textures.acquire(state, error);
-        if (!texture || !pixelsMatch(device, texture, vram, 0))
+        if (!matches(state, 0))
             return false;
         if (textures.stats().texelsUpdated != 64 * 32) {
             std::fprintf(stderr, "FAIL: one movie tile expanded %llu texels, expected one 2048-texel page\n",
@@ -106,8 +114,7 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
             if (!textures.acquire(alias, error))
                 return false;
             tile(transfers, 0, 32, 0x80abcdef + base);
-            texture = textures.acquire(alias, error);
-            if (!texture || !pixelsMatch(device, texture, vram, base))
+            if (!matches(alias, base))
                 return false;
         }
     }
@@ -122,8 +129,10 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
         for (uint32_t x = 0; x < 512; x += 16)
             for (uint32_t y = 0; y < 448; y += 16)
                 tile(transfers, x, y, 0x80000000 | (frame << 16) | (x << 8) | y);
-        if (!textures.acquire(state, error))
+        if (!textures.acquire(state, error) || !stream.play(error))
             return false;
+        targets.endFrame();
+        textures.endFrame();
     }
     SDL_WaitForGPUIdle(device.handle());
     const double ms = std::chrono::duration<double, std::milli>(
@@ -131,7 +140,7 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
     std::printf("Movie upload: %.3f ms/frame (%d frames, 896 tiles/frame, 32 cached views), builds=%llu updates=%llu\n",
                 ms / frames, frames, static_cast<unsigned long long>(textures.stats().builds),
                 static_cast<unsigned long long>(textures.stats().partialUpdates));
-    return pixelsMatch(device, textures.acquire(state, error), vram, 0);
+    return matches(state, 0);
 }
 }
 

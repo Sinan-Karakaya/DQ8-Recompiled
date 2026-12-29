@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "ps2_runtime.h"
 #include "ps2_recompiled_functions.h"
@@ -20,6 +21,8 @@
 #include "runtime/ps2_native_iop.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_threaded_backend.h"
+#include "frame_recorder.h"
+#include "gfx/inbetween/guest_frame.h"
 #include "screen_size.h"
 #include "vu_bounds.h"
 #include "../../tools/runtime/render_cadence.h"
@@ -29,8 +32,10 @@
 #include "gfx/gsdump/gs_backend_trace.h"
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
+#include "frame_interpolator.h"
 #include "runtime/ps2_pad_host.h"
 
+#include <optional>
 #include <utility>
 
 namespace
@@ -64,9 +69,22 @@ namespace
         return {height * 4u / 3u, height};
     }
 
+    // DQ8_FRAME_RATE is for this run; the saved setting stays as it was.
+    int initialFrameRate(int saved)
+    {
+        const char *text = std::getenv("DQ8_FRAME_RATE");
+        if (text == nullptr || *text == '\0')
+            return saved;
+        const std::optional<int> rate = dq8::parseFrameRate(text);
+        if (!rate)
+            std::fprintf(stderr, "[dq8] DQ8_FRAME_RATE=%s: expected original, display, unlimited or 1 to %d\n",
+                         text, dq8::FrameRate::kMost);
+        return rate.value_or(saved);
+    }
+
     std::unique_ptr<dq8::ui::Overlay> createMenu(PS2Runtime &runtime, dq8::gfx::SdlGpuBackend &backend,
-                                                 dq8::ui::Settings settings, const std::string &settingsPath,
-                                                 bool sound)
+                                                 dq8::FrameInterpolator &interpolator, dq8::ui::Settings settings,
+                                                 const std::string &settingsPath, bool sound)
     {
         dq8::ui::HostServices host;
         host.version = DQ8_VERSION;
@@ -79,8 +97,11 @@ namespace
             ps2_native_iop::setPaused(paused);
         };
         host.setSpeed = [&runtime](double speed) { runtime.eeScheduler().setHostSpeed(speed); };
-        host.completedRenders = [] {
-            return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
+        host.frameRate = [&interpolator] { return interpolator.rate(); };
+        host.setFrameRate = [&interpolator](int rate) { interpolator.setRate(rate); };
+        host.completedRenders = [&interpolator] {
+            return interpolator.countPictures(
+                dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines());
         };
         host.guestFrame = [] { return ps2PadCurrentGuestFrame(); };
         auto menu = std::make_unique<dq8::ui::Overlay>(backend, std::move(settings), settingsPath, std::move(host));
@@ -195,7 +216,8 @@ int main(int argc, char **argv)
     // its own window: with a presenter installed it opens none, and raylib is
     // never initialised at all.
     std::unique_ptr<dq8::gfx::SdlGpuBackend> sdlBackend;
-    // Declared after the runtime, so it goes before the backend it draws with.
+    // Declared after the runtime, so both go before the backend they draw with.
+    std::unique_ptr<dq8::FrameInterpolator> interpolator;
     std::unique_ptr<dq8::ui::Overlay> menu;
     std::string backendError;
     if (rasterBackend == "sdlgpu")
@@ -229,7 +251,10 @@ int main(int argc, char **argv)
             else
             {
                 runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
-                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath, sound);
+                interpolator = std::make_unique<dq8::FrameInterpolator>(runtime, *sdlBackend);
+                interpolator->setRate(initialFrameRate(settings.frameRate));
+                runtime.setPresentScheduler(interpolator.get());
+                menu = createMenu(runtime, *sdlBackend, *interpolator, std::move(settings), settingsPath, sound);
             }
         }
     }
@@ -397,6 +422,20 @@ int main(int argc, char **argv)
 #endif
     [[maybe_unused]] const bool renderCounterReady =
         dq8::diagnostics::configureRenderCadenceProbe(runtime, hasMenu);
+    std::vector<dq8::gfx::GuestFrameSink *> frameSinks;
+    const std::unique_ptr<dq8::FrameRecorder> recorder = dq8::FrameRecorder::fromEnvironment(runtime);
+    if (recorder)
+        frameSinks.push_back(recorder.get());
+#if defined(DQ8_HAS_SDLGPU)
+    if (interpolator)
+        frameSinks.push_back(interpolator.get());
+#endif
+    dq8::gfx::GuestFrameTap frameTap(runtime.memory().gs(), frameSinks);
+    if (!frameSinks.empty())
+    {
+        runtime.memory().setGraphicsTap(&frameTap);
+        runtime.gs().setGraphicsTap(&frameTap);
+    }
 #if defined(DQ8_HAS_SDLGPU)
     if (renderCounterReady && sdlWindowBackend && sdlWindowBackend->hasWindow())
         sdlWindowBackend->setCompletedRenderCounter([] {
@@ -404,11 +443,15 @@ int main(int argc, char **argv)
         });
 #endif
     runtime.run();
+    runtime.memory().setGraphicsTap(nullptr);
+    runtime.gs().setGraphicsTap(nullptr);
 
 #if defined(DQ8_HAS_SDLGPU)
     if (sdlWindowBackend)
         sdlWindowBackend->setOverlay(nullptr);
     menu.reset();
+    runtime.setPresentScheduler(nullptr);
+    interpolator.reset();
 #endif
     std::printf("[dq8] PS2Runtime::run() returned\n");
     return 0;

@@ -119,7 +119,7 @@ contributions are welcome.
 | Directory | Contents |
 | --- | --- |
 | `src/runtime` | Entry point, overlay dispatch, and game-specific integration |
-| `src/gfx` | GS state, memory, trace replay, and SDL GPU renderer |
+| `src/gfx` | GS state, memory, trace replay, SDL GPU renderer, and in-between pictures |
 | `src/ui` | In-game menu (F1): display, sound, controls and quality-of-life settings |
 | `config` | Version-specific function maps and recompiler settings |
 | `tools` | The launcher, extraction, analysis, code generation, and tests |
