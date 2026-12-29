@@ -39,6 +39,10 @@ constexpr float kSudden = 3.0f;
 // So does an object put elsewhere: scenery that passes by at 31 units a frame
 // goes back 186 to start over. A dash in battle makes up to 40.
 constexpr float kSuddenMove = 25.0f;
+// Whatever went further than this is not taken to do so again.
+constexpr float kFarthestAlone = 50.0f;
+// Two pieces of one figure are at most this far apart.
+constexpr float kSameFigure = 15.0f;
 // A texture coordinate that moves further has changed picture, not scrolled.
 constexpr int kFarthestTexel = 8 * 16;
 constexpr float kFarthestTexture = 0.06f;
@@ -109,7 +113,43 @@ float distance(const float *a, const float *b) {
     return std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2]);
 }
 
+float lengthOf(const std::array<float, 3> &step) {
+    return std::abs(step[0]) + std::abs(step[1]) + std::abs(step[2]);
+}
+
 float mix(float a, float b, float t) { return a * (1.0f - t) + b * t; }
+
+// Where `piece` is once what it sticks to has gone from `a` to `b`. All are
+// three axes and a position.
+std::array<float, 16> carriedAlong(const std::array<float, 16> &piece, const std::array<float, 16> &a,
+                                   const std::array<float, 16> &b) {
+    const auto cross = [&a](size_t i, size_t k) {
+        const float *x = &a[i], *y = &a[k];
+        return std::array<float, 3>{x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]};
+    };
+    const std::array<std::array<float, 3>, 3> across{cross(4u, 8u), cross(8u, 0u), cross(0u, 4u)};
+    const float volume = dot(&a[0], across[0].data());
+    // As much of each axis of `b` as the vector had of that of `a`.
+    const auto turned = [&](const float *vector) {
+        std::array<float, 3> result{};
+        for (size_t axis = 0u; axis < 3u; ++axis) {
+            const float much = dot(vector, across[axis].data()) / volume;
+            for (size_t k = 0u; k < 3u; ++k)
+                result[k] += much * b[axis * 4u + k];
+        }
+        return result;
+    };
+    std::array<float, 16> moved = piece;
+    for (size_t axis = 0u; axis < 12u; axis += 4u) {
+        const std::array<float, 3> now = turned(&piece[axis]);
+        std::copy(now.begin(), now.end(), &moved[axis]);
+    }
+    const std::array<float, 3> beside{piece[12] - a[12], piece[13] - a[13], piece[14] - a[14]};
+    const std::array<float, 3> now = turned(beside.data());
+    for (size_t k = 0u; k < 3u; ++k)
+        moved[12u + k] = b[12u + k] + now[k];
+    return moved;
+}
 
 uint64_t hashOf(const uint8_t *data, uint32_t size, uint64_t hash) {
     uint32_t at = 0u;
@@ -190,36 +230,53 @@ bool DisplayListBlend::still() const { return m_found.size() == 0u; }
 // Which run is which
 // ---------------------------------------------------------------------------
 
-// An object is a model matrix and all that comes up to its last mesh.
-void DisplayListBlend::findModels(const DisplayList &list, std::vector<uint32_t> &models) {
+// An object is a model matrix and all that comes up to its last mesh. Some are
+// drawn into a layer: a part of that is wiped, the objects follow, and in the
+// end it is copied to the picture.
+void DisplayListBlend::findObjects(const DisplayList &list, Objects &objects) {
+    constexpr uint32_t kNone = DisplayListMerge::kNone;
     const auto &runs = list.runs();
-    models.assign(runs.size(), DisplayListMerge::kNone);
-    uint32_t model = DisplayListMerge::kNone, next = 0u;
+    auto &[models, layers] = objects;
+    models.assign(runs.size(), kNone);
+    layers.assign(runs.size(), kNone);
+    uint32_t model = kNone, wipe = kNone, next = 0u;
     for (uint32_t run = 0u; run < runs.size(); ++run) {
         const DisplayList::Item &item = list.items()[runs[run].first];
-        if (vuBlock(item) == VuBlock::Model) {
-            model = runs[run].first;
-            next = run;
+        const VuBlock block = vuBlock(item);
+        if (block == VuBlock::Model) {
+            // Nothing is drawn between a wipe and the first object.
+            uint32_t before = run;
+            while (before > next && placeOf(list, runs[before - 1u]).space == Place::Space::None)
+                --before;
+            if (before > next && stripsIn(list, runs[before - 1u]) != 0u)
+                wipe = before - 1u;
+            else if (wipe != kNone && layers[wipe] != kNone)
+                wipe = kNone;  // it has been copied
+            model = next = run;
         } else if (item.mesh()) {
             for (; next <= run; ++next)
                 models[next] = model;
+        } else if (block == VuBlock::Rectangle && wipe != kNone && next > wipe + 1u && models[next - 1u] != kNone) {
+            for (uint32_t part = run + 1u; part-- > wipe && layers[part] == kNone;)
+                layers[part] = wipe;
         }
     }
 }
 
 // How far an object can have gone in this frame, from what it did in the last.
 float DisplayListBlend::reach(uint32_t fromItem) const {
-    return std::min(kFarthestInWorld, std::max(kSuddenMove, m_movedBefore[fromItem] * kSudden));
+    return std::min(kFarthestInWorld, std::max(kSuddenMove, lengthOf(m_movedBefore[fromItem]) * kSudden));
 }
 
 // Many objects share a mesh or a material, so what a run brings does not tell
 // whose it is.
-bool DisplayListBlend::sameModel(const DisplayList &from, const DisplayList &to, uint32_t fromItem,
-                                 uint32_t toItem) const {
-    if (fromItem == DisplayListMerge::kNone || toItem == DisplayListMerge::kNone)
-        return fromItem == toItem;
-    return distance(load<std::array<float, 3>>(from.data(from.items()[fromItem]) + 48).data(),
-                    load<std::array<float, 3>>(to.data(to.items()[toItem]) + 48).data()) <= reach(fromItem);
+bool DisplayListBlend::sameModel(const DisplayList &from, const DisplayList &to, uint32_t fromModel,
+                                 uint32_t toModel) const {
+    if (fromModel == DisplayListMerge::kNone || toModel == DisplayListMerge::kNone)
+        return fromModel == toModel;
+    const uint32_t x = from.runs()[fromModel].first, y = to.runs()[toModel].first;
+    return distance(load<Point>(from.data(from.items()[x]) + 48).data(),
+                    load<Point>(to.data(to.items()[y]) + 48).data()) <= reach(x);
 }
 
 DisplayListBlend::Slot &DisplayListBlend::slot(uint32_t source) {
@@ -229,6 +286,23 @@ DisplayListBlend::Slot &DisplayListBlend::slot(uint32_t source) {
         at = (at + 1u) & mask;
     m_slots[at].source = source;
     return m_slots[at];
+}
+
+// The setup of a mesh goes with that mesh. Programs and lights that come in
+// between are only there for the first object that needs them, which may be
+// another one in each list.
+void DisplayListBlend::anchorSetup(const DisplayList &from, const DisplayList &to, uint32_t fromRun, uint32_t toRun) {
+    fromRun = m_from.models[fromRun];
+    toRun = m_to.models[toRun];
+    if (!from.runs()[fromRun].alike(to.runs()[toRun]))
+        return;
+    auto place = m_anchors.end();
+    while (place != m_anchors.begin() && std::prev(place)->to >= toRun) {
+        --place;
+        if (place->to == toRun || place->from <= fromRun)
+            place = m_anchors.erase(place);
+    }
+    m_anchors.insert(place, {fromRun, toRun});
 }
 
 // Runs whose address occurs once in each list, in the order both agree on.
@@ -258,12 +332,18 @@ void DisplayListBlend::findAnchors(const DisplayList &from, const DisplayList &t
 
     m_fixedTo.resize(b.size());
     m_anchors.clear();
+    uint32_t object = DisplayListMerge::kNone;
     for (uint32_t run = 0u; run < b.size(); ++run) {
         const Slot &found = slot(to.source(b[run]));
         m_fixedTo[run] = kind(found, to, b[run]);
         if (found.inFrom == 1u && found.inTo == 1u && a[found.from].alike(b[run]) &&
-            sameObject(from, to, found.from, run))
+            sameObject(from, to, found.from, run)) {
+            if (m_fixedTo[run] == Fixed::MeshDrawnOnce && m_to.models[run] != object) {
+                object = m_to.models[run];
+                anchorSetup(from, to, found.from, run);
+            }
             m_anchors.push_back({found.from, run});
+        }
     }
 
     // The longest increasing subsequence by `from`: m_tails[n] ends the best
@@ -292,30 +372,35 @@ void DisplayListBlend::findAnchors(const DisplayList &from, const DisplayList &t
 }
 
 void DisplayListBlend::build(const DisplayList &from, const DisplayList &to) {
+    constexpr uint32_t kNone = DisplayListMerge::kNone;
     m_found.clear();
-    m_pairing.partner.assign(to.runs().size(), DisplayListMerge::kNone);
+    m_pairing.partner.assign(to.runs().size(), kNone);
     m_pairing.blended.assign(to.runs().size(), 1u);
+    m_pairing.gone.assign(from.runs().size(), 1u);
+    m_layers.assign(to.runs().size(), kNone);
     const bool goesOn = from.chain() == m_last;
     const Stats before = goesOn ? m_stats : Stats{};
     m_stats = {};
     m_movedBefore.swap(m_moved);
     if (!goesOn)
-        m_movedBefore.assign(from.items().size(), 0.0f);
-    m_moved.assign(to.items().size(), 0.0f);
+        m_movedBefore.assign(from.items().size(), {});
+    m_moved.assign(to.items().size(), {});
     m_last = to.chain();
-    findModels(from, m_modelsFrom);
-    findModels(to, m_modelsTo);
+    findObjects(from, m_from);
+    findObjects(to, m_to);
 
     findAnchors(from, to);
     uint32_t nextFrom = 0u, nextTo = 0u;
     for (const Anchor &anchor : m_anchors) {
-        align(from, to, nextFrom, anchor.from, nextTo, anchor.to);
+        align(from, to, nextFrom, anchor.from, nextTo, anchor.to, false);
         pair(from, to, anchor.from, anchor.to);
         nextFrom = anchor.from + 1u;
         nextTo = anchor.to + 1u;
     }
     align(from, to, nextFrom, static_cast<uint32_t>(from.runs().size()), nextTo,
-          static_cast<uint32_t>(to.runs().size()));
+          static_cast<uint32_t>(to.runs().size()), false);
+    alignLayers(from, to);
+    m_stats.lostRuns = static_cast<uint32_t>(std::count(m_pairing.partner.begin(), m_pairing.partner.end(), kNone));
 
     m_stats.matrices = static_cast<uint32_t>(m_found.views.size() + m_found.models.size());
     m_stats.values = static_cast<uint32_t>(m_found.size()) - m_stats.matrices;
@@ -332,6 +417,57 @@ void DisplayListBlend::build(const DisplayList &from, const DisplayList &to) {
     place(m_found.depths, 4u, m_placed.depths);
     place(m_found.views, 80u, m_placed.views);
     place(m_found.models, 64u, m_placed.models);
+    moveOlder(from, to);
+}
+
+// All layers are wiped and copied alike, so what was drawn there has to tell
+// which one is which. That is known by now.
+void DisplayListBlend::alignLayers(const DisplayList &from, const DisplayList &to) {
+    constexpr uint32_t kNone = DisplayListMerge::kNone;
+    struct Tie {
+        uint32_t from, to, runs;
+    };
+    std::vector<Tie> ties;
+    for (uint32_t run = 0u; run < to.runs().size(); ++run) {
+        const uint32_t partner = m_pairing.partner[run], now = m_to.layers[run];
+        const uint32_t before = partner != kNone ? m_from.layers[partner] : kNone;
+        if (before == kNone || now == kNone)
+            continue;
+        if (ties.empty() || ties.back().from != before || ties.back().to != now)
+            ties.push_back({before, now, 0u});
+        ++ties.back().runs;
+    }
+    // One goes with one, or it might be wiped in one place and copied from
+    // another.
+    std::stable_sort(ties.begin(), ties.end(), [](const Tie &a, const Tie &b) { return a.runs > b.runs; });
+    for (const Tie &tie : ties)
+        if (m_layers[tie.to] == kNone && std::find(m_layers.begin(), m_layers.end(), tie.from) == m_layers.end())
+            m_layers[tie.to] = tie.from;
+    m_pairing.eachGap([&](uint32_t first, uint32_t last, uint32_t begin, uint32_t end) {
+        while (first < last && !m_from.onlyLayer(first))
+            ++first;
+        while (first < last && !m_from.onlyLayer(last - 1u))
+            --last;
+        while (begin < end && !m_to.onlyLayer(begin))
+            ++begin;
+        while (begin < end && !m_to.onlyLayer(end - 1u))
+            --end;
+        align(from, to, first, last, begin, end, true);
+    });
+    // Whatever found no partner has to go along all the same. A layer ends with
+    // a copy, and all of its copies are of one place.
+    for (const Tie &tie : ties) {
+        if (m_layers[tie.to] != tie.from)
+            continue;
+        if (m_pairing.partner[tie.to] == kNone)
+            blendRun(from, to, tie.from, tie.to);
+        uint32_t copy = tie.from;
+        while (copy + 1u < from.runs().size() && m_from.layers[copy + 1u] == tie.from)
+            ++copy;
+        for (uint32_t run = tie.to; run < to.runs().size() && m_to.layers[run] == tie.to; ++run)
+            if (m_pairing.partner[run] == kNone && from.runs()[copy].alike(to.runs()[run]))
+                blendRun(from, to, copy, run);
+    }
 }
 
 // What has no partner is gone, unless it only changed its turn (what comes near
@@ -341,7 +477,6 @@ void DisplayListBlend::findGone(const DisplayList &from, const DisplayList &to) 
     constexpr uint32_t kNone = DisplayListMerge::kNone;
     const auto &a = from.runs(), &b = to.runs();
     std::vector<uint8_t> &gone = m_pairing.gone;
-    gone.assign(a.size(), 1u);
     std::vector<std::pair<uint32_t, uint32_t>> fresh;  // meshes by address
     for (uint32_t run = 0u; run < b.size(); ++run) {
         if (m_pairing.partner[run] != kNone)
@@ -362,7 +497,7 @@ void DisplayListBlend::findGone(const DisplayList &from, const DisplayList &to) 
         }
     };
     m_pairing.eachGap([&](uint32_t first, uint32_t last, uint32_t begin, uint32_t end) {
-        eachObject(m_modelsFrom, first, last, [&](uint32_t object, uint32_t next) {
+        eachObject(m_from.models, first, last, [&](uint32_t object, uint32_t next) {
             bool there = false;
             for (uint32_t run = object; run < next && !there; ++run) {
                 const auto range = std::equal_range(
@@ -372,14 +507,109 @@ void DisplayListBlend::findGone(const DisplayList &from, const DisplayList &to) 
                     return sameObject(from, to, run, other.second);
                 });
             }
-            if (m_modelsFrom[object] != kNone)
-                eachObject(m_modelsTo, begin, end, [&](uint32_t other, uint32_t) {
-                    there |= sameObject(from, to, object, other);
+            if (m_from.models[object] != kNone)
+                eachObject(m_to.models, begin, end, [&](uint32_t other, uint32_t stop) {
+                    const auto mesh = [&](const DisplayList::Run &run) { return to.items()[run.first].mesh(); };
+                    there |= sameObject(from, to, object, other) && std::any_of(b.begin() + other, b.begin() + stop, mesh);
                 });
             if (there)
                 std::fill(gone.begin() + object, gone.begin() + next, uint8_t{0u});
         });
     });
+    // A layer is only wiped and copied again if all that was drawn there is
+    // gone, and not while another one is in use: they share the memory.
+    uint32_t here = 0u;  // where it would come back
+    eachObject(m_from.layers, 0u, static_cast<uint32_t>(a.size()), [&](uint32_t layer, uint32_t next) {
+        if (m_from.layers[layer] == kNone)
+            return;
+        for (uint32_t run = here; run < b.size(); ++run) {
+            const uint32_t partner = m_pairing.partner[run];
+            if (partner != kNone && partner > layer)
+                break;
+            here = partner != kNone ? run + 1u : here;
+        }
+        const bool inUse = here != 0u && here < b.size() && m_to.layers[here] != kNone &&
+                           m_to.layers[here] == m_to.layers[here - 1u];
+        bool there = false;
+        for (uint32_t run = layer; run < next && !there; ++run)
+            there = gone[run] == 0u && from.items()[a[run].first].mesh();
+        for (uint32_t run = layer; run < next && (there || inUse); ++run)
+            if (!there || m_from.onlyLayer(run))
+                gone[run] = 0u;
+    });
+}
+
+// A figure is drawn in pieces, each with a matrix of its own. One that was put
+// back goes on with the piece next to it, or it would hang in the air. Without
+// one it goes on as it did before, and what stood still stays.
+void DisplayListBlend::moveOlder(const DisplayList &from, const DisplayList &to) {
+    const auto places = [](const DisplayList::Item &item) {
+        const VuBlock block = vuBlock(item);
+        return block == VuBlock::Model || block == VuBlock::Bones;
+    };
+    // What the others do, without the scenery.
+    bool searched = false;
+    const auto findSteps = [&] {
+        searched = true;
+        m_steps.clear();
+        for (uint32_t run = 0u; run < to.runs().size(); ++run) {
+            if (m_pairing.partner[run] == DisplayListMerge::kNone)
+                continue;
+            const DisplayList::Run &a = from.runs()[m_pairing.partner[run]], &b = to.runs()[run];
+            for (uint32_t i = 0u; i < b.count; ++i) {
+                const DisplayList::Item &x = from.items()[a.first + i], &y = to.items()[b.first + i];
+                if (!places(y) || (lengthOf(m_movedBefore[a.first + i]) == 0.0f &&
+                                   std::memcmp(from.data(x), to.data(y), y.size) == 0))
+                    continue;
+                for (uint32_t at = 0u; at < y.size; at += 64u)
+                    m_steps.push_back({load<std::array<float, 16>>(from.data(x) + at),
+                                       load<std::array<float, 16>>(to.data(y) + at)});
+            }
+        }
+    };
+    const auto next = [&](const std::array<float, 16> &piece, const Point &before) {
+        const Step *nearest = nullptr;
+        float least = kSameFigure;
+        for (const Step &step : m_steps) {
+            float apart = distance(&step.from[12], &piece[12]);
+            for (size_t axis = 0u; axis < 12u && apart < least; axis += 4u)
+                apart += 0.1f * distance(&step.from[axis], &piece[axis]);
+            if (apart < least) {
+                least = apart;
+                nearest = &step;
+            }
+        }
+        std::array<float, 16> moved = piece;
+        if (nearest)
+            moved = carriedAlong(piece, nearest->from, nearest->to);
+        else if (lengthOf(before) <= kFarthestAlone)
+            for (size_t k = 0u; k < 3u; ++k)
+                moved[12u + k] += before[k];
+        const bool finite = std::all_of(moved.begin(), moved.end(), [](float value) { return std::isfinite(value); });
+        return finite ? moved : piece;
+    };
+
+    for (const DisplayListMerge::Stretch &stretch : m_merge.older()) {
+        auto run = std::lower_bound(from.runs().begin(), from.runs().end(), stretch.begin,
+                                    [](const DisplayList::Run &other, uint32_t begin) { return other.begin < begin; });
+        for (; run != from.runs().end() && run->begin - stretch.begin < stretch.size; ++run) {
+            for (uint32_t i = run->first; i < run->first + run->count; ++i) {
+                const DisplayList::Item &item = from.items()[i];
+                if (!places(item) || lengthOf(m_movedBefore[i]) == 0.0f)
+                    continue;
+                if (!searched)
+                    findSteps();
+                for (uint32_t at = 0u; at < item.size; at += 64u) {
+                    const auto piece = load<std::array<float, 16>>(from.data(item) + at);
+                    const std::array<float, 16> moved = next(piece, m_movedBefore[i]);
+                    Matrix model{item.offset + at + stretch.at - stretch.begin, {}, {}};
+                    std::copy(piece.begin(), piece.end(), model.from.begin());
+                    std::copy(moved.begin(), moved.end(), model.to.begin());
+                    m_placed.models.push_back(model);
+                }
+            }
+        }
+    }
 }
 
 // Every value goes where its bytes went, and a second time if they did.
@@ -437,32 +667,38 @@ DisplayListBlend::Place DisplayListBlend::placeOf(const DisplayList &list, const
     return {};
 }
 
+uint64_t DisplayListBlend::stripsIn(const DisplayList &list, const DisplayList::Run &run) {
+    const DisplayList::Item &item = list.items()[run.first];
+    return run.count == 1u && !run.within && item.packet() ? Strips(list.data(item), item.size).kind : 0u;
+}
+
 DisplayListBlend::Token DisplayListBlend::describe(const DisplayList &list, const DisplayList::Run &run) {
     Token token;
     token.place = placeOf(list, run);
+    token.strips = stripsIn(list, run);
     token.content = kHashSeed;
     for (uint32_t i = 0u; i < run.count; ++i) {
         const DisplayList::Item &item = list.items()[run.first + i];
         token.mesh |= item.mesh();
         token.lights |= item.inputs() && item.immediate() == kLights;
         token.content = hashOf(list.data(item), item.size, token.content);
-        if (run.count == 1u && !run.within && item.packet())
-            token.strips = Strips(list.data(item), item.size).kind;
     }
     return token;
 }
 
 // Lines up runs [from0, from1) with [to0, to1), which have no common order
 // of unique addresses to go by: instances of one mesh, and lone packets.
+// Either what is there for a layer only, or all the others.
 void DisplayListBlend::align(const DisplayList &from, const DisplayList &to, uint32_t from0, uint32_t from1,
-                             uint32_t to0, uint32_t to1) {
+                             uint32_t to0, uint32_t to1, bool layers) {
     const auto &a = from.runs(), &b = to.runs();
+    const auto together = [&](uint32_t i, uint32_t j) { return layers ? sameLayer(i, j) : sameObject(from, to, i, j); };
     // Runs at both ends that are the same byte for byte pair up at no cost, and
     // there is always a best alignment that does so.
     const auto identical = [&](uint32_t i, uint32_t j) {
         const DisplayList::Run &x = a[i], &y = b[j];
         if (!x.alike(y) || m_fixedFrom[i] != m_fixedTo[j] ||
-            (m_fixedTo[j] != Fixed::No && from.source(x) != to.source(y)) || !sameObject(from, to, i, j))
+            (m_fixedTo[j] != Fixed::No && from.source(x) != to.source(y)) || !together(i, j))
             return false;
         for (uint32_t k = 0u; k < y.count; ++k) {
             const DisplayList::Item &p = from.items()[x.first + k], &q = to.items()[y.first + k];
@@ -481,36 +717,37 @@ void DisplayListBlend::align(const DisplayList &from, const DisplayList &to, uin
         same(from1 - 1u, to1 - 1u);
     const size_t rows = from1 - from0, columns = to1 - to0;
     m_stats.largestGap = std::max(m_stats.largestGap, static_cast<uint32_t>(rows * columns));
-    if (rows == 0u || columns == 0u || rows * columns > kMostCells) {
-        m_stats.lostRuns += static_cast<uint32_t>(columns);
+    if (rows == 0u || columns == 0u || rows * columns > kMostCells)
         return;
-    }
 
     // A run with a fixed address needs no description.
     const auto describeAll = [](const DisplayList &list, const std::vector<Fixed> &fixed, uint32_t first,
                                 uint32_t last, std::vector<Token> &tokens) {
         tokens.assign(last - first, {});
         const uint32_t runs = static_cast<uint32_t>(list.runs().size());
-        const auto isModel = [&](uint32_t run) {
-            return vuBlock(list.items()[list.runs()[run].first]) == VuBlock::Model;
+        const auto item = [&](uint32_t run) -> const DisplayList::Item & {
+            return list.items()[list.runs()[run].first];
         };
+        const auto isModel = [&](uint32_t run) { return vuBlock(item(run)) == VuBlock::Model; };
+        const auto isMesh = [&](uint32_t run) { return fixed[run] != Fixed::No && item(run).mesh(); };
         uint32_t next = last, nextModel = last;
-        while (next < runs && fixed[next] == Fixed::No)
+        while (next < runs && !isMesh(next))
             ++next;
         while (nextModel < runs && !isModel(nextModel))
             ++nextModel;
-        uint32_t object = next < runs ? list.source(list.runs()[next]) : 0u;
-        uint32_t model = nextModel < runs ? list.runs()[nextModel].first : DisplayListMerge::kNone;
+        uint32_t mesh = next < runs ? list.source(list.runs()[next]) : 0u;
+        uint32_t model = nextModel < runs ? nextModel : DisplayListMerge::kNone;
         for (uint32_t run = last; run-- > first;) {
-            if (fixed[run] != Fixed::No) {
-                object = list.source(list.runs()[run]);
+            if (isMesh(run))
+                mesh = list.source(list.runs()[run]);
+            if (fixed[run] != Fixed::No)
                 continue;
-            }
-            tokens[run - first] = describe(list, list.runs()[run]);
-            tokens[run - first].object = object;
-            tokens[run - first].model = model;
+            Token &token = tokens[run - first];
+            token = describe(list, list.runs()[run]);
+            token.object = mesh;
+            token.model = model;
             if (isModel(run))
-                model = list.runs()[run].first;
+                model = run;
         }
     };
     describeAll(from, m_fixedFrom, from0, from1, m_tokensFrom);
@@ -527,8 +764,8 @@ void DisplayListBlend::align(const DisplayList &from, const DisplayList &to, uin
             return kRefused;
         // Two matrices are compared by how far they are apart. A mesh drawn
         // once in each list, and at the same point, was put somewhere else.
-        if (y.place.space != Place::Space::World && m_fixedTo[j] != Fixed::MeshDrawnOnce &&
-            !sameObject(from, to, i, j))
+        if ((layers || (y.place.space != Place::Space::World && m_fixedTo[j] != Fixed::MeshDrawnOnce)) &&
+            !together(i, j))
             return kRefused;
         if (fixed || x.content == y.content)
             return 0.0f;
@@ -536,7 +773,7 @@ void DisplayListBlend::align(const DisplayList &from, const DisplayList &to, uin
             return kOtherMesh;
         if (x.place.space != y.place.space)
             return kRefused;
-        const float other = x.object == y.object ? 0.0f : kOtherObject;
+        const float other = layers || x.object == y.object ? 0.0f : kOtherObject;
         if (y.place.space == Place::Space::None) {
             // Lights are there for the object behind them.
             return y.lights && !sameModel(from, to, x.model, y.model) ? kRefused : kChanged + other;
@@ -565,19 +802,21 @@ void DisplayListBlend::align(const DisplayList &from, const DisplayList &to, uin
     }
 
     // m_costs[c]: the least cost of lining up the rows so far with the first c
-    // columns. m_moves says how each cell was reached.
+    // columns. m_moves says how each cell was reached. In whole numbers what
+    // costs the same stays the same, and the setup next to a mesh is taken.
     enum : uint8_t { Both, SkipFrom, SkipTo };
-    m_costs.assign(columns + 1u, 0.0f);
+    const auto whole = [](float value) { return static_cast<int64_t>(value * 1024.0f + 0.5f); };
+    m_costs.assign(columns + 1u, 0);
     m_moves.resize(rows * columns);
     for (size_t c = 0u; c < columns; ++c)
-        m_costs[c + 1u] = m_costs[c] + leftOut(m_fixedTo[to0 + c]);
+        m_costs[c + 1u] = m_costs[c] + whole(leftOut(m_fixedTo[to0 + c]));
     for (size_t r = 0u; r < rows; ++r) {
-        const float skipFrom = leftOut(m_fixedFrom[from0 + r]);
-        float diagonal = m_costs[0];
+        const int64_t skipFrom = whole(leftOut(m_fixedFrom[from0 + r]));
+        int64_t diagonal = m_costs[0];
         m_costs[0] += skipFrom;
         for (size_t c = 0u; c < columns; ++c) {
-            const float skipTo = leftOut(m_fixedTo[to0 + c]);
-            float best = diagonal + cost(r, c);
+            const int64_t skipTo = whole(leftOut(m_fixedTo[to0 + c]));
+            int64_t best = diagonal + whole(cost(r, c));
             uint8_t move = Both;
             if (m_costs[c + 1u] + skipFrom < best) {
                 best = m_costs[c + 1u] + skipFrom;
@@ -597,12 +836,9 @@ void DisplayListBlend::align(const DisplayList &from, const DisplayList &to, uin
         const uint8_t move = m_moves[(r - 1u) * columns + c - 1u];
         if (move == Both)
             pair(from, to, from0 + static_cast<uint32_t>(r) - 1u, to0 + static_cast<uint32_t>(c) - 1u);
-        else if (move == SkipTo)
-            ++m_stats.lostRuns;
         r -= move != SkipTo;
         c -= move != SkipFrom;
     }
-    m_stats.lostRuns += static_cast<uint32_t>(c);
 }
 
 // ---------------------------------------------------------------------------
@@ -610,8 +846,13 @@ void DisplayListBlend::align(const DisplayList &from, const DisplayList &to, uin
 // ---------------------------------------------------------------------------
 
 void DisplayListBlend::pair(const DisplayList &from, const DisplayList &to, uint32_t fromRun, uint32_t toRun) {
-    m_pairing.partner[toRun] = fromRun;
     ++m_stats.pairedRuns;
+    m_pairing.partner[toRun] = blendRun(from, to, fromRun, toRun) ? fromRun : DisplayListMerge::kNone;
+}
+
+// Whether it is still the same thing.
+bool DisplayListBlend::blendRun(const DisplayList &from, const DisplayList &to, uint32_t fromRun, uint32_t toRun) {
+    bool same = true;
     const DisplayList::Run &a = from.runs()[fromRun], &b = to.runs()[toRun];
     for (uint32_t i = 0u; i < b.count; ++i) {
         const DisplayList::Item &x = from.items()[a.first + i], &y = to.items()[b.first + i];
@@ -629,9 +870,9 @@ void DisplayListBlend::pair(const DisplayList &from, const DisplayList &to, uint
             m_pairing.blended[toRun] = 0u;
         }
         // One went and another came.
-        if (m_moved[b.first + i] > reach(a.first + i))
-            m_pairing.partner[toRun] = DisplayListMerge::kNone;
+        same &= lengthOf(m_moved[b.first + i]) <= reach(a.first + i);
     }
+    return same;
 }
 
 bool DisplayListBlend::blendFloat(const uint8_t *from, const uint8_t *to, uint32_t offset, float limit) {
@@ -645,17 +886,20 @@ bool DisplayListBlend::blendFloat(const uint8_t *from, const uint8_t *to, uint32
 }
 
 bool DisplayListBlend::blendItem(const uint8_t *from, const uint8_t *to, const DisplayList::Item &item, float reach,
-                                 float &moved) {
+                                 Point &moved) {
     if (item.packet())
         return blendPacket(from, to, item) || blendStrips(from, item.size, to, item);
     // Limbs swing, so what the whole body did is what its slowest bone did.
     const auto jumped = [&] {
-        moved = std::numeric_limits<float>::max();
-        for (uint32_t at = 48u; at < item.size; at += 64u)
-            moved = std::min(moved, distance(load<std::array<float, 3>>(from + at).data(),
-                                             load<std::array<float, 3>>(to + at).data()));
-        m_stats.jumps += moved > reach ? 1u : 0u;
-        return moved > reach;
+        moved = {std::numeric_limits<float>::max()};
+        for (uint32_t at = 48u; at < item.size; at += 64u) {
+            const Point a = load<Point>(from + at), b = load<Point>(to + at);
+            if (distance(a.data(), b.data()) < lengthOf(moved))
+                moved = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        }
+        const bool elsewhere = lengthOf(moved) > reach;
+        m_stats.jumps += elsewhere ? 1u : 0u;
+        return elsewhere;
     };
     const VuBlock block = vuBlock(item);
     const auto blendFloats = [&](float limit) {

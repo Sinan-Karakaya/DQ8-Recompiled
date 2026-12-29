@@ -90,7 +90,7 @@ private:
     uint32_t m_copied = 0u;  // so much of `to`
     std::vector<uint8_t> m_bytes;
     std::vector<Stretch> m_newer, m_again, m_older;
-    std::vector<uint64_t> m_textures;
+    std::vector<uint32_t> m_blocks;
 };
 
 } // namespace dq8::gfx

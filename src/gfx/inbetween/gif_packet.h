@@ -19,6 +19,7 @@ inline constexpr uint32_t kRgbaq = 0x01u, kSt = 0x02u, kUv = 0x03u, kXyzf2 = 0x0
 inline constexpr uint32_t kXyzf3 = 0x0cu, kXyz3 = 0x0du, kAddressData = 0x0eu;
 inline constexpr uint32_t kTex0 = 0x06u, kTex0Other = 0x07u, kClampOther = 0x09u;
 inline constexpr uint32_t kTex1 = 0x14u, kTexflush = 0x3fu, kScissor1 = 0x40u, kScissor2 = 0x41u;
+inline constexpr uint32_t kFrame = 0x4cu, kFrameOther = 0x4du;
 inline constexpr uint32_t kBitbltbuf = 0x50u;  // here and above: transfers and signals
 inline constexpr uint32_t kTrxdir = 0x53u, kWithinMemory = 2u;  // from GS memory to GS memory
 

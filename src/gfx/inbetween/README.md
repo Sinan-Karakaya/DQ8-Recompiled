@@ -47,8 +47,14 @@ takes to have them ready, 1 to 33 ms, which adapts.
   wiped in and out with, too.
 
 Things that look alike are told apart by their model matrix, and lights by the
-object they shine on. An object that leaves the screen is missing from the newer
-frame, so it is put back in and stays until the step ends.
+object they shine on. A figure is drawn into a layer: a rectangle of that is
+wiped before, and copied to the picture after. All layers are wiped and copied
+alike, so they are told apart last, by what was drawn into them.
+
+An object that leaves the screen is missing from the newer frame, so it is put
+back in until the step ends. A figure leaves piece by piece. Such a piece goes on
+with the one next to it, or as it went before if there is none, and what stood
+still stays where it is.
 
 Anything else that differs is drawn as it is in the newer frame. So is whatever
 moves further than an object plausibly does in one frame, and an animated

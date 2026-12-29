@@ -425,7 +425,7 @@ struct Box {
 
 // A rectangle the way the game wipes one: in sprites 32 pixels wide, and one
 // for the rest.
-DisplayList wipe(const Box &box, uint32_t source, uint32_t primitive = 0x106u) {
+std::vector<uint32_t> strips(const Box &box, uint32_t primitive = 0x106u) {
     std::vector<uint32_t> words;
     const uint32_t sprites = (box.right - box.left + 31u) / 32u;
     tag(words, sprites * 2u + 2u, {0xeu});
@@ -435,15 +435,18 @@ DisplayList wipe(const Box &box, uint32_t source, uint32_t primitive = 0x106u) {
         words.insert(words.end(), {std::min(x + 32u, box.right) * 16u | box.bottom << 20u, 0u, 0x05u, 0u});
     }
     words.insert(words.end(), {0u, 0u, 0x3fu, 0u});
+    return words;
+}
+DisplayList wipe(const Box &box, uint32_t source, uint32_t primitive = 0x106u) {
     ChainWriter list;
-    list.at(source).direct(words);
+    list.at(source).direct(strips(box, primitive));
     return DisplayList(list.chain);
 }
 
-// What the sprites of such a list cover, if each begins where the last ended.
-std::optional<Box> wiped(const std::vector<uint8_t> &bytes) {
+// What the sprites of such a packet cover, if each begins where the last ended.
+std::optional<Box> wiped(const std::vector<uint8_t> &bytes, size_t packet = 4u) {
     std::optional<Box> all;
-    for (size_t at = 4u + 32u; at + 48u <= bytes.size(); at += 32u) {
+    for (size_t at = packet + 32u; at + 48u <= bytes.size(); at += 32u) {
         const auto number = [&](size_t offset) { return uint32_t{load<uint16_t>(bytes.data() + at + offset)} / 16u; };
         const Box one{number(0u), number(2u), number(16u), number(18u)};
         if (all && (one.left != all->right || one.top != all->top || one.bottom != all->bottom))
@@ -579,12 +582,18 @@ struct Actor {
     uint32_t parts = 1u;                           // that share one setup
     bool here = true;
     bool own = false;                              // brings its texture along
+    float yaw = 0.0f;
+    bool bone = false;                             // moves by one, not by its own matrix
+    std::optional<Box> layer{};                    // so much of one is wiped, drawn in and copied
+    uint32_t copies = 1u;                          // of the layer
+    bool joins = false;                            // is drawn into the layer of the one before
 };
 
 // A scene the way DQ8 sends one. Programs and lights come only when they
 // change; textures always, in sets that all go to the same place.
 struct Stage {
     static constexpr uint32_t kTexture = 0x2a00u, kPalette = 0x3f7cu;
+    static constexpr uint64_t kPicture = 0x80000u, kLayer = 0x80150u;
 
     std::vector<Actor> actors;
     Point eye{};
@@ -600,18 +609,46 @@ struct Stage {
             fresh().direct({4u | 0x8000u, 2u << 26u, 0u, 0u});
             list.at(0x900000u + image * 0x100u).direct(std::vector<uint32_t>(16u, image));
         };
+        const auto wipe = [&](const Box &box) {
+            fresh().direct(registers({{0x4cu, kLayer}, {0x47u, 0x30002u}}));
+            fresh().direct(strips(box));
+            fresh().direct(registers({{0x4cu, kLayer}, {0x47u, 0x70000u}}));
+            program = UINT32_MAX;
+        };
+        const auto copy = [&](const Box &box, uint32_t copies) {
+            std::array<float, 20> corners{};
+            corners[0] = static_cast<float>(box.left), corners[1] = static_cast<float>(box.top);
+            corners[4] = static_cast<float>(box.right), corners[5] = static_cast<float>(box.bottom);
+            fresh().direct(registers({{0x4cu, kPicture}, {0x47u, 0x3000du}}));
+            list.at(0x770000u).code(dq8::test::kRectangleStart, 8u, 7u);
+            for (; copies != 0u; --copies)
+                fresh().unpack(0x8cu, corners).word(kSetup | dq8::test::kRectangleStart);
+            fresh().direct(registers({{0x4cu, kPicture}, {0x47u, 0x70000u}}));
+            program = UINT32_MAX;
+        };
         fresh().word(kVifStcycl << 24u | 0x101u).unpack(0x18u, viewFrom(eye, 0.0f));
         for (uint32_t set = 0u; set < 3u; ++set) {
             upload(kTexture, look + set * 2u);
             upload(kPalette, look + set * 2u + 1u);
+            const Actor *first = nullptr, *open = nullptr;  // of those in one layer
             for (const Actor &actor : actors) {
+                if (!actor.joins)
+                    first = &actor;
                 if (!actor.here || actor.set != set)
                     continue;
+                if (open && open != first) {
+                    copy(*open->layer, open->copies);
+                    open = nullptr;
+                }
                 if (actor.own)
                     upload(kTexture, 100u + actor.mesh);
                 if (lights != actor.lights)
                     fresh().unpack(0x1eu, std::vector<float>(88u, lights = actor.lights));
-                fresh().unpack(0x3cu, Object{0u, actor.at}.matrix()).word(kSetup);
+                if (first->layer && !open)
+                    wipe(*(open = first)->layer);
+                fresh().unpack(0x3cu, Object{0u, actor.at, actor.yaw}.matrix()).word(kSetup);
+                if (actor.bone)
+                    fresh().unpack(0x380u, Object{0u, actor.at, actor.yaw}.matrix());
                 fresh().unpack(0x51u, std::array{0.0f, 0.0f, 0.0f, 1.0f});
                 if (program != actor.program) {
                     program = actor.program;
@@ -626,6 +663,8 @@ struct Stage {
                         .word(kMscnt);
                 }
             }
+            if (open)
+                copy(*open->layer, open->copies);
         }
         return DisplayList(list.chain);
     }
@@ -738,6 +777,16 @@ void departures() {
     after.actors[1].here = false;
     require(step("in a row") == Sights{{7u, 0.0f}, {7u, 100.0f}, {7u, 200.0f}}, "each is told from the others");
 
+    // A figure of four pieces, all set up alike, without any of them.
+    before.actors = {{.mesh = 1u}, {.mesh = 2u}, {.mesh = 3u}, {.mesh = 4u}};
+    for (uint32_t gone = 1u; gone < 16u; ++gone) {
+        after.actors = before.actors;
+        for (uint32_t piece = 0u; piece < 4u; ++piece)
+            after.actors[piece].here = (gone >> piece & 1u) == 0u;
+        require(step("without pieces") == Sights{{1u, 0.0f}, {2u, 0.0f}, {3u, 0.0f}, {4u, 0.0f}},
+                "a figure stays whole, whatever leaves the screen first");
+    }
+
     before.actors = after.actors = three;
     before.actors[1].parts = 3u;
     require(step("without details") == Sights{{1u, 0.0f}, {2u, 100.0f}, {18u, 100.0f}, {34u, 100.0f}, {3u, 200.0f}},
@@ -776,6 +825,177 @@ void departures() {
     after.look = 0u;
     before.actors[1].own = true;
     require(step("with its own texture").size() == 2u, "or was only there for them");
+}
+
+// A piece of a figure that has left the screen goes on with the others, even
+// when they turn. What is alone goes on as it did, and what stands stays.
+void companions() {
+    const auto stage = [](float figure, float yaw, float alone) {
+        const Point beside{figure + 4.0f * std::cos(yaw), 0, -4.0f * std::sin(yaw)};
+        return Stage{.actors = {{.mesh = 1u, .at = {8, 0, 3}},
+                                {.mesh = 2u, .at = {figure, 0, 0}, .yaw = yaw},
+                                {.mesh = 3u, .at = beside, .yaw = yaw},
+                                {.mesh = 4u, .at = beside, .yaw = yaw, .bone = true},
+                                {.mesh = 5u, .at = {alone, 0, 0}},
+                                {.mesh = 6u, .at = {900, 0, 0}}}};
+    };
+    const Stage last = stage(14.0f, 0.5f, 520.0f);
+    Stage left = last;
+    for (const size_t gone : {0u, 2u, 3u, 4u})
+        left.actors[gone].here = false;
+    const DisplayList first = stage(0.0f, 0.0f, 500.0f).frame(0u), second = stage(6.0f, 0.0f, 510.0f).frame(1u);
+    DisplayListBlend blend;
+    blend.build(first, second);
+    blend.build(second, left.frame(2u));
+    requireFaithful(blend, second, left.frame(2u), "on the way");
+
+    const std::vector<Draw> there = drawn(blend.at(1.0f));
+    require(seen(there).size() == 6u, "nobody is left behind");
+    size_t next = 0u;
+    for (const Draw &draw : there) {
+        if (draw.start != dq8::test::kGoesOn)
+            continue;
+        const Actor &actor = last.actors[next++];
+        const std::array<float, 16> wanted = Object{0u, actor.at, actor.yaw}.matrix();
+        for (const uint32_t row : {0u, 1u, 2u, 3u}) {
+            const Point there = {wanted[row * 4u], wanted[row * 4u + 1u], wanted[row * 4u + 2u]};
+            require(near(vector(draw, 0x3cu + row), there), "piece " + std::to_string(actor.mesh) + " is at " +
+                                                                text(vector(draw, 0x3cu + row)) + ", not " + text(there));
+            if (actor.bone)
+                require(near(load<Point>(draw.memory->inputs.value[0x380u + row].data()), there), "and so are its bones");
+        }
+    }
+    blend.build(second, left.frame(2u));
+    require(seen(drawn(blend.at(0.5f)))[4] == Sight{5u, 510.0f}, "after a cut there is no telling how it moved");
+}
+
+// A character is drawn into a layer: a rectangle of that is wiped before, and
+// copied to the picture after, more than once for an outline. Some are drawn
+// together. Whoever goes, all of this has to stay together.
+void layers() {
+    DisplayListBlend blend;
+    const auto edges = [](const Box &box) {
+        return std::array{static_cast<float>(box.left), static_cast<float>(box.top), static_cast<float>(box.right),
+                          static_cast<float>(box.bottom)};
+    };
+    // `parting`: nobody comes while others go, so there is room for everyone.
+    const auto check = [&](const Stage &before, const Stage &after, const std::string &when, bool parting) {
+        const DisplayList from = before.frame(0u), to = after.frame(1u);
+        blend.build(from, to);
+        requireFaithful(blend, from, to, when);
+        const auto figureOf = [&](size_t who) {
+            while (before.actors[who].joins)
+                --who;
+            return who;
+        };
+        struct Figure {
+            bool then = false, now = false;
+            std::vector<size_t> all;
+        };
+        std::map<size_t, Figure> figures;
+        for (size_t i = 0u; i < before.actors.size(); ++i) {
+            const bool then = before.actors[i].here, now = after.actors[i].here;
+            if (!before.actors[figureOf(i)].layer || (!then && !now))
+                continue;
+            Figure &figure = figures[figureOf(i)];
+            figure.then |= then;
+            figure.now |= now;
+            figure.all.push_back(i);
+        }
+        for (const float t : {0.0f, 0.3f, 0.9f, 1.0f}) {
+            std::optional<Box> clean;
+            std::vector<size_t> inside;
+            std::map<size_t, uint32_t> copies;
+            bool open = false;
+            for (const Draw &draw : drawn(blend.at(t))) {
+                if (draw.start == dq8::test::kPacketDraw) {
+                    clean = wiped(draw.what, 0u);
+                    inside.clear();
+                    open = true;
+                } else if (draw.start == dq8::test::kGoesOn) {
+                    const uint32_t mesh = static_cast<uint32_t>(load<float>(draw.what.data() + 4)) % 16u;
+                    size_t who = 0u;
+                    while (before.actors[who].mesh != mesh || !near(before.actors[who].at, vector(draw, 0x3fu)))
+                        ++who;
+                    if (!open) {
+                        clean.reset();
+                        inside.clear();
+                    }
+                    if (inside.empty() || inside.back() != who)
+                        inside.push_back(who);
+                } else if (draw.start == dq8::test::kRectangleStart) {
+                    open = false;
+                    const std::string at = when + " at " + std::to_string(t);
+                    const Point begin = load<Point>(draw.memory->inputs.value[0x8cu].data()),
+                                end = load<Point>(draw.memory->inputs.value[0x8du].data());
+                    const std::array copied{begin[0], begin[1], end[0], end[1]};
+                    for (size_t edge = 0u; edge < 4u; ++edge)
+                        require(clean && near(edges(*clean)[edge], copied[edge], 1.0f), at + ", only what was wiped is copied");
+                    if (!parting)
+                        continue;
+                    const size_t first = figureOf(inside.at(0u));
+                    const Figure &figure = figures.at(first);
+                    ++copies[first];
+                    const std::string whose = at + ", the layer of " + std::to_string(first);
+                    require(inside == figure.all, whose + " has everyone who belongs there");
+                    const auto x = edges(*(figure.then ? before : after).actors[first].layer),
+                               y = edges(*(figure.now ? after : before).actors[first].layer);
+                    for (size_t edge = 0u; edge < 4u; ++edge)
+                        require(near(copied[edge], x[edge] * (1.0f - t) + y[edge] * t, 0.1f), whose + " is copied where it belongs");
+                }
+            }
+            if (!parting)
+                continue;
+            require(copies.size() == figures.size(), when + ", everyone is copied");
+            for (const auto &[first, count] : copies)
+                require(count == (figures.at(first).now ? after : before).actors[first].copies,
+                        when + ", " + std::to_string(first) + " is copied as often as it was");
+        }
+    };
+
+    // The rectangle of the second comes closer to where that of the first was.
+    Stage before{.actors = {{.mesh = 1u, .layer = Box{324u, 0u, 512u, 448u}},
+                            {.mesh = 2u, .layer = Box{239u, 0u, 512u, 176u}}}};
+    Stage after = before;
+    after.actors[0].here = false;
+    after.actors[1].layer = Box{450u, 0u, 512u, 116u};
+    check(before, after, "when a figure leaves", true);
+
+    // Three figures of two pieces each, all different or all alike.
+    Random random(3u);
+    for (int round = 0; round < 2000; ++round) {
+        const std::string when = "in round " + std::to_string(round);
+        const bool parting = round < 1000;
+        const uint32_t kinds = random(), dark = random();
+        before.actors.clear();
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            Actor actor{.mesh = round % 2 == 0 ? i : i % 2u, .at = {static_cast<float>(i / 2u) * 100.0f, 0, 0}};
+            actor.lights = static_cast<float>(dark >> i / 2u & 1u);
+            actor.program = kinds >> actor.mesh & 1u;
+            actor.parts = 1u + (kinds >> (actor.mesh + 8u) & 1u);
+            actor.bone = (kinds >> (actor.mesh + 16u) & 1u) != 0u;
+            if (random() % 4u != 0u) {
+                const uint32_t left = random() % 400u, top = random() % 300u, width = 20u + random() % 100u;
+                actor.layer = Box{left, top, left + width, top + 20u + random() % 100u};
+                actor.copies = 1u + random() % 3u;
+            }
+            actor.joins = i != 0u && random() % 3u == 0u;
+            before.actors.push_back(actor);
+        }
+        after = before;
+        for (Actor &actor : after.actors) {
+            const uint32_t x = random() % 60u, y = random() % 60u;
+            if (actor.layer)
+                actor.layer = Box{actor.layer->left + x, actor.layer->top + y, actor.layer->right + x, actor.layer->bottom + y};
+            if (random() % 3u == 0u)
+                actor.copies = 1u + random() % 3u;
+            actor.here = random() % 3u != 0u;
+        }
+        for (Actor &actor : before.actors)
+            actor.here = parting || random() % 3u != 0u;
+        check(before, after, when, parting);
+        check(after, before, when + " backwards", parting);
+    }
 }
 
 // A list of pieces that each have their own address, so the same letter in two
@@ -836,6 +1056,7 @@ DisplayList spelled(std::string_view pieces) {
         case 'I': list.unpack(0x2au, value.first(8u)); break;
         case 'J': list.word(kOneByOne).unpack(0x2au, value.first(8u)); break;
         case 'V': list.unpack(0x2cu, value.first(8u)); break;
+        case 'F': list.direct(registers({{0x4cu, Stage::kLayer}})); break;  // where the next one goes, too
         case 'T': case 't': upload(Stage::kTexture); break;
         case 'U': case 'u': upload(Stage::kPalette); break;
         case 'w': list.direct(registers({{0x53u, 0u}})); break;
@@ -872,6 +1093,9 @@ void whatCanStay() {
     require(!kept("1a2nb3c", "1a3c") && !kept("1a2ob3c", "1a3c"), "nor do anything unknown");
     require(kept("TU1a2b3c", "TU1a3c") && !kept("TU1a2b3c", "tU1a3c") && !kept("UT1a2b3c", "uT1a3c"),
             "its texture and palette have to be there");
+    require(kept("T1aF2f3c", "T1a3c") && !kept("T1aF2f3c", "t1a3c") && kept("TF1a2f3c", "TF1a3c") &&
+                !kept("TF1a2f3c", "tF1a3c"),
+            "and it does not draw over a newer one");
     require(kept("1axy2f3c", "1axy3c") && !kept("1ax2fy3c", "1axy3c"), "it does not come between an image and its pixels");
 
     require(kept("1ab3c", "1a3c") && kept("1abc", "1ac"), "a part goes with the setup before it");
@@ -922,7 +1146,12 @@ void comingsAndGoings() {
             after.actors[turn + 1u].at = before.actors[turn + 1u].at;
             std::swap(after.actors[turn], after.actors[turn + 1u]);
         }
-        const DisplayList from = before.frame(0u), to = after.frame(1u);
+        // Some are on the move already.
+        Stage earlier = before;
+        for (Actor &actor : earlier.actors)
+            actor.at[1] = static_cast<float>(random() % 3u);
+        const DisplayList first = earlier.frame(1u), from = before.frame(0u), to = after.frame(1u);
+        blend.build(first, from);
         blend.build(from, to);
         const std::string when = "in round " + std::to_string(round);
         requireFaithful(blend, from, to, when);
@@ -972,7 +1201,7 @@ void nonsense() {
         scene.objects.push_back({0x800000u + (i % 4u) * 0x1000u, {float(i) * 30.0f, 0.0f, 0.0f}});
     Stage stage;
     for (uint32_t i = 0u; i < 5u; ++i)
-        stage.actors.push_back({.mesh = i, .at = {i * 100.0f, 0, 0}, .set = i / 2u, .parts = 2u});
+        stage.actors.push_back({.mesh = i, .at = {i * 10.0f, 0, 0}, .set = i / 2u, .parts = 2u, .bone = i % 2u != 0u});
     const auto good = [&](int kind, uint32_t side) {
         switch (kind) {
         case 0:
@@ -982,21 +1211,24 @@ void nonsense() {
         case 2: return wipe({100u, 100u, 140u + random() % 100u, 200u}, side * 64u);
         default:
             stage.actors[random() % 5u].here = random() % 2u == 0u;
+            for (Actor &actor : stage.actors)
+                actor.at[2] += 1.0f;
             return stage.frame(side);
         }
     };
     for (int round = 0; round < 6000; ++round) {
-        std::array<std::shared_ptr<DmaChain>, 2> chains;
-        for (uint32_t side = 0u; side < 2u; ++side)
+        std::array<std::shared_ptr<DmaChain>, 3> chains;
+        for (uint32_t side = 0u; side < 3u; ++side)
             chains[side] = std::make_shared<DmaChain>(*good(round % 4, side).chain());
-        for (uint32_t flips = random() % (round % 4 < 3 ? 6u : 20u); flips != 0u; --flips) {
-            auto &data = chains[random() % 2u]->data;
+        for (uint32_t flips = random() % (round % 4 < 3 ? 9u : 30u); flips != 0u; --flips) {
+            auto &data = chains[random() % 3u]->data;
             data[random() % data.size()] = static_cast<uint8_t>(random());
         }
         if (random() % 4u == 0u)
-            chains[random() % 2u]->data.resize(random() % 200u);
-        const DisplayList from(chains[0]), to(chains[1]);
+            chains[random() % 3u]->data.resize(random() % 200u);
+        const DisplayList first(chains[0]), from(chains[1]), to(chains[2]);
         DisplayListBlend blend;
+        blend.build(first, from);
         blend.build(from, to);
         const std::vector<uint8_t> bytes = blended(blend, to, 0.5f);
         require(bytes.size() == to.bytes().size(), "a chain keeps its length");
@@ -1168,6 +1400,8 @@ int main() try {
     fades();
     images();
     departures();
+    companions();
+    layers();
     whatCanStay();
     comingsAndGoings();
     leftAlone();

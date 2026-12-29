@@ -79,8 +79,8 @@ private:
         Place place{};
         bool mesh = false;
         bool lights = false;
-        uint32_t object = 0u; // the address of the next run that has a fixed one
-        uint32_t model = 0u;  // the next model matrix
+        uint32_t object = 0u; // the address of a mesh of it that both lists have
+        uint32_t model = 0u;  // the next run with a model matrix
     };
     struct Slot {
         uint32_t source = 0u;
@@ -89,42 +89,67 @@ private:
     };
     // Whether a run's address is in both lists.
     enum class Fixed : uint8_t { No, Yes, MeshDrawnOnce };
+    using Point = std::array<float, 3>;
+    // Three axes and a position, before and after.
+    struct Step {
+        std::array<float, 16> from, to;
+    };
 
-    static void findModels(const DisplayList &list, std::vector<uint32_t> &models);
-    bool sameModel(const DisplayList &from, const DisplayList &to, uint32_t fromItem, uint32_t toItem) const;
+    // What each run goes with, if anything.
+    struct Objects {
+        std::vector<uint32_t> models; // the run with the model matrix
+        std::vector<uint32_t> layers; // the run that wipes the layer
+        bool onlyLayer(uint32_t run) const {
+            return models[run] == DisplayListMerge::kNone && layers[run] != DisplayListMerge::kNone;
+        }
+    };
+
+    static void findObjects(const DisplayList &list, Objects &objects);
+    bool sameModel(const DisplayList &from, const DisplayList &to, uint32_t fromModel, uint32_t toModel) const;
     bool sameObject(const DisplayList &from, const DisplayList &to, uint32_t fromRun, uint32_t toRun) const {
-        return sameModel(from, to, m_modelsFrom[fromRun], m_modelsTo[toRun]);
+        return !m_from.onlyLayer(fromRun) && !m_to.onlyLayer(toRun) &&
+               sameModel(from, to, m_from.models[fromRun], m_to.models[toRun]);
+    }
+    bool sameLayer(uint32_t fromRun, uint32_t toRun) const {
+        return m_from.onlyLayer(fromRun) && m_to.onlyLayer(toRun) &&
+               m_layers[m_to.layers[toRun]] == m_from.layers[fromRun];
     }
     float reach(uint32_t fromItem) const;
     Slot &slot(uint32_t source);
+    void anchorSetup(const DisplayList &from, const DisplayList &to, uint32_t fromRun, uint32_t toRun);
     void findAnchors(const DisplayList &from, const DisplayList &to);
     void align(const DisplayList &from, const DisplayList &to, uint32_t from0, uint32_t from1, uint32_t to0,
-               uint32_t to1);
+               uint32_t to1, bool layers);
+    void alignLayers(const DisplayList &from, const DisplayList &to);
     void pair(const DisplayList &from, const DisplayList &to, uint32_t fromRun, uint32_t toRun);
+    bool blendRun(const DisplayList &from, const DisplayList &to, uint32_t fromRun, uint32_t toRun);
     // These say whether all that differs is blended.
-    bool blendItem(const uint8_t *from, const uint8_t *to, const DisplayList::Item &item, float reach, float &moved);
+    bool blendItem(const uint8_t *from, const uint8_t *to, const DisplayList::Item &item, float reach, Point &moved);
     bool blendPacket(const uint8_t *from, const uint8_t *to, const DisplayList::Item &item);
     bool blendStrips(const uint8_t *from, uint32_t fromSize, const uint8_t *to, const DisplayList::Item &item);
     bool blendView(const uint8_t *from, const uint8_t *to, uint32_t offset);
     bool blendFloat(const uint8_t *from, const uint8_t *to, uint32_t offset, float limit);
     void findGone(const DisplayList &from, const DisplayList &to);
+    void moveOlder(const DisplayList &from, const DisplayList &to);
     template <class Value>
     void place(const std::vector<Value> &found, uint32_t size, std::vector<Value> &placed) const;
 
     static Place placeOf(const DisplayList &list, const DisplayList::Run &run);
+    static uint64_t stripsIn(const DisplayList &list, const DisplayList::Run &run);
     static Token describe(const DisplayList &list, const DisplayList::Run &run);
 
     Values m_found;   // by their place in `to`
     Values m_placed;  // by that in the merged list
     DisplayListMerge m_merge;
     DisplayListMerge::Pairing m_pairing;
-    std::vector<uint32_t> m_modelsFrom, m_modelsTo;  // the model matrix each run goes with
+    Objects m_from, m_to;
+    std::vector<uint32_t> m_layers;  // for each layer of `to`, by its wipe, that of `from`
     bool m_cut = false;
     Stats m_stats{};
 
-    // Of the last `to`: how far each item put its object from where it was.
+    // Of the last `to`: how each item moved its object.
     std::shared_ptr<const DmaChain> m_last;
-    std::vector<float> m_moved, m_movedBefore;
+    std::vector<Point> m_moved, m_movedBefore;
 
     // Kept between calls for their memory.
     std::vector<Slot> m_slots;
@@ -135,8 +160,9 @@ private:
     std::vector<Anchor> m_anchors;
     std::vector<uint32_t> m_chain, m_tails;
     std::vector<Token> m_tokensFrom, m_tokensTo;
-    std::vector<float> m_costs;
+    std::vector<int64_t> m_costs;
     std::vector<uint8_t> m_moves;
+    std::vector<Step> m_steps;
 };
 
 } // namespace dq8::gfx

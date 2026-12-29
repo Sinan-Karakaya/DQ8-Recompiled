@@ -11,6 +11,9 @@ namespace {
 // Where DQ8 starts its microcode. An object's setup works out what its meshes
 // need, and a rectangle needs none of that.
 constexpr uint32_t kSetup = 0x000u, kMeshes = 0x064u, kRectangle = 0x12cu;
+// The setup reads no inputs from here on. Meshes and rectangles read theirs
+// when they are drawn.
+constexpr size_t kSetupInputs = 0x043u;
 
 // GS registers that stay as they were written. The others are part of a
 // vertex or start something. A tag can bring PRIM too, but what draws always
@@ -93,7 +96,11 @@ void DisplayListMerge::build(const DisplayList &from, const DisplayList &to, con
                 if (meshes) {
                     for (; taken < next; ++taken)
                         m_to.take(taken);
-                    keep(first, stop, next, next < end);
+                    // Lights or programs alone are there for what comes later.
+                    uint32_t fresh = next;
+                    while (fresh < end && !draws(to, fresh))
+                        ++fresh;
+                    keep(first, stop, next, fresh < end);
                     first = stop;
                 }
                 for (stop = std::min(stop + 1u, last); first < stop; ++first)
@@ -126,7 +133,7 @@ bool DisplayListMerge::draws(const DisplayList &list, uint32_t run) const {
 }
 
 // Runs [first, last) of the older list are gone; run `next` of the newer one is
-// what comes in their place. `mixed`: that is new as well.
+// what comes in their place. `mixed`: something new is drawn there.
 void DisplayListMerge::keep(uint32_t first, uint32_t last, uint32_t next, bool mixed) {
     const DisplayList &from = *m_from.list, &to = *m_to.list;
     // The end may only have been there for what came after it.
@@ -159,7 +166,11 @@ bool DisplayListMerge::fits(uint32_t first, uint32_t last, uint32_t next, bool m
     const uint32_t runs = static_cast<uint32_t>(to.runs().size());
     bool good = next == runs || !to.runs()[next].within;
     bool started = false, borrows = false, setup = false, flat = false;
-    m_textures.clear();
+    m_blocks.clear();
+    const auto drawsInto = [&](uint64_t frame) { m_blocks.push_back(static_cast<uint32_t>(frame & 0x1ffu) * 32u); };
+    for (const uint32_t reg : {kFrame, kFrameOther})
+        if (m_from.registers[reg].run != kNone)
+            drawsInto(load<uint64_t>(from.bytes().data() + m_from.registers[reg].offset));
     for (uint32_t run = first; run < last && good; ++run) {
         from.visit(run, [&](uint32_t code, const DisplayList::Item *item) {
             const uint32_t command = code >> 24u, address = code & 0xffffu;
@@ -191,8 +202,12 @@ bool DisplayListMerge::fits(uint32_t first, uint32_t last, uint32_t next, bool m
                         // A character is drawn on a copy of what is behind it.
                         good &= reg < kTrxdir || (reg == kTrxdir && (from.data(*item)[at] & 3u) == kWithinMemory);
                         flat |= isPosition(reg);
+                        const uint64_t value = load<uint64_t>(from.data(*item) + at);
                         if (reg == kTex0 || reg == kTex0Other)
-                            m_textures.push_back(load<uint64_t>(from.data(*item) + at));
+                            for (const uint32_t place : {0u, 37u})  // the texture, its palette
+                                m_blocks.push_back(static_cast<uint32_t>(value >> place & 0x3fffu));
+                        else if (reg == kFrame || reg == kFrameOther)
+                            drawsInto(value);
                     },
                     [&](const GifTag &, uint32_t) { good = false; });
                 return;
@@ -211,14 +226,15 @@ bool DisplayListMerge::fits(uint32_t first, uint32_t last, uint32_t next, bool m
     if (borrows) {
         if (m_from.setup == kNone || m_to.setup == kNone || m_pairing->partner[m_to.setup] != m_from.setup)
             return false;
-        for (size_t at = 0u; at < m_from.inputs.size(); ++at)
+        for (size_t at = 0u; at < kSetupInputs; ++at)
             if (m_from.inputs[at].run <= m_from.setup &&
                 differs(m_from, m_to, m_from.inputs[at], m_to.inputs[at], 16u))
                 return false;
     }
-    for (const uint64_t texture : m_textures)
-        if (!sameTexture(texture & 0x3fffu) || !sameTexture((texture >> 37u) & 0x3fffu))
-            return false;
+    // Its textures have to be there. A layer lies where textures were, so it
+    // must not be drawn over newer ones either.
+    if (!std::all_of(m_blocks.begin(), m_blocks.end(), [&](uint32_t block) { return sameTexture(block); }))
+        return false;
 
     // What comes next must not count on the last start.
     for (uint32_t run = next; run < runs; ++run) {
