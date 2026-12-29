@@ -202,6 +202,14 @@ if(DQ8_BUILD_PS2RECOMP)
         list(REMOVE_ITEM DQ8_RUNTIME_OPTIONS /GL)
         set_property(TARGET ps2_runtime PROPERTY COMPILE_OPTIONS "${DQ8_RUNTIME_OPTIONS}")
     endif()
+    if(TARGET ps2_runtime AND NOT APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        # Such objects of clang's are not machine code either, and GNU ld reads
+        # them only with a plugin that Ubuntu does not install along with clang.
+        find_program(DQ8_LLD_PROGRAM ld.lld)
+        if(NOT DQ8_LLD_PROGRAM)
+            set_property(TARGET ps2_runtime PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+        endif()
+    endif()
 endif()
 
 add_subdirectory(src)

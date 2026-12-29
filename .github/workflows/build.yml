@@ -309,6 +309,12 @@ jobs:
             cc: gcc
             cxx: g++
             python: python3
+          # Without lld, which Ubuntu does not install along with clang.
+          - name: Linux x86-64, Clang
+            os: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            python: python3
     runs-on: ${{ matrix.os }}
     # GCC takes an hour, 25 minutes of it to optimize the runtime again for each program.
     timeout-minutes: 120
