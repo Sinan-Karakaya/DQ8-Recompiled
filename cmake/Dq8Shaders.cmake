@@ -50,11 +50,25 @@ function(dq8_find_shader_compiler)
     set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
     set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     set(BUILD_SHARED_LIBS OFF)
+    set(DQ8_GSLANG_PATCH "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Dq8GlslangVerbatim.cmake")
+    if(FETCHCONTENT_SOURCE_DIR_GLSLANG)
+        # A source override skips FetchContent's patch step.
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" "-DGSLANG_SOURCE_DIR=${FETCHCONTENT_SOURCE_DIR_GLSLANG}"
+                    -P "${DQ8_GSLANG_PATCH}"
+            RESULT_VARIABLE DQ8_GSLANG_PATCH_RESULT)
+        if(NOT DQ8_GSLANG_PATCH_RESULT EQUAL 0)
+            message(FATAL_ERROR "dq8 shaders: could not patch glslang's custom command")
+        endif()
+    endif()
     FetchContent_Declare(glslang
         GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
         GIT_TAG 15.4.0
         GIT_SHALLOW TRUE
-        GIT_PROGRESS TRUE)
+        GIT_PROGRESS TRUE
+        PATCH_COMMAND "${CMAKE_COMMAND}"
+            "-DGSLANG_SOURCE_DIR=<SOURCE_DIR>"
+            -P "${DQ8_GSLANG_PATCH}")
     FetchContent_MakeAvailable(glslang)
     if(NOT TARGET glslang-standalone)
         message(FATAL_ERROR
